@@ -47,7 +47,7 @@ class MainWindow(QMainWindow):
         self.transfer_worker = TransferWorker(self.conn)
         self.connect_worker: Optional[ConnectionWorker] = None
 
-        self.setWindowTitle("Filecan - HPC & SFTP File Transfer Client")
+        self.setWindowTitle("NodeHop - HPC & Multi-Hop SFTP Client")
         self.resize(1200, 800)
 
         self._init_menu()
@@ -451,12 +451,12 @@ class MainWindow(QMainWindow):
 
     def _show_about(self):
         QMessageBox.about(
-            self, "Filecan Hakkında",
-            "<b>Filecan 1.0.0</b><br>"
-            "HPC Kümeleri (TRUBA, UHeM, Üniversite Kümeleri) için Gelişmiş SFTP İstemcisi.<br><br>"
+            self, "NodeHop Hakkında",
+            "<b>NodeHop 1.0.0</b><br>"
+            "HPC Kümeleri (TRUBA, UHeM, Üniversite Kümeleri) için Multi-Hop SFTP İstemcisi.<br><br>"
             "Özellikler:<br>"
             "• Yerel ve Uzak İki Panelli Dosya Yöneticisi<br>"
-            "• Dahili SSH Jump Host (ProxyJump) Desteği<br>"
+            "• Dahili SSH Jump Host (ProxyJump / Node-Hop) Desteği<br>"
             "• Arka Planda Çok Kanallı Dosya Transfer Kuyruğu<br>"
             "• SLURM / GPU / Disk Komut Araçları<br>"
             "• Açık / Koyu Modern Arayüz"

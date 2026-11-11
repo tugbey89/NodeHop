@@ -1,72 +1,65 @@
-# 🦅 Filecan - HPC & SFTP Dosya Transfer İstemcisi
+# 🌐 NodeHop - HPC & Multi-Hop SFTP Dosya Transfer İstemcisi
 
-**Filecan**, özellikle üniversite ve araştırma kümelerine (TRUBA, UHeM, yerel HPC kümeleri) çalışan araştırmacılar için tasarlanmış modern, çift panelli (FileZilla tarzı) ve dahili **SSH Jump Host (ProxyJump)** destekli bir SFTP dosya transfer uygulamasıdır.
+<div align="center">
+  <img src="assets/tactical_jump_logo.jpg" alt="NodeHop Logo" width="160" style="border-radius: 32px;" />
+  <p><strong>Ağlar, güvenlik duvarları ve düğümler arasında kesintisiz sıçrama (Multi-Hop SFTP).</strong></p>
+</div>
 
 ---
 
-## ✨ Öne Çıkan Özellikler
+**NodeHop**, özellikle üniversite, araştırma enstitüleri ve HPC kümeleriyle (TRUBA, UHeM, yerel küme sunucuları) çalışan araştırmacılar için geliştirilmiş; çift panelli (FileZilla konforunda) ve dahili **SSH Jump Host (ProxyJump / Node-Hop)** mimarisine sahip modern bir SFTP dosya transfer istemcisidir.
 
-- **FileZilla Benzeri Çift Panelli Arayüz:**
-  - Sol panelde yerel bilgisayarınızın dosyaları.
-  - Sağ panelde uzak sunucunun / cluster'ın dosyaları.
-  - Sürükle-bırak, çift tıklama veya sağ tık ile hızlı dosya yükleme/indirme.
-- **Dahili Jump Host (ProxyJump / Bastion) Desteği:**
-  - Dışarıya kapalı olan okul cluster'larına, laboratuvardaki ara bir PC (veya Tailscale IP'si) üzerinden **tek tıkla doğrudan** bağlanabilme.
-  - Dosyalar ara bilgisayarda depolanmaz, doğrudan hafızadan ev bilgisayarınız ile cluster arasında akar.
-- **Kuyruk ve Arka Plan Transfer Yöneticisi:**
-  - Büyük dosyalar (veri setleri, checkpoint'ler) aktarılırken arayüz kesinlikle donmaz.
-  - Hız göstergesi (MB/s), kalan süre (ETA), ilerleme çubuğu ve iptal etme desteği.
-- **HPC & SLURM Araçları (Ctrl + T):**
-  - Uzak cluster'daki işlerinizi kontrol etmek için dahili SLURM konsolu:
+---
+
+## ✨ Neden NodeHop?
+
+* **Düğümler Arası Sıçrama (Multi-Hop / Jump Host):**
+  - Dış dünyaya kapalı olan okul ve laboratuvar cluster'larına, ara bir bilgisayar (Bastion / Jump Host) üzerinden **tek tıkla doğrudan** bağlanır.
+  - Dosyalar ara bilgisayarda yer kaplamaz; doğrudan bellek üzerinden eviniz ile hedef küme arasında akar.
+* **FileZilla Konforunda Çift Panel:**
+  - Sol panelde yerel bilgisayarınız, sağ panelde uzak küme dizinleri.
+  - Sürükle-bırak, çift tıklama ve çoklu seçim desteği.
+* **Otomatik FileZilla Entegrasyonu:**
+  - Bilgisayarınızdaki mevcut FileZilla kayıtlarını (`sitemanager.xml`) otomatik algılar ve tüm sunucu/şifre ayarlarınızı NodeHop'a aktarır.
+* **HPC & SLURM Konsolu (`Ctrl + T`):**
+  - Kümedeki işlerinizi takip etmek için yerleşik terminal araçları:
     - `squeue -u $USER` (Aktif işleriniz)
-    - `sinfo` (Küme ve kuyruk durumları)
+    - `sinfo` (Küme ve bölüm durumları)
     - `nvidia-smi` (GPU bellek ve kullanım durumları)
     - `df -h` (Disk kotaları)
-    - Özel komut veya `sbatch` çalıştırma
-- **Profil / Site Yöneticisi (Ctrl + S):**
-  - TRUBA / TRUNA, UHeM ve özel bağlantı profillerinizi kaydedin.
-  - Parola veya SSH Anahtarı (`id_ed25519`, `id_rsa` vb.) ile kimlik doğrulama.
-  - "Bağlantıyı Test Et" butonu ile bağlantı durumunu anında doğrulama.
-- **Modern Koyu Arayüz:**
-  - Gözü yormayan modern karanlık tema.
+* **Arka Plan Transfer Kuyruğu:**
+  - Büyük veri setleri aktarılırken donmayan çok kanallı transfer motoru, hız göstergesi (MB/s) ve kalan süre hesaplama.
+* **Modern Açık / Koyu Tema Desteği:**
+  - Göz yormayan açık (Light) ve koyu (Dark) tema seçenekleri.
 
 ---
 
 ## 🚀 Hızlı Başlangıç
 
-### 1. Filecan'ı Başlatma
+### 1. Başlatma
 
-Uygulama dizininde şu komutu çalıştırmanız yeterlidir (Gerekli tüm kütüphaneler otomatik olarak `.venv` içine yüklenir):
-
+Terminalde tek komutla çalıştırabilirsiniz:
 ```bash
 cd /path/to/NodeHop
 ./run.sh
 ```
-
-Ayrıca sistem menünüzden ("Uygulamalar") **Filecan** simgesine tıklayarak da başlatabilirsiniz.
-
----
-
-### 2. Kendi Bilgisayarınızda Hemen Test Etme
-
-Herhangi bir harici sunucuya ihtiyaç duymadan Filecan'ı test etmek için yerleşik bir SFTP test sunucusu sağlanmıştır:
-
-1. Test sunucusunu başlatın:
-   ```bash
-   ./start_test_server.sh
-   ```
-2. Filecan'ı açın (`./run.sh`).
-3. Sol üstteki **🗂 Siteler** butonuna basın (veya `Ctrl + S`).
-4. **"Yerel Test (Localhost / Test Server)"** profilini seçip **Bağlan**'a tıklayın.
-5. Sağ panelde sanal cluster dosyalarının listelendiğini göreceksiniz. Dosya yükleyip indirebilir, `Ctrl + T` ile SLURM araçlarını test edebilirsiniz!
+Ayrıca Ubuntu / GNOME uygulama menünüzden **NodeHop** simgesine tıklayarak da açabilirsiniz.
 
 ---
 
-## 📖 Okul Cluster'ı ve AnyDesk Çıkmazını Çözme
+### 2. UHeM veya TRUBA'ya Bağlanma
 
-Ayrıntılı rehber için [docs/REMOTE_ACCESS_GUIDE.md](docs/REMOTE_ACCESS_GUIDE.md) dosyasına göz atabilirsiniz.
-Özetle:
-1. Okuldaki laboratuvar bilgisayarına ve kendi bilgisayarınıza ücretsiz **Tailscale** kurun.
-2. Tailscale'in okuldaki PC'ye verdiği sanal IP'yi (örn. `100.x.x.x`) Filecan'da **Jump Host** olarak tanımlayın.
-3. Hedef sunucu olarak da okul içi kümenizin IP'sini girin.
-4. Artık AnyDesk ekranına mahkum kalmadan evinizden doğrudan FileZilla rahatlığında dosya transferi yapabilirsiniz!
+1. NodeHop'u açın.
+2. Sol üstteki **🗂 Siteler** butonuna basın (veya `Ctrl + S`).
+3. FileZilla'dan otomatik aktarılan **`UHeM_your_username`** veya **`Truba_your_username`** profilini seçin.
+4. **🚀 Bağlan** butonuna tıklayın!
+
+---
+
+### 3. Kendi Bilgisayarınızda Test Etme
+
+Harici bir sunucuya bağlanmadan önce yerel test sunucusunu çalıştırarak deneyebilirsiniz:
+```bash
+./start_test_server.sh
+```
+Ardından NodeHop Site Yöneticisinden **"Yerel Test (Localhost)"** profiliyle anında bağlanabilirsiniz.

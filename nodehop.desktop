@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=NodeHop
+Comment=HPC & Multi-Hop SFTP Dosya Transfer İstemcisi
+Exec=@NODEHOP_DIR@/run.sh
+Icon=@NODEHOP_DIR@/assets/icon.png
+Terminal=false
+Categories=Network;FileTransfer;Development;
+StartupNotify=true

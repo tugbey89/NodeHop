@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Filecan Başlatıcı Script
+# NodeHop Başlatıcı Script
 set -e
 
 DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )"
@@ -21,6 +21,6 @@ else
     source .venv/bin/activate
 fi
 
-# Filecan'ı başlat
-echo "🚀 Filecan başlatılıyor..."
+# NodeHop'u başlat
+echo "🚀 NodeHop başlatılıyor..."
 exec python3 main.py "$@"

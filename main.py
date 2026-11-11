@@ -15,8 +15,13 @@ def main():
     os.environ["QT_AUTO_SCREEN_SCALE_FACTOR"] = "1"
 
     app = QApplication(sys.argv)
-    app.setApplicationName("Filecan")
-    app.setOrganizationName("FilecanApp")
+    app.setApplicationName("NodeHop")
+    app.setOrganizationName("NodeHopApp")
+
+    icon_path = os.path.join(BASE_DIR, "assets", "icon.png")
+    if os.path.exists(icon_path):
+        from PyQt6.QtGui import QIcon
+        app.setWindowIcon(QIcon(icon_path))
 
     window = MainWindow()
     window.show()
