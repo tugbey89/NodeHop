@@ -1,7 +1,7 @@
 # 🌐 NodeHop - HPC & Multi-Hop SFTP File Transfer Client
 
 <div align="center">
-  <img src="assets/tactical_jump_logo.jpg" alt="NodeHop Logo" width="160" style="border-radius: 32px;" />
+  <img src="assets/logo.svg" alt="NodeHop logo" width="200" />
   <p><strong>Seamless multi-hop file transfer across networks, firewalls, and HPC clusters.</strong></p>
 </div>
 
@@ -19,12 +19,34 @@
 * **Dual-Pane Browser (FileZilla Style):**
   - Local computer on the left, remote cluster on the right.
   - Multi-selection, drag-and-drop, path bar, and keyboard shortcuts.
-* **Direct In-Place File Editing (Remote & Local):**
-  - Right-click any file and select **Edit File (F4)** to view and edit files without manual downloading.
-  - Built-in editor with syntax-friendly monospace font, line numbers, search and replace (Ctrl+F), and dirty-state tracking.
-  - Saves directly to the remote server or local disk with Ctrl+S.
-* **Active Terminal Path Synchronization (`Ctrl + G`):**
-  - If you have an active SSH terminal open to the cluster (or local terminal), click **🧭 Sync Terminal** to instantly navigate NodeHop to the directory where your terminal is currently located.
+* **Direct In-Place File Editing with Syntax Highlighting (Remote & Local):**
+  - Right-click any file and select **Edit (F4)** or press **Space** to view and edit files without manual downloading.
+  - Multi-language syntax highlighting for Python, Bash/Shell/SLURM, C/C++, Fortran, JSON, YAML, and Markdown.
+  - Line numbers, search and replace (`Ctrl+F`), dirty-state tracking, and direct Ctrl+S remote/local saving.
+* **Live Streaming Output / Logs (`tail -f`):**
+  - Right-click any remote log or output file (`.log`, `.out`, `.err`) to open a live streaming tail viewer with auto-scroll and pause/resume.
+* **Quick Look / Space Preview:**
+  - Press **Space** on any file: instant preview for images (PNG, JPG, SVG, BMP) with zoom/fit, or tabular data (CSV, TSV) with interactive sorting and search.
+* **Directory Comparison & Two-Way Sync (`Ctrl + D`):**
+  - Visual directory diff tool comparing local and remote directories, color-coded differences, and selective upload/download synchronization.
+* **Embedded Interactive SSH Terminal:**
+  - Dedicated interactive shell session tab right inside NodeHop's bottom panel.
+* **SLURM Job Monitor Tab:**
+  - Real-time tracking of your active jobs (`squeue -u $USER`), execution time, nodes, job details, cancellation (`scancel`), and desktop notification on job completion.
+* **Remote Archive & Extract:**
+  - Compress selected remote files/folders to `.tar.gz` or `.zip` directly on the server, or extract archives in place with one click.
+* **Folder Bookmarks & Favorites (`Ctrl + B`):**
+  - Save frequently accessed local and remote paths for 1-click navigation.
+* **Instant Row Filter Bar (`Ctrl + F`):**
+  - Quickly filter large file listings as you type, keeping the parent directory row pinned on top.
+* **Remote Disk Quota & Usage:**
+  - Real-time disk and quota utilization indicator on the status bar.
+* **Active Terminal & File Manager Synchronization:**
+  - Remote: **`Ctrl + G`** jumps to your open SSH terminal's working directory on the cluster (cycles if multiple are open).
+  - Local: **`Ctrl + L`** jumps to the directory open in your desktop file manager (Nautilus/Dolphin).
+* **Resumable Transfers & Adaptive Concurrency:**
+  - Large files ($\ge$ 100 MB) transfer exclusively for maximum throughput; small files batch up to 10 in parallel.
+  - Automatic offset-based resume for interrupted transfers.
 * **Automatic FileZilla Site Import:**
   - Automatically detects and imports existing sites and credentials from FileZilla's `sitemanager.xml`.
 * **HPC & SLURM Tools Console (`Ctrl + T`):**

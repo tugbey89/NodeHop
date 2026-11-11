@@ -341,14 +341,40 @@ class TransferWorker(QObject):
         except IOError:
             pass
 
+        cb = self._make_callback(task)
+
+        # Check if remote file exists with partial size for resume
+        resume_offset = 0
         try:
-            sftp.put(local_path, remote_path, callback=self._make_callback(task), confirm=True)
-        except TransferCancelled:
+            rem_stat = sftp.stat(remote_path)
+            if 0 < rem_stat.st_size < task.total_size:
+                resume_offset = rem_stat.st_size
+        except IOError:
+            pass
+
+        if resume_offset > 0:
+            self.log_event.emit("INFO", f"Resuming upload of '{task.filename}' from {format_size(resume_offset)}...")
+            with open(local_path, "rb") as lf:
+                lf.seek(resume_offset)
+                with sftp.open(remote_path, "r+b") as rf:
+                    rf.seek(resume_offset)
+                    transferred = resume_offset
+                    cb(transferred, task.total_size)
+                    buf_size = 65536
+                    while transferred < task.total_size:
+                        if task.cancel_requested or not self.is_running:
+                            raise TransferCancelled()
+                        chunk = lf.read(buf_size)
+                        if not chunk:
+                            break
+                        rf.write(chunk)
+                        transferred += len(chunk)
+                        cb(transferred, task.total_size)
+        else:
             try:
-                sftp.remove(remote_path)  # don't leave half-written files on the server
-            except Exception:
-                pass
-            raise
+                sftp.put(local_path, remote_path, callback=cb, confirm=True)
+            except TransferCancelled:
+                raise
 
     def _exec_download(self, task: TransferTask, sftp: paramiko.SFTPClient):
         remote_path = task.src_path
@@ -357,22 +383,53 @@ class TransferWorker(QObject):
             local_path = os.path.join(local_path, os.path.basename(remote_path.rstrip("/")))
 
         try:
-            task.total_size = sftp.stat(remote_path).st_size or 0
-        except IOError:
+            st_size = getattr(sftp.stat(remote_path), "st_size", 0)
+            if isinstance(st_size, (int, float)):
+                task.total_size = int(st_size)
+        except Exception:
             pass
 
         os.makedirs(os.path.dirname(local_path) or ".", exist_ok=True)
         part_path = local_path + PART_SUFFIX
-        try:
-            sftp.get(remote_path, part_path, callback=self._make_callback(task))
+        cb = self._make_callback(task)
+
+        # Check for resumable download
+        resume_offset = 0
+        if os.path.exists(part_path) and task.total_size > 0:
+            part_size = os.path.getsize(part_path)
+            if 0 < part_size < task.total_size:
+                resume_offset = part_size
+
+        if resume_offset > 0:
+            self.log_event.emit("INFO", f"Resuming download of '{task.filename}' from {format_size(resume_offset)}...")
+            with sftp.open(remote_path, "rb") as rf:
+                rf.seek(resume_offset)
+                with open(part_path, "ab") as lf:
+                    transferred = resume_offset
+                    cb(transferred, task.total_size)
+                    buf_size = 65536
+                    while transferred < task.total_size:
+                        if task.cancel_requested or not self.is_running:
+                            raise TransferCancelled()
+                        chunk = rf.read(buf_size)
+                        if not chunk:
+                            break
+                        lf.write(chunk)
+                        transferred += len(chunk)
+                        cb(transferred, task.total_size)
             os.replace(part_path, local_path)
-        except BaseException:
+        else:
             try:
-                if os.path.exists(part_path):
-                    os.remove(part_path)
-            except OSError:
-                pass
-            raise
+                sftp.get(remote_path, part_path, callback=cb)
+                os.replace(part_path, local_path)
+            except BaseException:
+                if task.cancel_requested:
+                    try:
+                        if os.path.exists(part_path):
+                            os.remove(part_path)
+                    except OSError:
+                        pass
+                raise
 
     def _expand_directory_safe(self, task_type: str, src: str, dst: str):
         try:

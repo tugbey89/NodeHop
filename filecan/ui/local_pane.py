@@ -10,6 +10,7 @@ from PyQt6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox
 from filecan.ui import theme
 from filecan.ui.async_utils import run_async
 from filecan.ui.file_editor_dialog import FileEditorDialog
+from filecan.ui.quick_look_dialog import ImagePreviewDialog, DataTableDialog
 from filecan.ui.file_table import (
     MIME_LOCAL, MIME_REMOTE, BrowserPane, decode_entries, make_icon_button, paths_to_urls
 )
@@ -136,6 +137,7 @@ class LocalPane(BrowserPane):
             if len(selected) == 1:
                 e = selected[0]
                 if not e["is_dir"]:
+                    self.add_menu_action(menu, "Quick Look (Preview)", "search", lambda: self.open_quick_look(e), "Space")
                     self.add_menu_action(menu, "Edit", "edit", lambda: self.open_file_editor(e["path"]), "F4")
                 self.add_menu_action(menu, "Open with default app", "external", lambda: self._open_file(e["path"]))
                 self.add_menu_action(menu, "Rename", "rename", lambda: self.rename_entry(e), "F2")
@@ -158,6 +160,20 @@ class LocalPane(BrowserPane):
         self.upload_requested.emit([e["path"] for e in sel], "")
 
     # ----------------------------------------------------------- actions
+    def open_quick_look(self, entry: Dict[str, Any]):
+        if entry.get("is_dir"):
+            return
+        path = entry["path"]
+        ext = os.path.splitext(path)[1].lower()
+        if ext in (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".svg", ".webp", ".ico"):
+            dlg = ImagePreviewDialog(path, is_remote=False, parent=self.window())
+            dlg.show()
+        elif ext in (".csv", ".tsv", ".dat"):
+            dlg = DataTableDialog(path, is_remote=False, parent=self.window())
+            dlg.show()
+        else:
+            self.open_file_editor(path)
+
     def open_file_editor(self, file_path: str):
         editor = FileEditorDialog(file_path, is_remote=False, parent=self.window())
         editor.file_saved.connect(lambda p, r: self.refresh())

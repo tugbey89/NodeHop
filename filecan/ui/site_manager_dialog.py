@@ -1,20 +1,24 @@
 import os
+import re
 import uuid
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 
 from PyQt6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QSplitter, QListWidget,
-    QListWidgetItem, QWidget, QFormLayout, QLineEdit, QSpinBox,
+    QDialog, QVBoxLayout, QHBoxLayout, QSplitter, QTreeWidget,
+    QTreeWidgetItem, QWidget, QFormLayout, QLineEdit, QSpinBox,
     QComboBox, QCheckBox, QPushButton, QLabel, QGroupBox,
-    QFileDialog, QMessageBox, QTabWidget, QTextEdit
+    QFileDialog, QMessageBox, QTabWidget, QTextEdit, QInputDialog,
+    QAbstractItemView, QMenu, QGridLayout
 )
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QPoint
+from PyQt6.QtGui import QDropEvent
 
 from filecan.sftp_engine import SftpConnection
 from filecan.ui import icons, theme
 from filecan.ui.async_utils import run_async
 from filecan.ui.widgets import PortEdit
+
 
 def _test_connection_job(site_data: Dict[str, Any]):
     conn = SftpConnection()
@@ -31,10 +35,127 @@ def _test_connection_job(site_data: Dict[str, Any]):
     return success, msg
 
 
+class SiteTreeWidget(QTreeWidget):
+    """
+    Hierarchical site tree supporting drag-and-drop:
+    - Moving sites into groups (as children)
+    - Moving sites out of groups to root level
+    - Moving sites between different groups
+    - Reordering sites and groups
+    """
+    item_dropped = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setHeaderHidden(True)
+        self.setIndentation(18)
+        self.setAnimated(True)
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.setDropIndicatorShown(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.setDefaultDropAction(Qt.DropAction.MoveAction)
+
+    def dragEnterEvent(self, event):
+        if event.source() == self:
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        if event.source() == self:
+            event.acceptProposedAction()
+            super().dragMoveEvent(event)
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        if event.source() != self:
+            event.ignore()
+            return
+        selected = self.selectedItems()
+        if not selected:
+            event.ignore()
+            return
+        dragged_item = selected[0]
+        pos = event.position().toPoint()
+        target_item = self.itemAt(pos)
+        indicator = self.dropIndicatorPosition()
+        self.execute_move(dragged_item, target_item, indicator)
+        event.acceptProposedAction()
+
+    def execute_move(self, dragged_item: QTreeWidgetItem, target_item: Optional[QTreeWidgetItem], indicator):
+        if not dragged_item or target_item == dragged_item:
+            return
+
+        # Avoid dropping into one's own descendants
+        p = target_item
+        while p:
+            if p == dragged_item:
+                return
+            p = p.parent()
+
+        dragged_type = dragged_item.data(0, Qt.ItemDataRole.UserRole + 1)
+
+        # Detach dragged item from old parent
+        old_parent = dragged_item.parent()
+        if old_parent:
+            old_parent.removeChild(dragged_item)
+        else:
+            old_idx = self.indexOfTopLevelItem(dragged_item)
+            if old_idx != -1:
+                self.takeTopLevelItem(old_idx)
+
+        if target_item is None or indicator == QAbstractItemView.DropIndicatorPosition.OnViewport:
+            # Dropped onto empty area of viewport -> move to root level at end
+            self.addTopLevelItem(dragged_item)
+            self.setCurrentItem(dragged_item)
+            self.item_dropped.emit()
+            return
+
+        target_type = target_item.data(0, Qt.ItemDataRole.UserRole + 1)
+        if dragged_type == "site":
+            if target_type == "group":
+                if indicator == QAbstractItemView.DropIndicatorPosition.AboveItem:
+                    idx = self.indexOfTopLevelItem(target_item)
+                    self.insertTopLevelItem(max(0, idx), dragged_item)
+                else:  # OnItem or BelowItem
+                    target_item.addChild(dragged_item)
+                    target_item.setExpanded(True)
+            elif target_type == "site":
+                target_parent = target_item.parent()
+                if target_parent:  # Inside a group
+                    idx = target_parent.indexOfChild(target_item)
+                    if indicator == QAbstractItemView.DropIndicatorPosition.AboveItem:
+                        target_parent.insertChild(idx, dragged_item)
+                    else:  # BelowItem or OnItem
+                        target_parent.insertChild(idx + 1, dragged_item)
+                else:  # At root level
+                    idx = self.indexOfTopLevelItem(target_item)
+                    if indicator == QAbstractItemView.DropIndicatorPosition.AboveItem:
+                        self.insertTopLevelItem(max(0, idx), dragged_item)
+                    else:  # BelowItem or OnItem
+                        self.insertTopLevelItem(idx + 1, dragged_item)
+        elif dragged_type == "group":
+            # Groups always stay at root level
+            target_top = target_item
+            while target_top.parent():
+                target_top = target_top.parent()
+            target_idx = self.indexOfTopLevelItem(target_top)
+            if indicator == QAbstractItemView.DropIndicatorPosition.AboveItem:
+                self.insertTopLevelItem(max(0, target_idx), dragged_item)
+            else:
+                self.insertTopLevelItem(target_idx + 1, dragged_item)
+
+        self.setCurrentItem(dragged_item)
+        self.item_dropped.emit()
+
+
 class SiteManagerDialog(QDialog):
     """
     Site / Profile Manager dialog supporting direct and Jump Host configurations,
-    with an asynchronous connection tester.
+    hierarchical folder/group organization, site duplication, interactive drag-and-drop
+    organization, and an asynchronous connection tester.
     """
     def __init__(self, config_manager, parent=None):
         super().__init__(parent)
@@ -45,7 +166,7 @@ class SiteManagerDialog(QDialog):
         self.target_site_to_connect: Optional[Dict[str, Any]] = None
 
         self.setWindowTitle("Site Manager")
-        self.resize(900, 600)
+        self.resize(920, 620)
         self._init_ui()
         self._load_sites_list()
 
@@ -68,25 +189,42 @@ class SiteManagerDialog(QDialog):
         self.site_filter.setClearButtonEnabled(True)
         self.site_filter.textChanged.connect(self._apply_filter)
         left_layout.addWidget(self.site_filter)
-        self.site_list = QListWidget()
-        self.site_list.setTextElideMode(Qt.TextElideMode.ElideRight)
-        self.site_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.site_list.currentRowChanged.connect(self._on_site_selected)
-        # Double clicking a site in the list immediately connects!
-        self.site_list.itemDoubleClicked.connect(lambda item: self._connect_site())
-        left_layout.addWidget(self.site_list)
 
-        btn_row1 = QHBoxLayout()
+        self.site_tree = SiteTreeWidget()
+        self.site_tree.itemSelectionChanged.connect(self._on_tree_selection_changed)
+        self.site_tree.itemDoubleClicked.connect(self._on_tree_double_clicked)
+        self.site_tree.item_dropped.connect(self._on_tree_item_dropped)
+        self.site_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.site_tree.customContextMenuRequested.connect(self._show_tree_context_menu)
+        left_layout.addWidget(self.site_tree)
+
+        btn_grid = QGridLayout()
+        btn_grid.setSpacing(4)
         self.btn_new = QPushButton("New site")
         self.btn_new.setIcon(icons.icon("plus"))
         self.btn_new.clicked.connect(self._create_new_site)
+
+        self.btn_new_group = QPushButton("New group")
+        self.btn_new_group.setIcon(icons.icon("folder-plus"))
+        self.btn_new_group.clicked.connect(self._create_new_group)
+
+        self.btn_duplicate = QPushButton("Duplicate")
+        self.btn_duplicate.setIcon(icons.icon("copy"))
+        self.btn_duplicate.setShortcut("Ctrl+D")
+        self.btn_duplicate.setToolTip("Duplicate selected site profile (Ctrl+D)")
+        self.btn_duplicate.clicked.connect(self._duplicate_current_site)
+        self.btn_duplicate.setEnabled(False)
+
         self.btn_delete = QPushButton("Delete")
         self.btn_delete.setObjectName("dangerBtn")
         self.btn_delete.setIcon(icons.icon("trash", theme.current()["danger"]))
-        self.btn_delete.clicked.connect(self._delete_site)
-        btn_row1.addWidget(self.btn_new)
-        btn_row1.addWidget(self.btn_delete)
-        left_layout.addLayout(btn_row1)
+        self.btn_delete.clicked.connect(self._delete_current)
+
+        btn_grid.addWidget(self.btn_new, 0, 0)
+        btn_grid.addWidget(self.btn_new_group, 0, 1)
+        btn_grid.addWidget(self.btn_duplicate, 1, 0)
+        btn_grid.addWidget(self.btn_delete, 1, 1)
+        left_layout.addLayout(btn_grid)
 
         self.btn_import_fz = QPushButton("Import from FileZilla")
         self.btn_import_fz.setIcon(icons.icon("import"))
@@ -111,6 +249,10 @@ class SiteManagerDialog(QDialog):
         form_gen.setHorizontalSpacing(14)
 
         self.edit_name = QLineEdit()
+        self.combo_folder = QComboBox()
+        self.combo_folder.setEditable(True)
+        self.combo_folder.setPlaceholderText("Group / Folder name (e.g. UHeM, TRUBA)")
+
         self.edit_host = QLineEdit()
         self.spin_port = PortEdit(22, 90)
         self.spin_port.setRange(1, 65535)
@@ -144,6 +286,7 @@ class SiteManagerDialog(QDialog):
         self.edit_remote_dir.setPlaceholderText("/home/username or leave empty")
 
         form_gen.addRow("Profile Name:", self.edit_name)
+        form_gen.addRow("Folder / Group:", self.combo_folder)
         form_gen.addRow("Target Host / IP:", self.edit_host)
         form_gen.addRow("SSH Port:", self.spin_port)
         form_gen.addRow("Username:", self.edit_user)
@@ -255,7 +398,7 @@ class SiteManagerDialog(QDialog):
         right_layout.addLayout(bottom_box)
 
         splitter.addWidget(right_widget)
-        splitter.setSizes([260, 640])
+        splitter.setSizes([280, 640])
         main_layout.addWidget(splitter)
 
     def _browse_file(self, target_line_edit):
@@ -263,37 +406,117 @@ class SiteManagerDialog(QDialog):
         if fn:
             target_line_edit.setText(fn)
 
-    def _load_sites_list(self):
-        self.site_list.blockSignals(True)
-        self.site_list.clear()
-        pal = theme.current()
+    def _ensure_groups(self) -> List[str]:
+        raw_groups = self.cfg.settings.get("site_groups")
+        if not isinstance(raw_groups, list):
+            raw_groups = []
+        groups = list(raw_groups)
+        changed = False
         for s in self.cfg.sites:
-            item = QListWidgetItem(s.get("name", "Unnamed"))
-            item.setIcon(icons.icon("route" if s.get("use_jump") else "server", pal["accent"]))
+            f = (s.get("folder") or "").strip()
+            if f and f not in groups:
+                groups.append(f)
+                changed = True
+        if changed or "site_groups" not in self.cfg.settings:
+            self.cfg.settings["site_groups"] = groups
+            self.cfg.save_settings()
+        return groups
+
+    def _update_folder_combobox(self):
+        all_groups = sorted(self._ensure_groups())
+        curr_folder = self.combo_folder.currentText()
+        self.combo_folder.blockSignals(True)
+        self.combo_folder.clear()
+        self.combo_folder.addItem("")
+        for g in all_groups:
+            self.combo_folder.addItem(g)
+        self.combo_folder.setCurrentText(curr_folder)
+        self.combo_folder.blockSignals(False)
+
+    def _load_sites_list(self):
+        self.site_tree.blockSignals(True)
+        self.site_tree.clear()
+        pal = theme.current()
+
+        all_groups = self._ensure_groups()
+        self._update_folder_combobox()
+
+        # Build group map
+        group_items: Dict[str, QTreeWidgetItem] = {}
+        for g in all_groups:
+            g_item = QTreeWidgetItem(self.site_tree)
+            g_item.setText(0, g)
+            g_item.setIcon(0, icons.icon("folder", pal["accent"]))
+            g_item.setData(0, Qt.ItemDataRole.UserRole, g)
+            g_item.setData(0, Qt.ItemDataRole.UserRole + 1, "group")
+            g_item.setExpanded(True)
+            group_items[g] = g_item
+
+        # Populate sites
+        first_site_item: Optional[QTreeWidgetItem] = None
+        for s in self.cfg.sites:
+            folder = s.get("folder", "").strip()
+            parent_widget = group_items.get(folder) or self.site_tree
+            item = QTreeWidgetItem(parent_widget)
+            item.setText(0, s.get("name", "Unnamed"))
+            item.setIcon(0, icons.icon("route" if s.get("use_jump") else "server", pal["accent"]))
             sub = f"{s.get('username', '')}@{s.get('host', '')}"
             if s.get("use_jump"):
                 sub += f" via {s.get('jump_host', '')}"
-            item.setToolTip(sub)
-            item.setData(Qt.ItemDataRole.UserRole, s.get("id"))
-            self.site_list.addItem(item)
-        self.site_list.blockSignals(False)
+            item.setToolTip(0, sub)
+            item.setData(0, Qt.ItemDataRole.UserRole, s.get("id"))
+            item.setData(0, Qt.ItemDataRole.UserRole + 1, "site")
+            if first_site_item is None:
+                first_site_item = item
+
+        self.site_tree.blockSignals(False)
         self._apply_filter(self.site_filter.text())
 
-        if self.site_list.count() > 0:
-            self.site_list.setCurrentRow(0)
+        if first_site_item:
+            self.site_tree.setCurrentItem(first_site_item)
 
-    def _on_site_selected(self, row: int):
-        if row < 0 or row >= self.site_list.count():
+    def _on_tree_selection_changed(self):
+        items = self.site_tree.selectedItems()
+        if not items:
             self.selected_site = None
+            self.tabs.setEnabled(False)
+            self.btn_save.setEnabled(False)
+            self.btn_connect.setEnabled(False)
+            self.btn_test.setEnabled(False)
+            self.btn_duplicate.setEnabled(False)
+            self.btn_delete.setEnabled(False)
+            self.lbl_status.setText("")
             return
-        item = self.site_list.item(row)
-        site_id = item.data(Qt.ItemDataRole.UserRole)
+
+        item = items[0]
+        item_type = item.data(0, Qt.ItemDataRole.UserRole + 1)
+        if item_type == "group":
+            group_name = item.data(0, Qt.ItemDataRole.UserRole)
+            self.selected_site = None
+            self.tabs.setEnabled(False)
+            self.btn_save.setEnabled(False)
+            self.btn_connect.setEnabled(False)
+            self.btn_test.setEnabled(False)
+            self.btn_duplicate.setEnabled(False)
+            self.btn_delete.setEnabled(True)
+            self.lbl_status.setText(f"Group: {group_name} ({item.childCount()} site(s))")
+            return
+
+        site_id = item.data(0, Qt.ItemDataRole.UserRole)
         site = self.cfg.get_site_by_id(site_id)
         if not site:
             return
 
         self.selected_site = site
+        self.tabs.setEnabled(True)
+        self.btn_save.setEnabled(True)
+        self.btn_connect.setEnabled(True)
+        self.btn_test.setEnabled(True)
+        self.btn_duplicate.setEnabled(True)
+        self.btn_delete.setEnabled(True)
+
         self.edit_name.setText(site.get("name", ""))
+        self.combo_folder.setCurrentText(site.get("folder", ""))
         self.edit_host.setText(site.get("host", ""))
         self.spin_port.setValue(int(site.get("port", 22) or 22))
         self.edit_user.setText(site.get("username", ""))
@@ -320,6 +543,136 @@ class SiteManagerDialog(QDialog):
         self._toggle_jump_auth_fields()
         self.lbl_status.setText("")
 
+    def _show_tree_context_menu(self, pos: QPoint):
+        item = self.site_tree.itemAt(pos)
+        menu = QMenu(self)
+        if item:
+            item_type = item.data(0, Qt.ItemDataRole.UserRole + 1)
+            if item_type == "site":
+                act_conn = menu.addAction(icons.icon("plug"), "Connect")
+                act_conn.triggered.connect(self._connect_site)
+                act_dup = menu.addAction(icons.icon("copy"), "Duplicate (Ctrl+D)")
+                act_dup.triggered.connect(self._duplicate_current_site)
+                menu.addSeparator()
+                act_del = menu.addAction(icons.icon("trash", theme.current()["danger"]), "Delete")
+                act_del.triggered.connect(self._delete_current)
+            elif item_type == "group":
+                act_new_in_grp = menu.addAction(icons.icon("plus"), f"New site in '{item.text(0)}'")
+                act_new_in_grp.triggered.connect(self._create_new_site)
+                menu.addSeparator()
+                act_del = menu.addAction(icons.icon("trash", theme.current()["danger"]), "Delete group")
+                act_del.triggered.connect(self._delete_current)
+        else:
+            act_new = menu.addAction(icons.icon("plus"), "New site")
+            act_new.triggered.connect(self._create_new_site)
+            act_new_grp = menu.addAction(icons.icon("folder-plus"), "New group")
+            act_new_grp.triggered.connect(self._create_new_group)
+        menu.exec(self.site_tree.viewport().mapToGlobal(pos))
+
+    def _on_tree_double_clicked(self, item: QTreeWidgetItem, column: int):
+        if not item:
+            return
+        item_type = item.data(0, Qt.ItemDataRole.UserRole + 1)
+        if item_type == "site":
+            self._connect_site()
+        elif item_type == "group":
+            item.setExpanded(not item.isExpanded())
+
+    def _on_tree_item_dropped(self):
+        if self.selected_site:
+            try:
+                form_data = self._get_form_site_data()
+                for i, s in enumerate(self.cfg.sites):
+                    if s.get("id") == form_data.get("id"):
+                        self.cfg.sites[i].update(form_data)
+                        break
+            except Exception:
+                pass
+
+        new_sites_order: List[Dict[str, Any]] = []
+        site_map = {s.get("id"): dict(s) for s in self.cfg.sites}
+        groups_in_tree: List[str] = []
+
+        for idx in range(self.site_tree.topLevelItemCount()):
+            top = self.site_tree.topLevelItem(idx)
+            item_type = top.data(0, Qt.ItemDataRole.UserRole + 1)
+            if item_type == "group":
+                grp_name = top.data(0, Qt.ItemDataRole.UserRole)
+                groups_in_tree.append(grp_name)
+                for c_idx in range(top.childCount()):
+                    child = top.child(c_idx)
+                    sid = child.data(0, Qt.ItemDataRole.UserRole)
+                    if sid in site_map:
+                        site = site_map[sid]
+                        site["folder"] = grp_name
+                        new_sites_order.append(site)
+            elif item_type == "site":
+                sid = top.data(0, Qt.ItemDataRole.UserRole)
+                if sid in site_map:
+                    site = site_map[sid]
+                    site["folder"] = ""
+                    new_sites_order.append(site)
+
+        # Include any sites not rendered in tree (e.g. if filtered)
+        seen_ids = {s.get("id") for s in new_sites_order}
+        for s in self.cfg.sites:
+            if s.get("id") not in seen_ids:
+                new_sites_order.append(s)
+
+        self.cfg.sites = new_sites_order
+        self.cfg.save_sites(self.cfg.sites)
+
+        # Preserve all groups from tree plus any existing empty groups from settings
+        known_groups = self.cfg.settings.get("site_groups", [])
+        if not isinstance(known_groups, list):
+            known_groups = []
+        all_groups = list(dict.fromkeys(groups_in_tree + known_groups))
+        self.cfg.settings["site_groups"] = all_groups
+        self.cfg.save_settings()
+
+        self._update_folder_combobox()
+
+        current_item = self.site_tree.currentItem()
+        if current_item and current_item.data(0, Qt.ItemDataRole.UserRole + 1) == "site":
+            sid = current_item.data(0, Qt.ItemDataRole.UserRole)
+            site = self.cfg.get_site_by_id(sid)
+            if site:
+                self.selected_site = site
+                self.combo_folder.setCurrentText(site.get("folder", ""))
+                loc_str = f"group '{site.get('folder')}'" if site.get("folder") else "root level"
+                self.lbl_status.setText(f"Moved '{site.get('name')}' to {loc_str}.")
+
+    def _duplicate_current_site(self):
+        if not self.selected_site:
+            return
+        orig_data = self._get_form_site_data()
+        orig_name = orig_data.get("name", "Site")
+
+        m = re.match(r"^(.*?)\s*\(Copy(?: (\d+))?\)$", orig_name)
+        if m:
+            base = m.group(1)
+            num = int(m.group(2) or 1) + 1
+            new_name = f"{base} (Copy {num})"
+        else:
+            new_name = f"{orig_name} (Copy)"
+
+        new_site = dict(orig_data)
+        new_site["id"] = str(uuid.uuid4())[:8]
+        new_site["name"] = new_name
+
+        idx = next((i for i, s in enumerate(self.cfg.sites) if s.get("id") == self.selected_site.get("id")), -1)
+        if idx != -1:
+            self.cfg.sites.insert(idx + 1, new_site)
+            self.cfg.save_sites(self.cfg.sites)
+        else:
+            self.cfg.upsert_site(new_site)
+
+        self._load_sites_list()
+        self._select_site_id(new_site["id"])
+        self.lbl_status.setText(f"Duplicated '{orig_name}' as '{new_name}'.")
+        self.edit_name.setFocus()
+        self.edit_name.selectAll()
+
     def _toggle_auth_fields(self):
         is_key = (self.combo_auth.currentIndex() == 1)
         self.edit_pass.setEnabled(not is_key)
@@ -327,7 +680,6 @@ class SiteManagerDialog(QDialog):
         self.btn_browse_key.setEnabled(is_key)
         self.btn_clear_key.setEnabled(True)
         if not is_key and self.edit_key.text():
-            # If switched to password, clear any lingering key path
             self.edit_key.clear()
 
     def _toggle_jump_fields(self):
@@ -347,9 +699,11 @@ class SiteManagerDialog(QDialog):
         site_id = self.selected_site.get("id") if self.selected_site else str(uuid.uuid4())[:8]
         is_key = (self.combo_auth.currentIndex() == 1)
         is_jump_key = (self.combo_jump_auth.currentIndex() == 1)
+        folder = self.combo_folder.currentText().strip()
         return {
             "id": site_id,
             "name": self.edit_name.text().strip() or "New Site",
+            "folder": folder,
             "host": self.edit_host.text().strip(),
             "port": self.spin_port.value(),
             "username": self.edit_user.text().strip(),
@@ -368,27 +722,108 @@ class SiteManagerDialog(QDialog):
 
     def _save_current_site(self):
         data = self._get_form_site_data()
+        folder = data.get("folder", "")
+        if folder:
+            groups = self.cfg.settings.get("site_groups", [])
+            if folder not in groups:
+                groups.append(folder)
+                self.cfg.settings["site_groups"] = groups
+                self.cfg.save_settings()
         self.cfg.upsert_site(data)
         self._load_sites_list()
         self._select_site_id(data["id"])
         self.lbl_status.setText("Site saved.")
 
     def _select_site_id(self, site_id: str):
-        for i in range(self.site_list.count()):
-            if self.site_list.item(i).data(Qt.ItemDataRole.UserRole) == site_id:
-                self.site_list.setCurrentRow(i)
+        def _find_in_tree(item: QTreeWidgetItem):
+            if item.data(0, Qt.ItemDataRole.UserRole + 1) == "site" and item.data(0, Qt.ItemDataRole.UserRole) == site_id:
+                return item
+            for i in range(item.childCount()):
+                res = _find_in_tree(item.child(i))
+                if res:
+                    return res
+            return None
+
+        for idx in range(self.site_tree.topLevelItemCount()):
+            top = self.site_tree.topLevelItem(idx)
+            found = _find_in_tree(top)
+            if found:
+                self.site_tree.setCurrentItem(found)
                 return
 
     def _apply_filter(self, text: str):
         t = (text or "").strip().lower()
-        for i in range(self.site_list.count()):
-            it = self.site_list.item(i)
-            it.setHidden(bool(t) and t not in it.text().lower() and t not in (it.toolTip() or "").lower())
+        for idx in range(self.site_tree.topLevelItemCount()):
+            top = self.site_tree.topLevelItem(idx)
+            item_type = top.data(0, Qt.ItemDataRole.UserRole + 1)
+            if item_type == "group":
+                grp_name = top.text(0).lower()
+                grp_matches = (t in grp_name) if t else True
+                any_child_visible = False
+                for c_idx in range(top.childCount()):
+                    child = top.child(c_idx)
+                    child_matches = not t or (
+                        t in child.text(0).lower() or
+                        t in (child.toolTip(0) or "").lower()
+                    )
+                    child.setHidden(not child_matches and not grp_matches)
+                    if child_matches or grp_matches:
+                        any_child_visible = True
+                if not t:
+                    # When no search query is active, groups (even empty ones) must stay visible!
+                    top.setHidden(False)
+                elif grp_matches:
+                    # When query matches group name, keep group visible
+                    top.setHidden(False)
+                    top.setExpanded(True)
+                else:
+                    top.setHidden(not any_child_visible)
+                    if any_child_visible:
+                        top.setExpanded(True)
+            else:
+                matches = not t or (
+                    t in top.text(0).lower() or
+                    t in (top.toolTip(0) or "").lower()
+                )
+                top.setHidden(not matches)
+
+    def _create_new_group(self):
+        name, ok = QInputDialog.getText(self, "New Group", "Enter group / folder name (e.g. UHeM):")
+        if not ok or not name.strip():
+            return
+        group_name = name.strip()
+        groups = self._ensure_groups()
+        if group_name not in groups:
+            groups.append(group_name)
+            self.cfg.settings["site_groups"] = groups
+            self.cfg.save_settings()
+
+        self.site_filter.clear()
+        self._load_sites_list()
+        for idx in range(self.site_tree.topLevelItemCount()):
+            it = self.site_tree.topLevelItem(idx)
+            if it.data(0, Qt.ItemDataRole.UserRole + 1) == "group" and it.data(0, Qt.ItemDataRole.UserRole) == group_name:
+                self.site_tree.setCurrentItem(it)
+                break
+        self.lbl_status.setText(f"Created group '{group_name}'. Drag sites here or click 'New site'.")
 
     def _create_new_site(self):
+        default_folder = ""
+        items = self.site_tree.selectedItems()
+        if items:
+            item = items[0]
+            if item.data(0, Qt.ItemDataRole.UserRole + 1) == "group":
+                default_folder = item.data(0, Qt.ItemDataRole.UserRole)
+            elif item.data(0, Qt.ItemDataRole.UserRole + 1) == "site":
+                site_id = item.data(0, Qt.ItemDataRole.UserRole)
+                site = self.cfg.get_site_by_id(site_id)
+                if site:
+                    default_folder = site.get("folder", "")
+
         new_site = {
             "id": str(uuid.uuid4())[:8],
             "name": "New Connection",
+            "folder": default_folder,
             "host": "",
             "port": 22,
             "username": "",
@@ -410,6 +845,41 @@ class SiteManagerDialog(QDialog):
         self._select_site_id(new_site["id"])
         self.edit_name.setFocus()
         self.edit_name.selectAll()
+
+    def _delete_current(self):
+        items = self.site_tree.selectedItems()
+        if not items:
+            return
+        item = items[0]
+        item_type = item.data(0, Qt.ItemDataRole.UserRole + 1)
+        if item_type == "site":
+            if not self.selected_site:
+                return
+            reply = QMessageBox.question(
+                self, "Confirm Delete",
+                f"Are you sure you want to delete profile '{self.selected_site.get('name')}'?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                self.cfg.delete_site(self.selected_site.get("id"))
+                self._load_sites_list()
+        elif item_type == "group":
+            group_name = item.data(0, Qt.ItemDataRole.UserRole)
+            reply = QMessageBox.question(
+                self, "Confirm Delete Group",
+                f"Are you sure you want to delete group '{group_name}' and all sites within it?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                to_delete = [s.get("id") for s in self.cfg.sites if s.get("folder") == group_name]
+                for s_id in to_delete:
+                    self.cfg.delete_site(s_id)
+                groups = self.cfg.settings.get("site_groups", [])
+                if group_name in groups:
+                    groups.remove(group_name)
+                    self.cfg.settings["site_groups"] = groups
+                    self.cfg.save_settings()
+                self._load_sites_list()
 
     def _import_from_filezilla(self):
         from filecan.config import parse_filezilla_sites
@@ -436,18 +906,6 @@ class SiteManagerDialog(QDialog):
             self, "Import finished",
             f"FileZilla import finished: {added} new site(s), {updated} existing site(s) updated."
         )
-
-    def _delete_site(self):
-        if not self.selected_site:
-            return
-        reply = QMessageBox.question(
-            self, "Confirm Delete",
-            f"Are you sure you want to delete profile '{self.selected_site.get('name')}'?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-        )
-        if reply == QMessageBox.StandardButton.Yes:
-            self.cfg.delete_site(self.selected_site.get("id"))
-            self._load_sites_list()
 
     def _test_connection(self):
         if self._testing:

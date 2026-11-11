@@ -143,12 +143,14 @@ class ConfigManager:
     def _load_settings(self) -> Dict[str, Any]:
         default_settings = {
             "theme": "light",  # Default theme set to light
+            "accent": "red",  # one of filecan.ui.theme.ACCENTS
             "show_hidden_files": False,
             "max_concurrent_transfers": 4,
             "buffer_size": 65536,
             "keepalive_interval": 30,
             "last_local_dir": str(Path.home()),
-            "recent_sites": []
+            "recent_sites": [],
+            "site_groups": []
         }
         if CONFIG_FILE.exists():
             try:
@@ -237,3 +239,33 @@ class ConfigManager:
         recent.insert(0, entry)
         self.settings["recent_sites"] = recent[:10]
         self.save_settings()
+
+    def get_bookmarks(self, kind: str = "local") -> List[Dict[str, str]]:
+        key = f"{kind}_bookmarks"
+        bookmarks = self.settings.get(key, [])
+        if not isinstance(bookmarks, list):
+            bookmarks = []
+        return bookmarks
+
+    def add_bookmark(self, kind: str, path: str, name: str = ""):
+        key = f"{kind}_bookmarks"
+        bookmarks = self.get_bookmarks(kind)
+        label = name.strip() or os.path.basename(path.rstrip("/")) or path
+        # Check if already present
+        for b in bookmarks:
+            if b.get("path") == path:
+                b["name"] = label
+                self.settings[key] = bookmarks
+                self.save_settings()
+                return
+        bookmarks.append({"name": label, "path": path})
+        self.settings[key] = bookmarks
+        self.save_settings()
+
+    def remove_bookmark(self, kind: str, path: str):
+        key = f"{kind}_bookmarks"
+        bookmarks = self.get_bookmarks(kind)
+        new_bookmarks = [b for b in bookmarks if b.get("path") != path]
+        self.settings[key] = new_bookmarks
+        self.save_settings()
+

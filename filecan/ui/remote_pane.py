@@ -1,3 +1,6 @@
+import os
+import shutil
+import subprocess
 import posixpath
 from typing import Any, Dict, List, Optional
 
@@ -7,9 +10,16 @@ from PyQt6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox
 from filecan.ui import theme
 from filecan.ui.async_utils import run_async
 from filecan.ui.file_editor_dialog import FileEditorDialog
+from filecan.ui.quick_look_dialog import ImagePreviewDialog, DataTableDialog
+from filecan.ui.live_log_dialog import LiveLogDialog
 from filecan.ui.file_table import (
     MIME_LOCAL, MIME_REMOTE, BrowserPane, encode_entries, make_icon_button, urls_to_paths
 )
+
+
+def _is_archive(filename: str) -> bool:
+    lower = filename.lower()
+    return any(lower.endswith(ext) for ext in [".tar.gz", ".tgz", ".tar", ".zip", ".tar.bz2", ".tbz2", ".tar.xz", ".txz"])
 
 
 class RemotePane(BrowserPane):
@@ -28,16 +38,19 @@ class RemotePane(BrowserPane):
                          parent=parent)
         self.conn = sftp_connection
         self.current_path = "/"
+        self.bookmark_kind = "remote"
         self._request_id = 0
         self._sync_busy = False
 
         self.btn_terminal_sync = make_icon_button("compass", "Jump to your SSH terminal's folder (Ctrl+G)",
                                                   self.sync_with_terminal_path)
+        self.btn_open_ssh_terminal = make_icon_button("terminal", "Open SSH terminal here",
+                                                      self.open_ssh_terminal_here)
         self.btn_new_folder = make_icon_button("folder-plus", "New folder (Ctrl+Shift+N)", self.create_folder)
         self.btn_download = make_icon_button("download", "Download selected to the local folder",
                                              self._download_selected)
         self.btn_download.setProperty("iconColor", "accent")
-        for b in (self.btn_download, self.btn_new_folder, self.btn_terminal_sync):
+        for b in (self.btn_download, self.btn_new_folder, self.btn_open_ssh_terminal, self.btn_terminal_sync):
             self.actions_layout.addWidget(b)
         self._on_theme_changed(theme.current())
         self.set_connected_state(False)
@@ -45,7 +58,7 @@ class RemotePane(BrowserPane):
     # ----------------------------------------------------------- state
     def set_connected_state(self, is_connected: bool, host_label: str = ""):
         for w in (self.path_edit, self.btn_up, self.btn_home, self.btn_refresh, self.btn_terminal_sync,
-                  self.btn_new_folder, self.btn_download):
+                  self.btn_open_ssh_terminal, self.btn_new_folder, self.btn_download):
             w.setEnabled(is_connected)
         if is_connected:
             self.subtitle_label.setText(host_label)
@@ -194,8 +207,19 @@ class RemotePane(BrowserPane):
             if len(selected) == 1:
                 e = selected[0]
                 if not e["is_dir"]:
+                    self.add_menu_action(menu, "Quick Look (Preview)", "search", lambda: self.open_quick_look(e), "Space")
                     self.add_menu_action(menu, "Edit", "edit", lambda: self.open_file_editor(e["path"]), "F4")
+                    self.add_menu_action(menu, "Live Output (tail -f)", "terminal", lambda: self.open_live_log(e["path"]))
+                    if _is_archive(e["name"]):
+                        self.add_menu_action(menu, "Extract Archive Here (Remote)", "folder", lambda: self._extract_remote_archive(e))
                 self.add_menu_action(menu, "Rename", "rename", lambda: self.rename_entry(e), "F2")
+            
+            compress_menu = menu.addMenu(icons.icon("archive", theme.current()["text_muted"]), "Compress (Remote)")
+            self.add_menu_action(compress_menu, ".tar.gz", "archive", lambda: self._compress_selected_remote("tar.gz"))
+            self.add_menu_action(compress_menu, ".zip", "archive", lambda: self._compress_selected_remote("zip"))
+            self.add_menu_action(compress_menu, ".tar.bz2", "archive", lambda: self._compress_selected_remote("tar.bz2"))
+            self.add_menu_action(compress_menu, ".tar.xz", "archive", lambda: self._compress_selected_remote("tar.xz"))
+
             self.add_menu_action(menu, "Copy remote path", "copy",
                                  lambda: QApplication.clipboard().setText("\n".join(x["path"] for x in selected)))
             menu.addSeparator()
@@ -203,12 +227,207 @@ class RemotePane(BrowserPane):
                                  danger=True)
             menu.addSeparator()
         self.add_menu_action(menu, "New folder", "folder-plus", self.create_folder, "Ctrl+Shift+N")
+        self.add_menu_action(menu, "Open SSH terminal here", "terminal", self.open_ssh_terminal_here)
         self.add_menu_action(menu, "Jump to terminal folder", "compass", self.sync_with_terminal_path, "Ctrl+G")
         self.add_menu_action(menu, "Copy current path", "copy",
                              lambda: QApplication.clipboard().setText(self.current_path))
         self.add_menu_action(menu, "Refresh", "refresh", self.refresh, "F5")
 
     # ----------------------------------------------------------- actions
+    def open_quick_look(self, entry: Dict[str, Any]):
+        if entry.get("is_dir"):
+            return
+        path = entry["path"]
+        ext = posixpath.splitext(path)[1].lower()
+        if ext in (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".svg", ".webp", ".ico"):
+            dlg = ImagePreviewDialog(path, is_remote=True, sftp_conn=self.conn, parent=self.window())
+            dlg.show()
+        elif ext in (".csv", ".tsv", ".dat"):
+            dlg = DataTableDialog(path, is_remote=True, sftp_conn=self.conn, parent=self.window())
+            dlg.show()
+        else:
+            self.open_file_editor(path)
+
+    def open_live_log(self, remote_path: str):
+        dlg = LiveLogDialog(remote_path, self.conn, parent=self.window())
+        dlg.show()
+
+    def _compress_selected_remote(self, fmt: str = "tar.gz"):
+        selected = self.get_selected_entries()
+        if not selected or not self.conn.is_connected:
+            return
+        default_name = selected[0]["name"] if len(selected) == 1 else "archive"
+        default_name = os.path.splitext(default_name)[0]
+
+        if fmt == "tar.gz":
+            ext = ".tar.gz"
+            tar_flag = "-czf"
+        elif fmt == "tar.bz2":
+            ext = ".tar.bz2"
+            tar_flag = "-cjf"
+        elif fmt == "tar.xz":
+            ext = ".tar.xz"
+            tar_flag = "-cJf"
+        elif fmt == "zip":
+            ext = ".zip"
+            tar_flag = None
+        else:
+            ext = ".tar.gz"
+            tar_flag = "-czf"
+
+        archive_name, ok = QInputDialog.getText(
+            self, f"Compress to {ext}", "Archive file name:", text=f"{default_name}{ext}"
+        )
+        archive_name = archive_name.strip()
+        if not ok or not archive_name:
+            return
+        if not archive_name.endswith(ext):
+            archive_name += ext
+
+        dest_archive = posixpath.join(self.current_path, archive_name)
+        item_names = " ".join(f"'{e['name']}'" for e in selected)
+
+        if tar_flag:
+            cmd = f"cd '{self.current_path}' && tar {tar_flag} '{archive_name}' {item_names}"
+        else:
+            cmd = f"cd '{self.current_path}' && zip -r '{archive_name}' {item_names}"
+
+        def work():
+            stdin, stdout, stderr = self.conn.exec_command(cmd, timeout=300)
+            err = stderr.read().decode("utf-8", errors="replace").strip()
+            out = stdout.read().decode("utf-8", errors="replace").strip()
+            if err and "warning" not in err.lower():
+                raise RuntimeError(err)
+            return out
+
+        self._run_remote_op("Compressing archive...", work, "Compression error")
+
+    def _extract_remote_archive(self, entry: Dict[str, Any]):
+        if not self.conn.is_connected:
+            return
+        archive_path = entry["path"]
+        name = entry["name"]
+        confirm = QMessageBox.question(
+            self, "Extract Archive",
+            f"Extract archive '{name}' into current folder?\n\n{self.current_path}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes
+        )
+        if confirm != QMessageBox.StandardButton.Yes:
+            return
+
+        lower = name.lower()
+        if lower.endswith(".zip"):
+            cmd = f"cd '{self.current_path}' && unzip -o '{archive_path}'"
+        else:
+            cmd = f"cd '{self.current_path}' && tar -xf '{archive_path}'"
+
+        def work():
+            stdin, stdout, stderr = self.conn.exec_command(cmd, timeout=300)
+            err = stderr.read().decode("utf-8", errors="replace").strip()
+            out = stdout.read().decode("utf-8", errors="replace").strip()
+            if err and "warning" not in err.lower():
+                raise RuntimeError(err)
+            return out
+
+        self._run_remote_op("Extracting archive...", work, "Extraction error")
+
+    def open_ssh_terminal_here(self):
+        if not self.conn.is_connected or not self.conn.current_site_info:
+            self.status_message_requested.emit("Connect to a server first.")
+            return
+
+        import tempfile
+        import stat
+        import shlex
+
+        site = self.conn.current_site_info
+        host = site.get("host", "")
+        port = int(site.get("port", 22) or 22)
+        username = site.get("username", "")
+        password = site.get("password", "")
+        auth_type = site.get("auth_type", "password")
+        key_path = site.get("key_path", "") if auth_type == "key" else ""
+
+        use_jump = site.get("use_jump", False)
+        jump_host = site.get("jump_host", "")
+        jump_port = int(site.get("jump_port", 22) or 22)
+        jump_user = site.get("jump_user", "")
+        jump_pass = site.get("jump_password", "")
+        jump_auth_type = site.get("jump_auth_type", "password")
+        jump_key_path = site.get("jump_key_path", "") if jump_auth_type == "key" else ""
+
+        has_sshpass = bool(shutil.which("sshpass"))
+        target = f"{username}@{host}" if username else host
+
+        script_lines = [
+            "#!/bin/bash",
+            "# NodeHop SSH Terminal Launcher",
+            "trap 'rm -f \"$0\"' EXIT",
+        ]
+
+        proxy_clause = ""
+        if use_jump and jump_host:
+            jump_target = f"{jump_user}@{jump_host}" if jump_user else jump_host
+            if jump_pass and has_sshpass and jump_auth_type == "password":
+                proxy_cmd = f"sshpass -p {shlex.quote(jump_pass)} ssh -W %h:%p -p {jump_port} -o StrictHostKeyChecking=accept-new {jump_target}"
+            else:
+                key_arg = f"-i {shlex.quote(jump_key_path)}" if jump_key_path else ""
+                proxy_cmd = f"ssh -W %h:%p -p {jump_port} {key_arg} -o StrictHostKeyChecking=accept-new {jump_target}"
+            proxy_clause = f"-o ProxyCommand={shlex.quote(proxy_cmd)}"
+
+        ssh_parts = ["ssh", "-t", "-o", "StrictHostKeyChecking=accept-new"]
+        if port != 22:
+            ssh_parts.extend(["-p", str(port)])
+        if key_path and os.path.exists(key_path):
+            ssh_parts.extend(["-i", shlex.quote(key_path)])
+        if proxy_clause:
+            ssh_parts.append(proxy_clause)
+
+        ssh_parts.append(target)
+        ssh_parts.append(f"\"cd {shlex.quote(self.current_path)} && exec bash -l\"")
+
+        ssh_full_line = " ".join(ssh_parts)
+
+        if password and has_sshpass and auth_type == "password":
+            script_lines.append(f"export SSHPASS={shlex.quote(password)}")
+            script_lines.append(f"sshpass -e {ssh_full_line}")
+        else:
+            script_lines.append(ssh_full_line)
+
+        script_lines.append("if [ $? -ne 0 ]; then")
+        script_lines.append("    echo ''")
+        script_lines.append("    echo 'SSH session closed or failed to connect.'")
+        script_lines.append("    read -p 'Press Enter to exit...' _")
+        script_lines.append("fi")
+
+        script_content = "\n".join(script_lines) + "\n"
+
+        fd, script_path = tempfile.mkstemp(prefix="nodehop_ssh_", suffix=".sh")
+        with os.fdopen(fd, "w") as f:
+            f.write(script_content)
+        os.chmod(script_path, stat.S_IRWXU)
+
+        terminals = [
+            ["gnome-terminal", "--", script_path],
+            ["kgx", "-e", script_path],
+            ["konsole", "-e", script_path],
+            ["xfce4-terminal", "-e", script_path],
+            ["x-terminal-emulator", "-e", script_path],
+            ["xterm", "-e", script_path],
+        ]
+
+        for term in terminals:
+            if shutil.which(term[0]) is not None:
+                try:
+                    subprocess.Popen(term, start_new_session=True)
+                    self.status_message_requested.emit(f"Launched SSH terminal to {self.current_path}")
+                    return
+                except OSError:
+                    continue
+
+        QMessageBox.information(self, "Terminal", "No supported terminal emulator was found on this system.")
+
     def open_file_editor(self, remote_path: str):
         editor = FileEditorDialog(remote_path, is_remote=True, sftp_conn=self.conn, parent=self.window())
         editor.file_saved.connect(lambda p, r: self.refresh())

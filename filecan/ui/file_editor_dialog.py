@@ -14,6 +14,7 @@ from PyQt6.QtGui import (
 )
 
 from filecan.utils.formatters import format_size
+from filecan.ui.syntax_highlighter import CodeHighlighter
 from filecan.ui import theme
 from filecan.ui.async_utils import run_async
 
@@ -315,6 +316,11 @@ class FileEditorDialog(QDialog):
         self.editor = CodeEditor(self)
         self.editor.textChanged.connect(self._on_text_changed)
         self.editor.cursorPositionChanged.connect(self._update_cursor_pos)
+
+        ext = os.path.splitext(self.filename)[1]
+        is_dark = self.palette().base().color().lightness() < 128
+        self.highlighter = CodeHighlighter(self.editor.document(), file_extension=ext, is_dark=is_dark)
+
         layout.addWidget(self.editor)
 
         # Bottom Info Bar

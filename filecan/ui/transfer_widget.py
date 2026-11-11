@@ -1,6 +1,6 @@
 import html
 import time
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from PyQt6.QtCore import QAbstractTableModel, QModelIndex, QRectF, QSize, Qt, QTimer, pyqtSlot
 from PyQt6.QtGui import QColor, QPainter, QPainterPath, QTextCursor
@@ -11,6 +11,8 @@ from PyQt6.QtWidgets import (
 
 from filecan.transfer_manager import CANCELLED, COMPLETED, FAILED, QUEUED, RUNNING
 from filecan.ui import icons, theme
+from filecan.ui.embedded_terminal import EmbeddedTerminalWidget
+from filecan.ui.slurm_monitor import SlurmJobMonitorWidget
 from filecan.utils.formatters import format_eta, format_size, format_speed
 
 COLS = ["", "File", "Size", "Progress", "Speed", "ETA", "Status"]
@@ -158,12 +160,15 @@ class ProgressDelegate(QStyledItemDelegate):
 
 
 class TransferWidget(QFrame):
-    """Bottom card with the transfer queue and the session log."""
+    """Bottom card with the transfer queue, the session log, SSH terminal, and SLURM jobs."""
 
-    def __init__(self, transfer_worker, parent=None):
+    def __init__(self, transfer_worker, sftp_connection=None, parent=None):
         super().__init__(parent)
         self.setObjectName("card")
         self.worker = transfer_worker
+        self.conn = sftp_connection
+        self.terminal_widget: Optional[EmbeddedTerminalWidget] = None
+        self.slurm_widget: Optional[SlurmJobMonitorWidget] = None
         self.model = TransferModel(transfer_worker, self)
         self._init_ui()
         self._connect_signals()
@@ -172,6 +177,22 @@ class TransferWidget(QFrame):
         self._timer.setInterval(400)
         self._timer.timeout.connect(self._tick)
         self._timer.start()
+
+    def set_sftp_conn(self, sftp_conn):
+        self.conn = sftp_conn
+        if self.terminal_widget:
+            self.terminal_widget.conn = sftp_conn
+        if self.slurm_widget:
+            self.slurm_widget.conn = sftp_conn
+
+    def set_connected_state(self, is_connected: bool):
+        if self.slurm_widget:
+            self.slurm_widget.set_connected_state(is_connected)
+        if not is_connected and self.terminal_widget:
+            self.terminal_widget.close_shell()
+        elif is_connected and self.terminal_widget:
+            if self.tabs.currentWidget() == self.terminal_widget:
+                self.terminal_widget.start_shell()
 
     def _init_ui(self):
         layout = QVBoxLayout(self)
@@ -235,6 +256,18 @@ class TransferWidget(QFrame):
         self.log_text.document().setMaximumBlockCount(5000)
         self.tabs.addTab(self.log_text, "Activity log")
 
+        # SSH Terminal
+        if self.conn is not None:
+            self.terminal_widget = EmbeddedTerminalWidget(self.conn, self)
+            self.tabs.addTab(self.terminal_widget, "SSH Terminal")
+
+            # SLURM Monitor
+            self.slurm_widget = SlurmJobMonitorWidget(self.conn, self)
+            self.tabs.addTab(self.slurm_widget, "SLURM Jobs")
+        else:
+            self.terminal_widget = None
+            self.slurm_widget = None
+
         layout.addWidget(self.tabs)
         theme.manager.changed.connect(self._on_theme_changed)
         self._on_theme_changed(theme.current())
@@ -254,12 +287,24 @@ class TransferWidget(QFrame):
         retint_buttons(self)
         self.tabs.setTabIcon(0, icons.icon("list", pal["text_muted"], 16))
         self.tabs.setTabIcon(1, icons.icon("terminal", pal["text_muted"], 16))
+        if self.terminal_widget is not None:
+            self.tabs.setTabIcon(2, icons.icon("cpu", pal["text_muted"], 16))
+        if self.slurm_widget is not None:
+            self.tabs.setTabIcon(3, icons.icon("server", pal["text_muted"], 16))
         self.model.refresh_all()
 
     def _connect_signals(self):
         self.worker.task_added.connect(self._on_task_added)
         self.worker.log_event.connect(self.log_message)
         self.worker.queue_cleared.connect(self._on_queue_cleared)
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+
+    def _on_tab_changed(self, index: int):
+        current_widget = self.tabs.widget(index)
+        if current_widget == self.terminal_widget and self.terminal_widget:
+            if self.conn and self.conn.is_connected:
+                if not (self.terminal_widget.channel and not self.terminal_widget.channel.closed):
+                    self.terminal_widget.start_shell()
 
     @pyqtSlot(object)
     def _on_task_added(self, task):

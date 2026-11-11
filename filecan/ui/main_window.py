@@ -3,7 +3,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from PyQt6.QtCore import QByteArray, QSize, Qt, QTimer, pyqtSlot
-from PyQt6.QtGui import QAction, QActionGroup, QIntValidator, QKeySequence, QPixmap
+from PyQt6.QtGui import QAction, QActionGroup, QColor, QIcon, QIntValidator, QKeySequence, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
     QPushButton, QSpinBox, QSplitter, QStatusBar, QVBoxLayout, QWidget
@@ -39,6 +39,18 @@ def _field(placeholder: str, width: Optional[int] = None, password: bool = False
 
 def _port(value: int = 22) -> PortEdit:
     return PortEdit(value)
+
+
+def _swatch_icon(color: str, size: int = 16) -> QIcon:
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(color))
+    p.drawEllipse(1, 1, size - 2, size - 2)
+    p.end()
+    return QIcon(pm)
 
 
 class MainWindow(QMainWindow):
@@ -85,6 +97,7 @@ class MainWindow(QMainWindow):
         self._watchdog.start()
 
         theme.manager.changed.connect(self._on_theme_changed)
+        theme.manager.palette = theme.make_palette("light", self.cfg.settings.get("accent", theme.DEFAULT_ACCENT))
         self.set_theme(self.cfg.settings.get("theme", "light"), save=False)
         self._restore_window_state()
         self._set_status("idle", "Not connected")
@@ -133,7 +146,21 @@ class MainWindow(QMainWindow):
         self.act_light_theme.triggered.connect(lambda: self.set_theme("light"))
         self.act_dark_theme.triggered.connect(lambda: self.set_theme("dark"))
 
+        accent_menu = view_menu.addMenu("Accent color")
+        accent_group = QActionGroup(self)
+        self.accent_actions = {}
+        for key, (label, light, _dark) in theme.ACCENTS.items():
+            act = QAction(_swatch_icon(light["accent"]), label, self, checkable=True)
+            act.triggered.connect(lambda _=False, k=key: self.set_accent(k))
+            accent_group.addAction(act)
+            accent_menu.addAction(act)
+            self.accent_actions[key] = act
+
         tools_menu = menubar.addMenu("&Tools")
+        act_diff = QAction("Directory Comparison && Sync…", self)
+        act_diff.setShortcut(QKeySequence("Ctrl+D"))
+        act_diff.triggered.connect(self.open_diff_dialog)
+        tools_menu.addAction(act_diff)
         act_hpc = QAction("HPC && SLURM console…", self)
         act_hpc.setShortcut(QKeySequence("Ctrl+T"))
         act_hpc.triggered.connect(self.open_hpc_dialog)
@@ -166,27 +193,18 @@ class MainWindow(QMainWindow):
         row = QHBoxLayout()
         row.setSpacing(8)
 
-        # Brand
-        logo = QLabel()
-        icon_path = BASE_DIR / "assets" / "icon.png"
-        if icon_path.exists():
-            pm = QPixmap(str(icon_path))
-            dpr = self.devicePixelRatioF()
-            pm = pm.scaled(int(30 * dpr), int(30 * dpr), Qt.AspectRatioMode.KeepAspectRatio,
-                           Qt.TransformationMode.SmoothTransformation)
-            pm.setDevicePixelRatio(dpr)
-            logo.setPixmap(pm)
-        brand = QVBoxLayout()
-        brand.setSpacing(0)
-        t = QLabel("NodeHop")
-        t.setObjectName("brandTitle")
-        st = QLabel("HPC · SFTP · Jump host")
-        st.setObjectName("brandSubtitle")
-        brand.addWidget(t)
-        brand.addWidget(st)
-        row.addWidget(logo)
-        row.addLayout(brand)
-        row.addSpacing(18)
+        # Site Manager primary shortcut button on top-left (replacing logo/brand per user request)
+        self.btn_site_manager = QPushButton("Site Manager")
+        self.btn_site_manager.setObjectName("primaryBtn")
+        self.btn_site_manager.setProperty("iconName", "server")
+        self.btn_site_manager.setProperty("iconColor", "accent_text")
+        self.btn_site_manager.setIcon(icons.icon("server", theme.current()["accent_text"]))
+        self.btn_site_manager.setToolTip("Open Site Manager & Saved Clusters (Ctrl+S)")
+        self.btn_site_manager.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_site_manager.clicked.connect(self.open_site_manager)
+        self.btn_sites = self.btn_site_manager  # alias for backwards compatibility
+        row.addWidget(self.btn_site_manager)
+        row.addSpacing(12)
 
         # Quick connect
         self.qc_host = _field("Host (e.g. login.uhem.itu.edu.tr)")
@@ -233,12 +251,8 @@ class MainWindow(QMainWindow):
         row.addWidget(sep)
         row.addSpacing(4)
 
-        self.btn_sites = QPushButton("Sites")
-        self.btn_sites.setProperty("iconName", "bookmark")
-        self.btn_sites.setToolTip("Site Manager (Ctrl+S)")
-        self.btn_sites.clicked.connect(self.open_site_manager)
-        row.addWidget(self.btn_sites)
-
+        self.btn_diff = make_icon_button("columns", "Directory Comparison & Sync (Ctrl+D)", self.open_diff_dialog)
+        row.addWidget(self.btn_diff)
         self.btn_hpc = make_icon_button("cpu", "HPC & SLURM console (Ctrl+T)", self.open_hpc_dialog)
         row.addWidget(self.btn_hpc)
         self.btn_theme = make_icon_button("moon", "Toggle light / dark theme", self._toggle_theme)
@@ -301,7 +315,7 @@ class MainWindow(QMainWindow):
         self.h_splitter.addWidget(self.remote_pane)
         self.h_splitter.setSizes([640, 640])
 
-        self.transfer_widget = TransferWidget(self.transfer_worker)
+        self.transfer_widget = TransferWidget(self.transfer_worker, self.conn)
         self.v_splitter.addWidget(self.h_splitter)
         self.v_splitter.addWidget(self.transfer_widget)
         self.v_splitter.setStretchFactor(0, 3)
@@ -326,6 +340,13 @@ class MainWindow(QMainWindow):
         hl.addWidget(self.status_pill)
         hl.addWidget(self.status_detail)
         self.statusbar.addWidget(holder)
+        
+        self.lbl_quota = QLabel("")
+        self.lbl_quota.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.lbl_quota.setToolTip("Click to inspect remote disk quota (refresh)")
+        self.lbl_quota.mousePressEvent = lambda e: self.check_remote_quota(show_dialog=True)
+        self.statusbar.addPermanentWidget(self.lbl_quota)
+
         ver = QLabel(f"v{APP_VERSION}  ")
         self.statusbar.addPermanentWidget(ver)
 
@@ -349,6 +370,17 @@ class MainWindow(QMainWindow):
         theme.manager.apply(theme_name)
         self.act_light_theme.setChecked(theme_name == "light")
         self.act_dark_theme.setChecked(theme_name == "dark")
+        accent_act = self.accent_actions.get(theme.current()["accent_name"])
+        if accent_act:
+            accent_act.setChecked(True)
+
+    def set_accent(self, accent: str):
+        if accent not in theme.ACCENTS:
+            return
+        self.cfg.settings["accent"] = accent
+        self.cfg.save_settings()
+        theme.manager.apply(theme.current()["name"], accent)
+        self.accent_actions[accent].setChecked(True)
 
     def _toggle_theme(self):
         self.set_theme("light" if theme.current()["name"] == "dark" else "dark")
@@ -417,6 +449,66 @@ class MainWindow(QMainWindow):
             return
         dlg = HpcToolsDialog(self.conn, self)
         dlg.exec()
+
+    def open_diff_dialog(self):
+        if not self.conn.is_connected:
+            QMessageBox.information(self, "Directory Comparison & Sync", "Please connect to a remote server/cluster first.")
+            return
+        from filecan.ui.diff_sync_dialog import DirectoryDiffDialog
+        dlg = DirectoryDiffDialog(
+            local_dir=self.local_pane.current_path,
+            remote_dir=self.remote_pane.current_path,
+            sftp_conn=self.conn,
+            transfer_worker=self.transfer_worker,
+            parent=self
+        )
+        dlg.exec()
+
+    def check_remote_quota(self, show_dialog: bool = False):
+        if not self.conn.is_connected:
+            self.lbl_quota.setText("")
+            return
+
+        cmd = "quota -s 2>/dev/null || lfs quota -h -u $USER $HOME 2>/dev/null || df -h \"$HOME\" 2>/dev/null"
+
+        def work():
+            _, stdout, _ = self.conn.exec_command(cmd, timeout=8)
+            return stdout.read().decode("utf-8", errors="replace").strip()
+
+        def done(out):
+            if not out:
+                self.lbl_quota.setText("")
+                return
+
+            lines = [l.strip() for l in out.splitlines() if l.strip()]
+            summary = "💾 Quota: Available"
+            for line in reversed(lines):
+                parts = line.split()
+                if len(parts) >= 5 and "%" in parts[4]:
+                    summary = f"💾 Disk: {parts[2]}/{parts[1]} ({parts[4]})"
+                    break
+                elif len(parts) >= 4 and any(u in line.lower() for u in ["g", "m", "t"]):
+                    summary = f"💾 Quota: {parts[1]} used"
+                    break
+            self.lbl_quota.setText(f"{summary}  ")
+
+            if show_dialog:
+                from PyQt6.QtWidgets import QDialog, QVBoxLayout, QTextEdit, QPushButton
+                dlg = QDialog(self)
+                dlg.setWindowTitle("💾 Remote Disk Quota & Usage")
+                dlg.resize(600, 350)
+                l = QVBoxLayout(dlg)
+                t = QTextEdit()
+                t.setReadOnly(True)
+                t.setPlainText(out)
+                t.setStyleSheet("font-family: monospace; font-size: 11px;")
+                l.addWidget(t)
+                b = QPushButton("Close")
+                b.clicked.connect(dlg.accept)
+                l.addWidget(b, 0, Qt.AlignmentFlag.AlignRight)
+                dlg.exec()
+
+        run_async(work, on_result=done, owner=self)
 
     # ================================================================== connection
     def _on_quick_connect_clicked(self):
@@ -508,6 +600,8 @@ class MainWindow(QMainWindow):
             self.act_disconnect.setEnabled(True)
             self.remote_pane.set_connected_state(True, host_label)
             self.local_pane.set_remote_connected(True)
+            self.transfer_widget.set_connected_state(True)
+            self.check_remote_quota(show_dialog=False)
 
             target_dir = (site_config.get("remote_dir") or "").strip()
             if auto and self.remote_pane.current_path not in ("", "/"):
@@ -528,6 +622,8 @@ class MainWindow(QMainWindow):
             self.act_disconnect.setEnabled(False)
             self.remote_pane.set_connected_state(False)
             self.local_pane.set_remote_connected(False)
+            self.transfer_widget.set_connected_state(False)
+            self.lbl_quota.setText("")
             self.transfer_widget.log_message("ERROR", f"Connection failed: {message}")
             if not auto:
                 self._active_site = None
@@ -542,6 +638,8 @@ class MainWindow(QMainWindow):
             self.btn_quick_disconnect.setVisible(False)
             self.btn_quick_disconnect.setText("Disconnect")
             self.remote_pane.set_connected_state(False)
+            self.transfer_widget.set_connected_state(False)
+            self.lbl_quota.setText("")
             self._set_status("idle", "Not connected", "Connection attempt cancelled")
             self.transfer_widget.log_message("WARNING", "Connection attempt cancelled.")
             return
@@ -562,6 +660,8 @@ class MainWindow(QMainWindow):
     def _apply_disconnected_ui(self, status: str, detail: str, state: str = "idle"):
         self.remote_pane.set_connected_state(False)
         self.local_pane.set_remote_connected(False)
+        self.transfer_widget.set_connected_state(False)
+        self.lbl_quota.setText("")
         self.btn_quick_disconnect.setVisible(False)
         self.act_disconnect.setEnabled(False)
         self._set_status(state, status, detail)

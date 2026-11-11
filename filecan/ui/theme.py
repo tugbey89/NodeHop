@@ -1,7 +1,7 @@
 """
 NodeHop design system.
 
-Colors follow the logo (slate surfaces + sky/blue accent). The stylesheet is
+Colors follow the logo (neutral zinc surfaces + rose/red accent). The stylesheet is
 generated from a palette so light and dark themes always stay consistent.
 Widgets can look up the active palette through ``theme.current()`` and listen
 to ``theme.manager.changed`` to re-tint icons.
@@ -14,57 +14,99 @@ from PyQt6.QtWidgets import QApplication
 
 LIGHT: Dict[str, str] = {
     "name": "light",
-    "bg": "#f1f5f9",
+    "bg": "#f4f4f5",
     "surface": "#ffffff",
-    "surface_alt": "#f8fafc",
-    "surface_hover": "#eef2f7",
-    "border": "#e2e8f0",
-    "border_strong": "#cbd5e1",
-    "text": "#0f172a",
-    "text_muted": "#64748b",
-    "text_faint": "#94a3b8",
-    "accent": "#0284c7",
-    "accent_hover": "#0369a1",
-    "accent_soft": "#e0f2fe",
+    "surface_alt": "#fafafa",
+    "surface_hover": "#f1f1f3",
+    "border": "#e4e4e7",
+    "border_strong": "#d4d4d8",
+    "text": "#18181b",
+    "text_muted": "#71717a",
+    "text_faint": "#a1a1aa",
+    "accent": "#e11d48",
+    "accent_hover": "#be123c",
+    "accent_soft": "#ffe4e6",
     "accent_text": "#ffffff",
-    "selection": "#dbeafe",
-    "selection_text": "#0c4a6e",
+    "selection": "#ffe4e6",
+    "selection_text": "#881337",
     "success": "#16a34a",
     "success_soft": "#dcfce7",
     "warning": "#d97706",
     "warning_soft": "#fef3c7",
-    "danger": "#dc2626",
+    "danger": "#b91c1c",
     "danger_soft": "#fee2e2",
-    "console_bg": "#0f172a",
-    "console_text": "#e2e8f0",
+    "console_bg": "#18181b",
+    "console_text": "#e4e4e7",
 }
 
 DARK: Dict[str, str] = {
     "name": "dark",
-    "bg": "#0b1120",
-    "surface": "#111827",
-    "surface_alt": "#162032",
-    "surface_hover": "#1e293b",
-    "border": "#1f2a3c",
-    "border_strong": "#334155",
-    "text": "#e2e8f0",
-    "text_muted": "#94a3b8",
-    "text_faint": "#64748b",
-    "accent": "#38bdf8",
-    "accent_hover": "#7dd3fc",
-    "accent_soft": "#0c2a40",
-    "accent_text": "#04131f",
-    "selection": "#123a5a",
-    "selection_text": "#e0f2fe",
+    "bg": "#0f0f11",
+    "surface": "#18181b",
+    "surface_alt": "#1f1f23",
+    "surface_hover": "#27272a",
+    "border": "#27272a",
+    "border_strong": "#3f3f46",
+    "text": "#e4e4e7",
+    "text_muted": "#a1a1aa",
+    "text_faint": "#71717a",
+    "accent": "#fb7185",
+    "accent_hover": "#fda4af",
+    "accent_soft": "#3b0d18",
+    "accent_text": "#1f0509",
+    "selection": "#4c1424",
+    "selection_text": "#ffe4e6",
     "success": "#4ade80",
     "success_soft": "#0f2e1d",
     "warning": "#fbbf24",
     "warning_soft": "#33260a",
     "danger": "#f87171",
     "danger_soft": "#3a1414",
-    "console_bg": "#060a14",
-    "console_text": "#cbd5e1",
+    "console_bg": "#09090b",
+    "console_text": "#d4d4d8",
 }
+
+# Accent presets: (label, light overrides, dark overrides). The rest of the
+# palette (surfaces, text, status colors) comes from LIGHT / DARK.
+_ACCENT_KEYS = ("accent", "accent_hover", "accent_soft", "accent_text", "selection", "selection_text")
+
+
+def _accent(label, light, dark):
+    return label, dict(zip(_ACCENT_KEYS, light)), dict(zip(_ACCENT_KEYS, dark))
+
+
+ACCENTS = {
+    "red": _accent("Red", ("#e11d48", "#be123c", "#ffe4e6", "#ffffff", "#ffe4e6", "#881337"),
+                   ("#fb7185", "#fda4af", "#3b0d18", "#1f0509", "#4c1424", "#ffe4e6")),
+    "orange": _accent("Orange", ("#ea580c", "#c2410c", "#ffedd5", "#ffffff", "#ffedd5", "#7c2d12"),
+                      ("#fb923c", "#fdba74", "#3a1a08", "#1c0a02", "#4a2210", "#ffedd5")),
+    "amber": _accent("Amber", ("#d97706", "#b45309", "#fef3c7", "#ffffff", "#fef3c7", "#78350f"),
+                     ("#fbbf24", "#fcd34d", "#33260a", "#1f1402", "#45330c", "#fef3c7")),
+    "green": _accent("Green", ("#059669", "#047857", "#d1fae5", "#ffffff", "#d1fae5", "#064e3b"),
+                     ("#34d399", "#6ee7b7", "#0b2e22", "#022c22", "#0f3d2e", "#d1fae5")),
+    "teal": _accent("Teal", ("#0d9488", "#0f766e", "#ccfbf1", "#ffffff", "#ccfbf1", "#134e4a"),
+                    ("#2dd4bf", "#5eead4", "#0a2e2b", "#042f2e", "#0e3d39", "#ccfbf1")),
+    "blue": _accent("Blue", ("#0284c7", "#0369a1", "#e0f2fe", "#ffffff", "#e0f2fe", "#0c4a6e"),
+                    ("#38bdf8", "#7dd3fc", "#0c2a40", "#04131f", "#123a5a", "#e0f2fe")),
+    "indigo": _accent("Indigo", ("#4f46e5", "#4338ca", "#e0e7ff", "#ffffff", "#e0e7ff", "#312e81"),
+                      ("#818cf8", "#a5b4fc", "#1c1b4b", "#0b0a2a", "#27265e", "#e0e7ff")),
+    "violet": _accent("Violet", ("#7c3aed", "#6d28d9", "#ede9fe", "#ffffff", "#ede9fe", "#4c1d95"),
+                      ("#a78bfa", "#c4b5fd", "#24163f", "#12082a", "#311d55", "#ede9fe")),
+    "pink": _accent("Pink", ("#db2777", "#be185d", "#fce7f3", "#ffffff", "#fce7f3", "#831843"),
+                    ("#f472b6", "#f9a8d4", "#3a0f26", "#1f0514", "#4c1431", "#fce7f3")),
+    "graphite": _accent("Graphite", ("#3f3f46", "#27272a", "#e4e4e7", "#ffffff", "#e4e4e7", "#18181b"),
+                        ("#d4d4d8", "#e4e4e7", "#2a2a2e", "#18181b", "#3f3f46", "#fafafa")),
+}
+DEFAULT_ACCENT = "red"
+
+
+def make_palette(mode: str, accent: str = DEFAULT_ACCENT) -> Dict[str, str]:
+    base = DARK if mode == "dark" else LIGHT
+    _, light, dark = ACCENTS.get(accent, ACCENTS[DEFAULT_ACCENT])
+    pal = dict(base)
+    pal.update(dark if mode == "dark" else light)
+    pal["accent_name"] = accent if accent in ACCENTS else DEFAULT_ACCENT
+    return pal
 
 FONT_STACK = '"Inter", "Segoe UI Variable", "Segoe UI", "Cantarell", "Noto Sans", "Ubuntu", sans-serif'
 MONO_STACK = '"JetBrains Mono", "Fira Code", "Cascadia Code", "DejaVu Sans Mono", monospace'
@@ -600,11 +642,12 @@ class ThemeManager(QObject):
 
     def __init__(self):
         super().__init__()
-        self.palette: Dict[str, str] = LIGHT
+        self.palette: Dict[str, str] = make_palette("light")
 
-    def apply(self, name: str):
+    def apply(self, name: str, accent: str = None):
+        """Apply light/dark mode; ``accent`` defaults to the current accent preset."""
         from filecan.ui import icons  # local import to avoid cycles
-        self.palette = DARK if name == "dark" else LIGHT
+        self.palette = make_palette(name, accent or self.palette.get("accent_name", DEFAULT_ACCENT))
         app = QApplication.instance()
         if app is not None:
             app.setPalette(build_palette(self.palette))

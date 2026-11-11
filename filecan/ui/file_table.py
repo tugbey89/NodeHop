@@ -77,6 +77,73 @@ def retint_buttons(root: QWidget):
             btn.setIcon(icons.icon(name, theme.current()[color_key]))
 
 
+class PinnedParentRow(QFrame):
+    """
+    Fixed/pinned parent directory row ('..') that stays permanently at the top of the table,
+    right below the column headers, even when the user scrolls down through hundreds of files.
+    """
+    activated = pyqtSignal()
+    files_dropped = pyqtSignal(object, str)
+
+    def __init__(self, parent_table: 'FileTable'):
+        super().__init__(parent_table)
+        self.table = parent_table
+        self.setObjectName("pinnedParentRow")
+        self.setFixedHeight(30)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAcceptDrops(True)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(12, 0, 12, 0)
+        layout.setSpacing(8)
+
+        self.icon_label = QLabel()
+        self.name_label = QLabel("..")
+        self.name_label.setStyleSheet("font-weight: 600; font-size: 13px;")
+
+        layout.addWidget(self.icon_label)
+        layout.addWidget(self.name_label)
+        layout.addStretch()
+
+        self.hint_label = QLabel("Parent directory")
+        self.hint_label.setObjectName("mutedLabel")
+        layout.addWidget(self.hint_label)
+
+        self.hide()
+        self._update_theme()
+        theme.manager.changed.connect(lambda _: self._update_theme())
+
+    def _update_theme(self):
+        pal = theme.current()
+        self.icon_label.setPixmap(icons.pixmap("corner-up", pal["text_faint"], 16))
+        self.setStyleSheet(f"""
+            QFrame#pinnedParentRow {{
+                background-color: {pal["surface"]};
+                border-bottom: 1px solid {pal["border"]};
+            }}
+            QFrame#pinnedParentRow:hover {{
+                background-color: {pal["surface_hover"]};
+            }}
+        """)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.activated.emit()
+
+    def dragEnterEvent(self, event):
+        if self.table._accepts(event.mimeData()):
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        if self.table.parent_entry and self.table._accepts(event.mimeData()):
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+            self.files_dropped.emit(event.mimeData(), self.table.parent_entry["path"])
+
+
 class FileTable(QTableWidget):
     """File list with folders-first sorting, '..' pinned on top and drag & drop."""
     activated_entry = pyqtSignal(dict)  # double-click / Enter
@@ -130,6 +197,44 @@ class FileTable(QTableWidget):
 
         self.cellDoubleClicked.connect(self._on_double_clicked)
 
+        # Permanent pinned parent row below horizontal header
+        self._in_update_geometries = False
+        self.pinned_parent_row = PinnedParentRow(self)
+        self.pinned_parent_row.activated.connect(self._on_pinned_activated)
+        self.pinned_parent_row.files_dropped.connect(self.files_dropped)
+
+    def _on_pinned_activated(self):
+        if self.parent_entry:
+            self.activated_entry.emit(self.parent_entry)
+
+    def updateGeometries(self):
+        if getattr(self, "_in_update_geometries", False):
+            return
+        self._in_update_geometries = True
+        try:
+            super().updateGeometries()
+            if hasattr(self, "pinned_parent_row") and getattr(self, "parent_entry", None):
+                hh = self.horizontalHeader()
+                hdr_h = hh.height() if (hh and hh.isVisible()) else 0
+                vh = self.verticalHeader()
+                vh_w = vh.width() if (vh and vh.isVisible()) else 0
+                # Give a 30px top margin for the pinned parent row so row 0 never overlaps
+                self.setViewportMargins(vh_w, hdr_h + 30, 0, 0)
+                vw = self.viewport().width()
+                self.pinned_parent_row.setGeometry(vh_w, hdr_h, vw, 30)
+                self.pinned_parent_row.show()
+            elif hasattr(self, "pinned_parent_row"):
+                self.pinned_parent_row.hide()
+        finally:
+            self._in_update_geometries = False
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.updateGeometries()
+
+    def _update_pinned_geometry(self):
+        self.updateGeometries()
+
     # ----------------------------------------------------------- population
     def set_entries(self, entries: List[Dict[str, Any]], parent_entry: Optional[Dict[str, Any]],
                     row_builder):
@@ -158,7 +263,7 @@ class FileTable(QTableWidget):
 
     def _repopulate(self):
         selected_names = {e["name"] for e in self.selected_entries()}
-        rows = ([self.parent_entry] if self.parent_entry else []) + self._sorted_entries()
+        rows = self._sorted_entries()
         self.setUpdatesEnabled(False)
         self.setSortingEnabled(False)
         self.clearContents()
@@ -172,6 +277,7 @@ class FileTable(QTableWidget):
             if entry["name"] in selected_names:
                 self.selectRow(r)
         self.setUpdatesEnabled(True)
+        self.updateGeometries()
 
     def _on_header_clicked(self, col: int):
         if self._sort_col == col:
@@ -269,6 +375,7 @@ class BrowserPane(QFrame):
         self.setObjectName("card")
         self.current_path = ""
         self.show_hidden = False
+        self.bookmark_kind = "local"
         self._open_editors: List[QWidget] = []
 
         root = QVBoxLayout(self)
@@ -296,6 +403,8 @@ class BrowserPane(QFrame):
         top.addStretch()
         self.actions_layout = QHBoxLayout()
         self.actions_layout.setSpacing(2)
+        self.btn_filter_toggle = make_icon_button("search", "Filter files (Ctrl+F)", self._toggle_filter_bar)
+        self.actions_layout.addWidget(self.btn_filter_toggle)
         top.addLayout(self.actions_layout)
         hl.addLayout(top)
 
@@ -307,13 +416,31 @@ class BrowserPane(QFrame):
         self.path_edit.setObjectName("pathEdit")
         self.path_edit.setPlaceholderText("Path…")
         self.path_edit.returnPressed.connect(self._on_path_entered)
+        self.btn_bookmark = make_icon_button("bookmark", "Bookmarks & Favorites (Ctrl+B)", self._show_bookmarks_menu)
         self.btn_refresh = make_icon_button("refresh", "Refresh (F5)", self.refresh)
         pathrow.addWidget(self.btn_up)
         pathrow.addWidget(self.btn_home)
         pathrow.addWidget(self.path_edit, 1)
+        pathrow.addWidget(self.btn_bookmark)
         pathrow.addWidget(self.btn_refresh)
         self.path_row = pathrow
         hl.addLayout(pathrow)
+
+        # Quick Filter row (Ctrl+F)
+        self.filter_container = QWidget()
+        fl = QHBoxLayout(self.filter_container)
+        fl.setContentsMargins(0, 2, 0, 0)
+        fl.setSpacing(4)
+        self.filter_edit = QLineEdit()
+        self.filter_edit.setObjectName("filterEdit")
+        self.filter_edit.setPlaceholderText("Filter files (press Esc to clear)...")
+        self.filter_edit.textChanged.connect(self._apply_filter)
+        self.btn_close_filter = make_icon_button("x", "Close filter (Esc)", self._hide_filter_bar)
+        fl.addWidget(self.filter_edit, 1)
+        fl.addWidget(self.btn_close_filter)
+        self.filter_container.setVisible(False)
+        hl.addWidget(self.filter_container)
+
         root.addWidget(header)
 
         # Body
@@ -362,6 +489,10 @@ class BrowserPane(QFrame):
         self._shortcut("Ctrl+E", lambda: self._edit_selected())
         self._shortcut("Ctrl+Shift+N", lambda: self.create_folder())
         self._shortcut("Alt+Up", self.go_up)
+        self._shortcut("Space", self._on_space_pressed, self.table)
+        self._shortcut("Ctrl+B", self._show_bookmarks_menu)
+        self._shortcut("Ctrl+F", self._toggle_filter_bar)
+        self._shortcut("Escape", self._hide_filter_bar, self.filter_edit)
 
         theme.manager.changed.connect(self._on_theme_changed)
         self._on_theme_changed(theme.current())
@@ -371,6 +502,83 @@ class BrowserPane(QFrame):
         sc.setContext(Qt.ShortcutContext.WidgetShortcut if target else Qt.ShortcutContext.WidgetWithChildrenShortcut)
         sc.activated.connect(fn)
         return sc
+
+    def _toggle_filter_bar(self):
+        vis = not self.filter_container.isVisible()
+        self.filter_container.setVisible(vis)
+        if vis:
+            self.filter_edit.setFocus()
+            self.filter_edit.selectAll()
+        else:
+            self.filter_edit.clear()
+            self.table.setFocus()
+
+    def _hide_filter_bar(self):
+        self.filter_container.setVisible(False)
+        self.filter_edit.clear()
+        self.table.setFocus()
+
+    def _apply_filter(self, text: str):
+        query = text.strip().lower()
+        for r in range(self.table.rowCount()):
+            entry = self.table.entry_at_row(r)
+            if not entry:
+                continue
+            match = not query or (query in entry["name"].lower())
+            self.table.setRowHidden(r, not match)
+        self._update_footer()
+
+    def _show_bookmarks_menu(self):
+        menu = QMenu(self)
+        act_add = menu.addAction(icons.icon("bookmark", theme.current()["accent"]), "⭐ Bookmark current folder")
+        act_add.triggered.connect(self._add_current_bookmark)
+        menu.addSeparator()
+
+        from filecan.config import ConfigManager
+        cfg = ConfigManager()
+        bookmarks = cfg.get_bookmarks(self.bookmark_kind)
+        if bookmarks:
+            for b in bookmarks:
+                name = b.get("name", b.get("path"))
+                path = b.get("path", "")
+                act = menu.addAction(icons.icon("folder", theme.current()["text_muted"]), name)
+                act.setToolTip(path)
+                act.triggered.connect(lambda _, p=path: self.navigate_to(p))
+            menu.addSeparator()
+            act_clear = menu.addAction("Clear all bookmarks")
+            act_clear.triggered.connect(self._clear_all_bookmarks)
+        else:
+            act_empty = menu.addAction("No bookmarks yet")
+            act_empty.setEnabled(False)
+
+        menu.exec(self.btn_bookmark.mapToGlobal(self.btn_bookmark.rect().bottomLeft()))
+
+    def _add_current_bookmark(self):
+        if not self.current_path:
+            return
+        from PyQt6.QtWidgets import QInputDialog
+        default_name = os.path.basename(self.current_path.rstrip("/")) or self.current_path
+        name, ok = QInputDialog.getText(self, "Add Bookmark", "Bookmark Name:", text=default_name)
+        if ok and name.strip():
+            from filecan.config import ConfigManager
+            cfg = ConfigManager()
+            cfg.add_bookmark(self.bookmark_kind, self.current_path, name.strip())
+            self.status_message_requested.emit(f"Bookmarked: {name.strip()} ({self.current_path})")
+
+    def _clear_all_bookmarks(self):
+        from filecan.config import ConfigManager
+        cfg = ConfigManager()
+        cfg.settings[f"{self.bookmark_kind}_bookmarks"] = []
+        cfg.save_settings()
+        self.status_message_requested.emit("Bookmarks cleared.")
+
+    def _on_space_pressed(self):
+        sel = self.table.selected_entries()
+        if len(sel) == 1 and not sel[0].get("is_dir"):
+            self.open_quick_look(sel[0])
+
+    def open_quick_look(self, entry: Dict[str, Any]):
+        pass
 
     def _on_theme_changed(self, pal):
         clear_icon_cache()
@@ -406,6 +614,12 @@ class BrowserPane(QFrame):
             text = f"{n_dirs} folders · {n_files} files"
             if total:
                 text += f" · {format_size(total)}"
+
+        filter_q = self.filter_edit.text().strip()
+        if filter_q:
+            vis_count = sum(1 for r in range(self.table.rowCount()) if not self.table.isRowHidden(r))
+            text += f"  (filter: {vis_count}/{len(entries)} visible)"
+
         self.footer_label.setText(text)
 
     def build_row(self, entry: Dict[str, Any]) -> List[QTableWidgetItem]:
@@ -438,6 +652,8 @@ class BrowserPane(QFrame):
         if parent_path:
             parent_entry = {"name": "..", "path": parent_path, "is_dir": True, "size": 0, "mtime": 0}
         self.table.set_entries(entries, parent_entry, self.build_row)
+        if self.filter_edit.text().strip():
+            self._apply_filter(self.filter_edit.text())
         self.table.scrollToTop()
         self.show_table()
         self._update_footer()

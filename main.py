@@ -8,7 +8,13 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-from PyQt6.QtCore import Qt, QTimer
+# QtWebEngine must be imported before any QCoreApplication / QApplication instance is created
+try:
+    import PyQt6.QtWebEngineWidgets
+except ImportError:
+    pass
+
+from PyQt6.QtCore import QSize, Qt, QTimer
 from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
@@ -67,9 +73,17 @@ def main():
     app.setOrganizationName("NodeHopApp")
     app.setStyle("Fusion")  # consistent base for the custom theme on every desktop
 
-    icon_path = os.path.join(BASE_DIR, "assets", "icon.png")
-    if os.path.exists(icon_path):
-        app.setWindowIcon(QIcon(icon_path))
+    # Every size in one QIcon so the window manager picks the text-free icon for
+    # the taskbar / title bar (<= 32 px) and the "NodeHop" one for bigger sizes.
+    app_icon = QIcon()
+    icons_dir = os.path.join(BASE_DIR, "assets", "icons")
+    for size in (16, 22, 24, 32, 48, 64, 128, 256, 512):
+        png = os.path.join(icons_dir, f"nodehop-{size}.png")
+        if os.path.exists(png):
+            app_icon.addFile(png, QSize(size, size))
+    if app_icon.isNull() and os.path.exists(os.path.join(BASE_DIR, "assets", "icon.png")):
+        app_icon = QIcon(os.path.join(BASE_DIR, "assets", "icon.png"))
+    app.setWindowIcon(app_icon)
 
     from filecan.ui.main_window import MainWindow
     window = MainWindow()

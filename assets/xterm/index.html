@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>NodeHop Ubuntu Terminal</title>
+    <link rel="stylesheet" href="xterm.css" />
+    <style>
+        html, body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            background-color: #300a24;
+            overflow: hidden;
+            -webkit-font-smoothing: antialiased;
+            -moz-osx-font-smoothing: grayscale;
+            text-rendering: optimizeLegibility;
+        }
+        #terminal-container {
+            width: 100%;
+            height: 100%;
+            padding: 6px 8px;
+            box-sizing: border-box;
+            -webkit-font-smoothing: antialiased;
+            -moz-osx-font-smoothing: grayscale;
+            text-rendering: optimizeLegibility;
+        }
+        .xterm {
+            height: 100%;
+            -webkit-font-smoothing: antialiased;
+            -moz-osx-font-smoothing: grayscale;
+            text-rendering: optimizeLegibility;
+        }
+        .xterm-screen, .xterm-screen canvas {
+            -webkit-font-smoothing: antialiased;
+            text-rendering: optimizeLegibility;
+        }
+        .xterm .xterm-viewport {
+            overflow-y: auto;
+        }
+        /* Custom scrollbar matching Ubuntu styling */
+        .xterm-viewport::-webkit-scrollbar {
+            width: 8px;
+        }
+        .xterm-viewport::-webkit-scrollbar-track {
+            background: #200518;
+        }
+        .xterm-viewport::-webkit-scrollbar-thumb {
+            background: #501d3d;
+            border-radius: 4px;
+        }
+        .xterm-viewport::-webkit-scrollbar-thumb:hover {
+            background: #772953;
+        }
+    </style>
+    <script src="xterm.js"></script>
+    <script src="xterm-addon-fit.js"></script>
+    <script src="qwebchannel.js"></script>
+</head>
+<body>
+    <div id="terminal-container"></div>
+    <script>
+        const term = new Terminal({
+            cursorBlink: true,
+            cursorStyle: 'block',
+            fontSize: 15,
+            fontFamily: "'Ubuntu Sans Mono', 'Ubuntu Mono', 'DejaVu Sans Mono', monospace",
+            fontWeight: '400',
+            fontWeightBold: '700',
+            lineHeight: 1.25,
+            letterSpacing: 0.5,
+            allowTransparency: false,
+            drawBoldTextInBrightColors: true,
+            minimumContrastRatio: 1,
+            theme: {
+                background: '#300a24',
+                foreground: '#f3f3f3',
+                cursor: '#ffffff',
+                cursorAccent: '#300a24',
+                selectionBackground: 'rgba(180, 140, 200, 0.45)',
+                // Ubuntu GNOME 16-color palette
+                black: '#2e3436',
+                red: '#cc0000',
+                green: '#4e9a06',
+                yellow: '#c4a000',
+                blue: '#3465a4',
+                magenta: '#75507b',
+                cyan: '#06989a',
+                white: '#d3d7cf',
+                brightBlack: '#555753',
+                brightRed: '#ef2929',
+                brightGreen: '#8ae234',
+                brightYellow: '#fce94f',
+                brightBlue: '#729fcf',
+                brightMagenta: '#ad7fa8',
+                brightCyan: '#34e2e2',
+                brightWhite: '#ffffff'
+            }
+        });
+
+        const fitAddon = new FitAddon.FitAddon();
+        term.loadAddon(fitAddon);
+        term.open(document.getElementById('terminal-container'));
+
+        function reportSize() {
+            try {
+                fitAddon.fit();
+                if (window.pyBridge && window.pyBridge.on_resize) {
+                    window.pyBridge.on_resize(term.cols, term.rows);
+                }
+            } catch (e) {}
+        }
+
+        setTimeout(reportSize, 80);
+        window.addEventListener('resize', reportSize);
+
+        term.onData(function(data) {
+            if (window.pyBridge && window.pyBridge.on_input) {
+                window.pyBridge.on_input(data);
+            }
+        });
+
+        // Ubuntu terminal keyboard shortcuts (Ctrl+Shift+C for copy, Ctrl+Shift+V for paste)
+        term.attachCustomKeyEventHandler(function(e) {
+            if (e.ctrlKey && e.shiftKey && e.code === "KeyC") {
+                if (term.hasSelection()) {
+                    navigator.clipboard.writeText(term.getSelection()).catch(() => {});
+                    return false;
+                }
+            }
+            if (e.ctrlKey && e.shiftKey && e.code === "KeyV") {
+                if (window.pyBridge && window.pyBridge.paste_clipboard) {
+                    window.pyBridge.paste_clipboard();
+                }
+                return false;
+            }
+            return true;
+        });
+
+        // Right-click to paste or copy
+        window.addEventListener('contextmenu', function(e) {
+            e.preventDefault();
+            if (term.hasSelection()) {
+                navigator.clipboard.writeText(term.getSelection()).catch(() => {});
+            } else if (window.pyBridge && window.pyBridge.paste_clipboard) {
+                window.pyBridge.paste_clipboard();
+            }
+        });
+
+        window.writeToTerm = function(data) {
+            term.write(data);
+        };
+
+        window.clearTerm = function() {
+            term.clear();
+        };
+
+        window.focusTerm = function() {
+            term.focus();
+        };
+
+        // Theme switching support (Ubuntu Aubergine vs Modern Dark Slate)
+        window.setTerminalTheme = function(themeName) {
+            if (themeName === 'dark') {
+                term.options.theme = {
+                    background: '#16181f',
+                    foreground: '#e6edf3',
+                    cursor: '#58a6ff',
+                    cursorAccent: '#16181f',
+                    selectionBackground: 'rgba(56, 139, 253, 0.4)',
+                    black: '#16181f',
+                    red: '#ff7b72',
+                    green: '#3fb950',
+                    yellow: '#d29922',
+                    blue: '#58a6ff',
+                    magenta: '#bc8cff',
+                    cyan: '#39c5cf',
+                    white: '#b1bac4',
+                    brightBlack: '#6e7681',
+                    brightRed: '#ffa198',
+                    brightGreen: '#56d364',
+                    brightYellow: '#e3b341',
+                    brightBlue: '#79c0ff',
+                    brightMagenta: '#d2a8ff',
+                    brightCyan: '#56d4dd',
+                    brightWhite: '#f0f6fc'
+                };
+                document.body.style.backgroundColor = '#16181f';
+            } else {
+                term.options.theme = {
+                    background: '#300a24',
+                    foreground: '#ffffff',
+                    cursor: '#bbbbbb',
+                    cursorAccent: '#300a24',
+                    selectionBackground: 'rgba(180, 140, 200, 0.45)',
+                    black: '#2e3436',
+                    red: '#cc0000',
+                    green: '#4e9a06',
+                    yellow: '#c4a000',
+                    blue: '#3465a4',
+                    magenta: '#75507b',
+                    cyan: '#06989a',
+                    white: '#d3d7cf',
+                    brightBlack: '#555753',
+                    brightRed: '#ef2929',
+                    brightGreen: '#8ae234',
+                    brightYellow: '#fce94f',
+                    brightBlue: '#729fcf',
+                    brightMagenta: '#ad7fa8',
+                    brightCyan: '#34e2e2',
+                    brightWhite: '#eeeeec'
+                };
+                document.body.style.backgroundColor = '#300a24';
+            }
+        };
+
+        // Initialize WebChannel
+        if (typeof QWebChannel !== "undefined") {
+            new QWebChannel(qt.webChannelTransport, function (channel) {
+                window.pyBridge = channel.objects.pyBridge;
+                reportSize();
+            });
+        }
+    </script>
+</body>
+</html>
