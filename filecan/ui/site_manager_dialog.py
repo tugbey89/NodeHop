@@ -11,7 +11,7 @@ from PyQt6.QtWidgets import (
     QFileDialog, QMessageBox, QTabWidget, QTextEdit, QInputDialog,
     QAbstractItemView, QMenu, QGridLayout
 )
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QPoint
+from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal, QPoint
 from PyQt6.QtGui import QDropEvent
 
 from filecan.sftp_engine import SftpConnection
@@ -44,9 +44,13 @@ class SiteTreeWidget(QTreeWidget):
     - Reordering sites and groups
     """
     item_dropped = pyqtSignal()
+    # Emitted right after a drop has been applied, with the id of the moved item,
+    # so the dialog can redraw the tree from the saved config.
+    drag_finished = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._moved_id: Optional[str] = None
         self.setHeaderHidden(True)
         self.setIndentation(18)
         self.setAnimated(True)
@@ -90,12 +94,19 @@ class SiteTreeWidget(QTreeWidget):
         pos = event.position().toPoint()
         target_item = self.itemAt(pos)
         indicator = self.dropIndicatorPosition()
+        self._moved_id = str(dragged_item.data(0, Qt.ItemDataRole.UserRole) or "")
         self.execute_move(dragged_item, target_item, indicator)
-        # The item was already moved by execute_move. Reporting MoveAction would make
-        # QAbstractItemView.startDrag() delete the selected (= just moved) item from
-        # the view, so the site vanished until the list was rebuilt.
-        event.setDropAction(Qt.DropAction.CopyAction)
-        event.accept()
+        # The move is fully handled above. If the drop is reported as accepted, Qt's
+        # QAbstractItemView.startDrag() afterwards "removes the source", i.e. the
+        # selected (= just moved) item, and the site vanished from the group until the
+        # list was rebuilt (seen on X11 even when reporting CopyAction). Reporting the
+        # drop as ignored stops that, and the tree is then redrawn from the saved config.
+        event.setDropAction(Qt.DropAction.IgnoreAction)
+        event.ignore()
+        moved = self._moved_id or ""
+        self._moved_id = None
+        if moved:
+            QTimer.singleShot(0, lambda: self.drag_finished.emit(moved))
 
     def execute_move(self, dragged_item: QTreeWidgetItem, target_item: Optional[QTreeWidgetItem], indicator):
         if not dragged_item or target_item == dragged_item:
@@ -213,6 +224,7 @@ class SiteManagerDialog(QDialog):
         self.site_tree.itemSelectionChanged.connect(self._on_tree_selection_changed)
         self.site_tree.itemDoubleClicked.connect(self._on_tree_double_clicked)
         self.site_tree.item_dropped.connect(self._on_tree_item_dropped)
+        self.site_tree.drag_finished.connect(self._on_tree_drag_finished)
         self.site_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.site_tree.customContextMenuRequested.connect(self._show_tree_context_menu)
         left_layout.addWidget(self.site_tree)
@@ -678,6 +690,28 @@ class SiteManagerDialog(QDialog):
 
         self.site_tree.viewport().update()
         self.site_tree.update()
+
+    def _on_tree_drag_finished(self, moved_id: str):
+        """Redraw the tree from the saved order so the moved site is always visible."""
+        status = self.lbl_status.text()
+        self._load_sites_list()
+        if moved_id:
+            self._select_moved_item(moved_id)
+        self.lbl_status.setText(status)
+
+    def _select_moved_item(self, item_id: str):
+        it = self.site_tree.invisibleRootItem()
+        stack = [it.child(i) for i in range(it.childCount())]
+        while stack:
+            cur = stack.pop()
+            if cur.data(0, Qt.ItemDataRole.UserRole) == item_id:
+                parent = cur.parent()
+                if parent is not None:
+                    parent.setExpanded(True)
+                self.site_tree.setCurrentItem(cur)
+                self.site_tree.scrollToItem(cur)
+                return
+            stack.extend(cur.child(i) for i in range(cur.childCount()))
 
     def _duplicate_current_site(self):
         if not self.selected_site:
