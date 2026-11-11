@@ -314,7 +314,23 @@ class SiteManagerDialog(QDialog):
         k_layout.addWidget(self.btn_clear_key)
 
         self.edit_remote_dir = QLineEdit()
-        self.edit_remote_dir.setPlaceholderText("/home/username or leave empty")
+        self.edit_remote_dir.setPlaceholderText("/home/username/project · empty = remote home")
+
+        # Local start folder with Browse and Clear buttons
+        local_widget = QWidget()
+        l_layout = QHBoxLayout(local_widget)
+        l_layout.setContentsMargins(0, 0, 0, 0)
+        l_layout.setSpacing(4)
+        self.edit_local_dir = QLineEdit()
+        self.edit_local_dir.setPlaceholderText("~/Projects/cluster-data · empty = keep current folder")
+        self.btn_browse_local = QPushButton("Browse…")
+        self.btn_browse_local.clicked.connect(self._browse_local_dir)
+        self.btn_clear_local = QPushButton("Clear")
+        self.btn_clear_local.setToolTip("Do not change the local folder when connecting")
+        self.btn_clear_local.clicked.connect(lambda: self.edit_local_dir.clear())
+        l_layout.addWidget(self.edit_local_dir)
+        l_layout.addWidget(self.btn_browse_local)
+        l_layout.addWidget(self.btn_clear_local)
 
         form_gen.addRow("Profile Name:", self.edit_name)
         form_gen.addRow("Folder / Group:", self.combo_folder)
@@ -324,7 +340,8 @@ class SiteManagerDialog(QDialog):
         form_gen.addRow("Logon Type:", self.combo_auth)
         form_gen.addRow("Password:", self.edit_pass)
         form_gen.addRow("SSH Key:", key_widget)
-        form_gen.addRow("Initial Directory:", self.edit_remote_dir)
+        form_gen.addRow("Remote directory:", self.edit_remote_dir)
+        form_gen.addRow("Local directory:", local_widget)
 
         self.tabs.addTab(tab_general, "Server")
 
@@ -436,6 +453,18 @@ class SiteManagerDialog(QDialog):
         fn, _ = QFileDialog.getOpenFileName(self, "Select SSH Key", str(Path.home() / ".ssh"))
         if fn:
             target_line_edit.setText(fn)
+
+    def _browse_local_dir(self):
+        current = os.path.expanduser(self.edit_local_dir.text().strip()) or str(Path.home())
+        if not os.path.isdir(current):
+            current = str(Path.home())
+        path = QFileDialog.getExistingDirectory(self, "Select local start folder", current)
+        if path:
+            home = str(Path.home())
+            # Store paths under the home folder as ~/… so profiles stay portable
+            if path == home or path.startswith(home + os.sep):
+                path = "~" + path[len(home):]
+            self.edit_local_dir.setText(path)
 
     def _ensure_groups(self) -> List[str]:
         raw_groups = self.cfg.settings.get("site_groups")
@@ -563,6 +592,7 @@ class SiteManagerDialog(QDialog):
         self.edit_pass.setText(site.get("password", ""))
         self.edit_key.setText(site.get("key_path", "") if auth == "key" else "")
         self.edit_remote_dir.setText(site.get("remote_dir", ""))
+        self.edit_local_dir.setText(site.get("local_dir", ""))
 
         use_jump = site.get("use_jump", False)
         self.check_use_jump.setChecked(use_jump)
@@ -782,6 +812,7 @@ class SiteManagerDialog(QDialog):
             "password": self.edit_pass.text(),
             "key_path": self.edit_key.text().strip() if is_key else "",
             "remote_dir": self.edit_remote_dir.text().strip(),
+            "local_dir": self.edit_local_dir.text().strip(),
             "use_jump": self.check_use_jump.isChecked(),
             "jump_host": self.edit_jump_host.text().strip(),
             "jump_port": self.spin_jump_port.value(),
@@ -902,6 +933,7 @@ class SiteManagerDialog(QDialog):
             "password": "",
             "key_path": "",
             "remote_dir": "",
+            "local_dir": "",
             "use_jump": False,
             "jump_host": "",
             "jump_port": 22,

@@ -472,8 +472,8 @@ class MainWindow(QMainWindow):
         cmd = "quota -s 2>/dev/null || lfs quota -h -u $USER $HOME 2>/dev/null || df -h \"$HOME\" 2>/dev/null"
 
         def work():
-            _, stdout, _ = self.conn.exec_command(cmd, timeout=8)
-            return stdout.read().decode("utf-8", errors="replace").strip()
+            _code, out, _err = self.conn.exec_command(cmd, timeout=8)
+            return out.strip()
 
         def done(out):
             if not out:
@@ -610,6 +610,16 @@ class MainWindow(QMainWindow):
                 self.remote_pane.navigate_to(target_dir)
             else:
                 self.remote_pane.go_home()
+
+            # Per-site local start folder (only on a fresh connect, not after a reconnect)
+            local_dir = (site_config.get("local_dir") or "").strip()
+            if local_dir and not auto:
+                local_path = os.path.abspath(os.path.expanduser(local_dir))
+                if os.path.isdir(local_path):
+                    self.local_pane.navigate_to(local_path, quiet=True)
+                else:
+                    self.transfer_widget.log_message(
+                        "WARNING", f"Local start folder not found, staying in the current folder: {local_path}")
             self.transfer_widget.log_message("SUCCESS", message)
             if auto:
                 self.transfer_widget.log_message("INFO", "Reconnected. Resuming interrupted transfers.")

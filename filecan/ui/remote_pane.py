@@ -2,6 +2,7 @@ import os
 import shutil
 import subprocess
 import posixpath
+import shlex
 from typing import Any, Dict, List, Optional
 
 from PyQt6.QtCore import QMimeData, pyqtSignal
@@ -285,20 +286,18 @@ class RemotePane(BrowserPane):
             archive_name += ext
 
         dest_archive = posixpath.join(self.current_path, archive_name)
-        item_names = " ".join(f"'{e['name']}'" for e in selected)
+        item_names = " ".join(shlex.quote(e["name"]) for e in selected)
 
         if tar_flag:
-            cmd = f"cd '{self.current_path}' && tar {tar_flag} '{archive_name}' {item_names}"
+            cmd = f"cd {shlex.quote(self.current_path)} && tar {tar_flag} {shlex.quote(archive_name)} {item_names}"
         else:
-            cmd = f"cd '{self.current_path}' && zip -r '{archive_name}' {item_names}"
+            cmd = f"cd {shlex.quote(self.current_path)} && zip -r {shlex.quote(archive_name)} {item_names}"
 
         def work():
-            stdin, stdout, stderr = self.conn.exec_command(cmd, timeout=300)
-            err = stderr.read().decode("utf-8", errors="replace").strip()
-            out = stdout.read().decode("utf-8", errors="replace").strip()
-            if err and "warning" not in err.lower():
-                raise RuntimeError(err)
-            return out
+            code, out, err = self.conn.exec_command(cmd, timeout=300)
+            if code != 0:
+                raise RuntimeError(err.strip() or out.strip() or f"Command exited with code {code}")
+            return out.strip()
 
         self._run_remote_op("Compressing archive...", work, "Compression error")
 
@@ -318,17 +317,15 @@ class RemotePane(BrowserPane):
 
         lower = name.lower()
         if lower.endswith(".zip"):
-            cmd = f"cd '{self.current_path}' && unzip -o '{archive_path}'"
+            cmd = f"cd {shlex.quote(self.current_path)} && unzip -o {shlex.quote(archive_path)}"
         else:
-            cmd = f"cd '{self.current_path}' && tar -xf '{archive_path}'"
+            cmd = f"cd {shlex.quote(self.current_path)} && tar -xf {shlex.quote(archive_path)}"
 
         def work():
-            stdin, stdout, stderr = self.conn.exec_command(cmd, timeout=300)
-            err = stderr.read().decode("utf-8", errors="replace").strip()
-            out = stdout.read().decode("utf-8", errors="replace").strip()
-            if err and "warning" not in err.lower():
-                raise RuntimeError(err)
-            return out
+            code, out, err = self.conn.exec_command(cmd, timeout=300)
+            if code != 0:
+                raise RuntimeError(err.strip() or out.strip() or f"Command exited with code {code}")
+            return out.strip()
 
         self._run_remote_op("Extracting archive...", work, "Extraction error")
 

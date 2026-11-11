@@ -145,10 +145,8 @@ class SlurmJobMonitorWidget(QWidget):
         cmd = "squeue -u $USER -o '%i|%j|%P|%u|%T|%M|%D|%R' 2>&1"
 
         def work():
-            stdin, stdout, stderr = self.conn.exec_command(cmd, timeout=10)
-            out = stdout.read().decode("utf-8", errors="replace").strip()
-            err = stderr.read().decode("utf-8", errors="replace").strip()
-            return out, err
+            _code, out, err = self.conn.exec_command(cmd, timeout=10)
+            return out.strip(), err.strip()
 
         def done(res):
             self._is_refreshing = False
@@ -252,14 +250,17 @@ class SlurmJobMonitorWidget(QWidget):
         cmd = f"scontrol show job {job_id} 2>&1"
 
         def work():
-            _, stdout, _ = self.conn.exec_command(cmd, timeout=8)
-            return stdout.read().decode("utf-8", errors="replace")
+            _code, out, _err = self.conn.exec_command(cmd, timeout=8)
+            return out
 
         def done(details):
             dlg = JobDetailsDialog(job_id, details, parent=self.window())
             dlg.exec()
 
-        run_async(work, on_result=done, owner=self)
+        def failed(msg):
+            QMessageBox.warning(self, "Job details", f"Could not read job {job_id}:\n{msg}")
+
+        run_async(work, on_result=done, on_error=failed, owner=self)
 
     def _cancel_selected_job(self):
         row = self.table.currentRow()
@@ -282,14 +283,20 @@ class SlurmJobMonitorWidget(QWidget):
         cmd = f"scancel {job_id}"
 
         def work():
-            _, stdout, stderr = self.conn.exec_command(cmd, timeout=8)
-            return stdout.read().decode("utf-8", errors="replace") + stderr.read().decode("utf-8", errors="replace")
+            code, out, err = self.conn.exec_command(cmd, timeout=8)
+            if code != 0:
+                raise RuntimeError((err or out).strip() or f"scancel exited with code {code}")
+            return out + err
 
         def done(out):
             self.refresh_jobs()
             QMessageBox.information(self, "Job Cancelled", f"scancel {job_id} executed.")
 
-        run_async(work, on_result=done, owner=self)
+        def failed(msg):
+            QMessageBox.warning(self, "Cancel job", f"scancel {job_id} failed:\n{msg}")
+            self.refresh_jobs()
+
+        run_async(work, on_result=done, on_error=failed, owner=self)
 
     def _send_system_notification(self, title: str, message: str):
         if shutil.which("notify-send"):
