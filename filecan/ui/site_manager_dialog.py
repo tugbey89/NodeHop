@@ -9,10 +9,10 @@ from PyQt6.QtWidgets import (
     QTreeWidgetItem, QWidget, QFormLayout, QLineEdit, QSpinBox,
     QComboBox, QCheckBox, QPushButton, QLabel, QGroupBox,
     QFileDialog, QMessageBox, QTabWidget, QTextEdit, QInputDialog,
-    QAbstractItemView, QMenu, QGridLayout
+    QAbstractItemView, QMenu, QGridLayout, QStyledItemDelegate, QStyle, QStyleOptionViewItem
 )
-from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal, QPoint
-from PyQt6.QtGui import QDropEvent
+from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal, QPoint, QPointF, QSize
+from PyQt6.QtGui import QColor, QDropEvent, QTextLayout, QTextOption
 
 from filecan.sftp_engine import SftpConnection
 from filecan.ui import icons, theme
@@ -33,6 +33,69 @@ def _test_connection_job(site_data: Dict[str, Any]):
         finally:
             conn.close()
     return success, msg
+
+
+def _wrapped_layout(text: str, font, width: float) -> QTextLayout:
+    """Lay out text over several lines: break at spaces, "/" or "-" when possible,
+    anywhere otherwise (names like "UHeM_user/Twisted-Moire-…" have few spaces)."""
+    layout = QTextLayout(text, font)
+    opt = QTextOption()
+    opt.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+    layout.setTextOption(opt)
+    layout.beginLayout()
+    y = 0.0
+    while True:
+        line = layout.createLine()
+        if not line.isValid():
+            break
+        line.setLineWidth(width)
+        line.setPosition(QPointF(0, y))
+        y += line.height()
+    layout.endLayout()
+    return layout
+
+
+class WrappingItemDelegate(QStyledItemDelegate):
+    """Draws item text over several lines instead of eliding it with "…"."""
+    V_PAD = 4
+
+    def _text_width(self, option, index) -> int:
+        view = self.parent()
+        depth = 0
+        parent = index.parent()
+        while parent.isValid():
+            depth += 1
+            parent = parent.parent()
+        width = view.viewport().width() - view.indentation() * (depth + 1)
+        icon_w = option.decorationSize.width() + 8 if index.data(Qt.ItemDataRole.DecorationRole) is not None else 0
+        return max(40, width - icon_w - 12)
+
+    def sizeHint(self, option, index):
+        base = super().sizeHint(option, index)
+        text = index.data(Qt.ItemDataRole.DisplayRole) or ""
+        h = _wrapped_layout(text, option.font, self._text_width(option, index)).boundingRect().height()
+        return QSize(base.width(), max(base.height(), int(h + 0.999) + 2 * self.V_PAD))
+
+    def paint(self, painter, option, index):
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        text = opt.text
+        opt.text = ""  # let the style draw background, selection and icon only
+        widget = opt.widget
+        style = widget.style() if widget else None
+        if style is None:
+            return super().paint(painter, option, index)
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, widget)
+        rect = style.subElementRect(QStyle.SubElement.SE_ItemViewItemText, opt, widget).adjusted(2, 0, -2, 0)
+        layout = _wrapped_layout(text, opt.font, rect.width())
+        h = layout.boundingRect().height()
+        pal = theme.current()
+        selected = bool(opt.state & QStyle.StateFlag.State_Selected)
+        painter.save()
+        painter.setClipRect(rect)
+        painter.setPen(QColor(pal["selection_text"] if selected else pal["text"]))
+        layout.draw(painter, QPointF(rect.left(), rect.top() + max(0.0, (rect.height() - h) / 2)))
+        painter.restore()
 
 
 class SiteTreeWidget(QTreeWidget):
@@ -59,6 +122,26 @@ class SiteTreeWidget(QTreeWidget):
         self.setDropIndicatorShown(True)
         self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
         self.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self._default_delegate = self.itemDelegate()
+        self._wrap_delegate = WrappingItemDelegate(self)
+        self._wrap = False
+
+    def set_wrap_names(self, wrap: bool):
+        """Show long site names on several lines (True) or elided with "…" (False)."""
+        self._wrap = bool(wrap)
+        self.setUniformRowHeights(False)
+        self.setWordWrap(self._wrap)
+        self.setTextElideMode(Qt.TextElideMode.ElideNone if self._wrap else Qt.TextElideMode.ElideRight)
+        self.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff if self._wrap else Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setItemDelegate(self._wrap_delegate if self._wrap else self._default_delegate)
+        self.scheduleDelayedItemsLayout()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._wrap:
+            # Row heights depend on the width: re-measure after the splitter moves
+            self.scheduleDelayedItemsLayout()
 
     def mousePressEvent(self, event):
         # Deselect any item when clicking on empty viewport space
@@ -220,7 +303,14 @@ class SiteManagerDialog(QDialog):
         self.site_filter.textChanged.connect(self._apply_filter)
         left_layout.addWidget(self.site_filter)
 
+        self.chk_wrap_names = QCheckBox("Wrap long names")
+        self.chk_wrap_names.setToolTip("Show long site names on several lines instead of cutting them off with …")
+        self.chk_wrap_names.setChecked(bool(self.cfg.settings.get("site_tree_wrap_names", True)))
+        left_layout.addWidget(self.chk_wrap_names)
+
         self.site_tree = SiteTreeWidget()
+        self.site_tree.set_wrap_names(self.chk_wrap_names.isChecked())
+        self.chk_wrap_names.toggled.connect(self._toggle_wrap_names)
         self.site_tree.itemSelectionChanged.connect(self._on_tree_selection_changed)
         self.site_tree.itemDoubleClicked.connect(self._on_tree_double_clicked)
         self.site_tree.item_dropped.connect(self._on_tree_item_dropped)
@@ -453,6 +543,11 @@ class SiteManagerDialog(QDialog):
         fn, _ = QFileDialog.getOpenFileName(self, "Select SSH Key", str(Path.home() / ".ssh"))
         if fn:
             target_line_edit.setText(fn)
+
+    def _toggle_wrap_names(self, checked: bool):
+        self.site_tree.set_wrap_names(checked)
+        self.cfg.settings["site_tree_wrap_names"] = bool(checked)
+        self.cfg.save_settings()
 
     def _browse_local_dir(self):
         current = os.path.expanduser(self.edit_local_dir.text().strip()) or str(Path.home())

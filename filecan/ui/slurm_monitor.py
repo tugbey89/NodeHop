@@ -1,5 +1,6 @@
 import os
 import re
+import shlex
 import shutil
 import subprocess
 from typing import Dict, Any, List, Optional
@@ -7,7 +8,7 @@ from typing import Dict, Any, List, Optional
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox,
-    QMessageBox, QAbstractItemView, QDialog, QTextEdit
+    QMessageBox, QAbstractItemView, QDialog, QTextEdit, QMenu
 )
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor
@@ -47,6 +48,7 @@ class SlurmJobMonitorWidget(QWidget):
     detects completions/failures, and allows cancellation via `scancel`.
     """
     notification_requested = pyqtSignal(str, str)  # title, message
+    open_folder_requested = pyqtSignal(str)  # remote path of a job's working directory
 
     COLS = ["Job ID", "Name", "Partition", "User", "State", "Time", "Nodes", "Reason / NodeList"]
 
@@ -87,6 +89,11 @@ class SlurmJobMonitorWidget(QWidget):
         self.btn_refresh.clicked.connect(self.refresh_jobs)
         ctrl_bar.addWidget(self.btn_refresh)
 
+        self.btn_folder = QPushButton("📂 Go to Job Folder")
+        self.btn_folder.setToolTip("Open the selected job's working directory in the remote pane")
+        self.btn_folder.clicked.connect(self._open_selected_job_folder)
+        ctrl_bar.addWidget(self.btn_folder)
+
         self.btn_details = QPushButton("ℹ Details")
         self.btn_details.clicked.connect(self._show_selected_details)
         ctrl_bar.addWidget(self.btn_details)
@@ -111,6 +118,8 @@ class SlurmJobMonitorWidget(QWidget):
         self.table.setShowGrid(False)
         self.table.setAlternatingRowColors(True)
         self.table.itemDoubleClicked.connect(lambda item: self._show_selected_details())
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._show_context_menu)
         layout.addWidget(self.table)
 
     def set_connected_state(self, connected: bool):
@@ -142,7 +151,7 @@ class SlurmJobMonitorWidget(QWidget):
         self._is_refreshing = True
         self.btn_refresh.setEnabled(False)
 
-        cmd = "squeue -u $USER -o '%i|%j|%P|%u|%T|%M|%D|%R' 2>&1"
+        cmd = "squeue -u $USER -o '%i|%j|%P|%u|%T|%M|%D|%R|%Z' 2>&1"
 
         def work():
             _code, out, err = self.conn.exec_command(cmd, timeout=10)
@@ -188,11 +197,13 @@ class SlurmJobMonitorWidget(QWidget):
                 state = parts[4].strip() if len(parts) > 4 else ""
                 runtime = parts[5].strip() if len(parts) > 5 else ""
                 nodes = parts[6].strip() if len(parts) > 6 else ""
-                reason = parts[7].strip() if len(parts) > 7 else ""
+                # Reason (%R) comes before WorkDir (%Z); keep any stray "|" in the reason
+                reason = "|".join(parts[7:-1]).strip() if len(parts) > 8 else (parts[7].strip() if len(parts) > 7 else "")
+                workdir = parts[-1].strip() if len(parts) > 8 else ""
                 current_jobs[job_id] = {
                     "id": job_id, "name": name, "partition": part,
                     "user": user, "state": state, "time": runtime,
-                    "nodes": nodes, "reason": reason
+                    "nodes": nodes, "reason": reason, "workdir": workdir
                 }
                 data_lines.append(current_jobs[job_id])
 
@@ -217,7 +228,11 @@ class SlurmJobMonitorWidget(QWidget):
         # Update table
         self.table.setRowCount(len(data_lines))
         for row, job in enumerate(data_lines):
-            self.table.setItem(row, 0, QTableWidgetItem(job["id"]))
+            id_item = QTableWidgetItem(job["id"])
+            id_item.setData(Qt.ItemDataRole.UserRole, job.get("workdir", ""))
+            if job.get("workdir"):
+                id_item.setToolTip(job["workdir"])
+            self.table.setItem(row, 0, id_item)
             self.table.setItem(row, 1, QTableWidgetItem(job["name"]))
             self.table.setItem(row, 2, QTableWidgetItem(job["partition"]))
             self.table.setItem(row, 3, QTableWidgetItem(job["user"]))
@@ -239,6 +254,54 @@ class SlurmJobMonitorWidget(QWidget):
             self.table.setItem(row, 7, QTableWidgetItem(job["reason"]))
 
         self.lbl_status.setText(f"SLURM Jobs: {len(data_lines)} active job(s)")
+
+    def _show_context_menu(self, pos):
+        item = self.table.itemAt(pos)
+        if item is None:
+            return
+        self.table.selectRow(item.row())
+        menu = QMenu(self)
+        menu.addAction("📂 Go to Job Folder", self._open_selected_job_folder)
+        menu.addAction("ℹ Details", self._show_selected_details)
+        menu.addSeparator()
+        menu.addAction("🚫 Cancel Job", self._cancel_selected_job)
+        menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    @staticmethod
+    def _parse_workdir(scontrol_output: str) -> str:
+        m = re.search(r"\bWorkDir=(\S.*?)\s*$", scontrol_output, re.MULTILINE)
+        return m.group(1).strip() if m else ""
+
+    def _open_selected_job_folder(self):
+        row = self.table.currentRow()
+        if row < 0:
+            QMessageBox.information(self, "No selection", "Please select a SLURM job first.")
+            return
+        id_item = self.table.item(row, 0)
+        job_id = id_item.text()
+        workdir = (id_item.data(Qt.ItemDataRole.UserRole) or "").strip()
+        if workdir:
+            self.open_folder_requested.emit(workdir)
+            return
+
+        # squeue gave no %Z (old SLURM, or the list came from elsewhere): ask scontrol
+        cmd = f"scontrol show job {shlex.quote(job_id)} 2>&1"
+
+        def work():
+            _code, out, _err = self.conn.exec_command(cmd, timeout=8)
+            return self._parse_workdir(out)
+
+        def done(path):
+            if path:
+                id_item.setData(Qt.ItemDataRole.UserRole, path)
+                self.open_folder_requested.emit(path)
+            else:
+                QMessageBox.warning(self, "Job folder", f"Could not find the working directory of job {job_id}.")
+
+        def failed(msg):
+            QMessageBox.warning(self, "Job folder", f"Could not read job {job_id}:\n{msg}")
+
+        run_async(work, on_result=done, on_error=failed, owner=self)
 
     def _show_selected_details(self):
         row = self.table.currentRow()

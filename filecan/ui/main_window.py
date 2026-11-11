@@ -360,6 +360,8 @@ class MainWindow(QMainWindow):
         self.local_pane.status_message_requested.connect(self._show_status_message)
         self.remote_pane.status_message_requested.connect(self._show_status_message)
         self.transfer_worker.task_completed.connect(self._on_transfer_task_completed)
+        if self.transfer_widget.slurm_widget is not None:
+            self.transfer_widget.slurm_widget.open_folder_requested.connect(self._open_job_folder)
 
     # ================================================================== theme
     def set_theme(self, theme_name: str, save: bool = True):
@@ -409,6 +411,13 @@ class MainWindow(QMainWindow):
         if state == "ok" and detail:
             title = f"{detail} — NodeHop"
         self.setWindowTitle(title)
+
+    def _open_job_folder(self, path: str):
+        """SLURM Jobs -> "Go to Job Folder": show the job's working directory in the remote pane."""
+        if not self.conn.is_connected:
+            return
+        self.remote_pane.navigate_to(path)
+        self.transfer_widget.log_message("INFO", f"Opened job folder: {path}")
 
     def _show_status_message(self, message: str):
         self.statusbar.showMessage(message, 6000)
