@@ -489,6 +489,90 @@ class TestNodeHopComprehensive(unittest.TestCase):
 
         dlg.close()
 
+    def test_empty_space_click_and_drag_into_group_visibility(self):
+        """Verifies that clicking empty space creates sites at root level and dragging into group shows immediately."""
+        from PyQt6.QtGui import QMouseEvent
+        from PyQt6.QtCore import QPointF
+        from PyQt6.QtWidgets import QAbstractItemView
+
+        cfg = ConfigManager()
+        cfg.settings["site_groups"] = ["TargetGroup"]
+        cfg.sites = [
+            {"id": "site_outside", "name": "Outside Site", "folder": "", "host": "host1", "username": "u1", "auth_type": "password"}
+        ]
+        cfg.save_settings()
+        cfg.save_sites(cfg.sites)
+
+        dlg = SiteManagerDialog(cfg)
+        dlg.resize(800, 600)
+        dlg.show()
+        app.processEvents()
+
+        tree = dlg.site_tree
+        grp_item = None
+        site_item = None
+        for i in range(tree.topLevelItemCount()):
+            it = tree.topLevelItem(i)
+            if it.data(0, Qt.ItemDataRole.UserRole) == "TargetGroup":
+                grp_item = it
+            elif it.data(0, Qt.ItemDataRole.UserRole) == "site_outside":
+                site_item = it
+
+        self.assertIsNotNone(grp_item)
+        self.assertIsNotNone(site_item)
+
+        # 1. Drag site into empty group with AboveItem (or any indicator) -> must go into group!
+        tree.execute_move(site_item, grp_item, QAbstractItemView.DropIndicatorPosition.AboveItem)
+        app.processEvents()
+
+        self.assertEqual(grp_item.childCount(), 1)
+        self.assertTrue(grp_item.isExpanded())
+        child_in_grp = grp_item.child(0)
+        self.assertEqual(child_in_grp.data(0, Qt.ItemDataRole.UserRole), "site_outside")
+        self.assertFalse(child_in_grp.isHidden())
+        self.assertEqual(cfg.get_site_by_id("site_outside")["folder"], "TargetGroup")
+
+        # 2. Select TargetGroup
+        tree.setCurrentItem(grp_item)
+        self.assertEqual(len(tree.selectedItems()), 1)
+        self.assertEqual(tree.selectedItems()[0].data(0, Qt.ItemDataRole.UserRole), "TargetGroup")
+
+        # 3. Click empty space in tree viewport (below items)
+        empty_pos = QPointF(50, 500)
+        ev = QMouseEvent(QMouseEvent.Type.MouseButtonPress, empty_pos, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+        tree.mousePressEvent(ev)
+        app.processEvents()
+
+        # Selection MUST be empty!
+        self.assertEqual(len(tree.selectedItems()), 0)
+        self.assertIsNone(tree.currentItem())
+
+        # 4. Click New Site while empty space is selected -> MUST create at ROOT LEVEL (folder == "")
+        dlg._create_new_site()
+        app.processEvents()
+
+        created = cfg.sites[-1]
+        self.assertEqual(created["folder"], "")
+        self.assertEqual(created["name"], "New Connection")
+
+        # 5. When a group is selected, New Site creates inside that group
+        # Find grp_item again after tree reload
+        target_grp_item = None
+        for i in range(tree.topLevelItemCount()):
+            it = tree.topLevelItem(i)
+            if it.data(0, Qt.ItemDataRole.UserRole) == "TargetGroup":
+                target_grp_item = it
+                break
+        self.assertIsNotNone(target_grp_item)
+        tree.setCurrentItem(target_grp_item)
+        dlg._create_new_site()
+        app.processEvents()
+
+        created_in_grp = cfg.sites[-1]
+        self.assertEqual(created_in_grp["folder"], "TargetGroup")
+
+        dlg.close()
+
 
 if __name__ == "__main__":
     unittest.main()

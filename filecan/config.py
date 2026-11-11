@@ -178,6 +178,11 @@ class ConfigManager:
                 if not isinstance(loaded, list):
                     raise ValueError("sites.json must contain a list")
                 loaded = [s for s in loaded if isinstance(s, dict)]
+                for s in loaded:
+                    # Older builds could save a bool here ("New site" passed Qt's
+                    # clicked(bool) argument as the folder); treat it as root level.
+                    if not isinstance(s.get("folder", ""), str):
+                        s["folder"] = ""
             except Exception:
                 # Never silently overwrite the user's saved sites: keep a backup copy
                 _backup_corrupt(SITES_FILE)

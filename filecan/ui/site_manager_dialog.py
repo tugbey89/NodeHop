@@ -56,6 +56,15 @@ class SiteTreeWidget(QTreeWidget):
         self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
         self.setDefaultDropAction(Qt.DropAction.MoveAction)
 
+    def mousePressEvent(self, event):
+        # Deselect any item when clicking on empty viewport space
+        pos = event.position().toPoint()
+        item = self.itemAt(pos)
+        if item is None:
+            self.clearSelection()
+            self.setCurrentItem(None)
+        super().mousePressEvent(event)
+
     def dragEnterEvent(self, event):
         if event.source() == self:
             event.acceptProposedAction()
@@ -82,7 +91,11 @@ class SiteTreeWidget(QTreeWidget):
         target_item = self.itemAt(pos)
         indicator = self.dropIndicatorPosition()
         self.execute_move(dragged_item, target_item, indicator)
-        event.acceptProposedAction()
+        # The item was already moved by execute_move. Reporting MoveAction would make
+        # QAbstractItemView.startDrag() delete the selected (= just moved) item from
+        # the view, so the site vanished until the list was rebuilt.
+        event.setDropAction(Qt.DropAction.CopyAction)
+        event.accept()
 
     def execute_move(self, dragged_item: QTreeWidgetItem, target_item: Optional[QTreeWidgetItem], indicator):
         if not dragged_item or target_item == dragged_item:
@@ -109,19 +122,20 @@ class SiteTreeWidget(QTreeWidget):
         if target_item is None or indicator == QAbstractItemView.DropIndicatorPosition.OnViewport:
             # Dropped onto empty area of viewport -> move to root level at end
             self.addTopLevelItem(dragged_item)
+            dragged_item.setHidden(False)
             self.setCurrentItem(dragged_item)
+            self.scrollToItem(dragged_item)
+            self.viewport().update()
             self.item_dropped.emit()
             return
 
         target_type = target_item.data(0, Qt.ItemDataRole.UserRole + 1)
         if dragged_type == "site":
             if target_type == "group":
-                if indicator == QAbstractItemView.DropIndicatorPosition.AboveItem:
-                    idx = self.indexOfTopLevelItem(target_item)
-                    self.insertTopLevelItem(max(0, idx), dragged_item)
-                else:  # OnItem or BelowItem
-                    target_item.addChild(dragged_item)
-                    target_item.setExpanded(True)
+                # Dropping a site onto a group always places it inside that group!
+                target_item.addChild(dragged_item)
+                target_item.setExpanded(True)
+                self.expandItem(target_item)
             elif target_type == "site":
                 target_parent = target_item.parent()
                 if target_parent:  # Inside a group
@@ -130,6 +144,8 @@ class SiteTreeWidget(QTreeWidget):
                         target_parent.insertChild(idx, dragged_item)
                     else:  # BelowItem or OnItem
                         target_parent.insertChild(idx + 1, dragged_item)
+                    target_parent.setExpanded(True)
+                    self.expandItem(target_parent)
                 else:  # At root level
                     idx = self.indexOfTopLevelItem(target_item)
                     if indicator == QAbstractItemView.DropIndicatorPosition.AboveItem:
@@ -147,7 +163,10 @@ class SiteTreeWidget(QTreeWidget):
             else:
                 self.insertTopLevelItem(target_idx + 1, dragged_item)
 
+        dragged_item.setHidden(False)
         self.setCurrentItem(dragged_item)
+        self.scrollToItem(dragged_item)
+        self.viewport().update()
         self.item_dropped.emit()
 
 
@@ -202,7 +221,7 @@ class SiteManagerDialog(QDialog):
         btn_grid.setSpacing(4)
         self.btn_new = QPushButton("New site")
         self.btn_new.setIcon(icons.icon("plus"))
-        self.btn_new.clicked.connect(self._create_new_site)
+        self.btn_new.clicked.connect(lambda: self._create_new_site())
 
         self.btn_new_group = QPushButton("New group")
         self.btn_new_group.setIcon(icons.icon("folder-plus"))
@@ -435,6 +454,16 @@ class SiteManagerDialog(QDialog):
 
     def _load_sites_list(self):
         self.site_tree.blockSignals(True)
+        try:
+            first_site_item = self._populate_tree()
+        finally:
+            # Never leave the tree with blocked signals (selection would stop updating the form)
+            self.site_tree.blockSignals(False)
+        self._apply_filter(self.site_filter.text())
+        if first_site_item:
+            self.site_tree.setCurrentItem(first_site_item)
+
+    def _populate_tree(self) -> Optional[QTreeWidgetItem]:
         self.site_tree.clear()
         pal = theme.current()
 
@@ -455,7 +484,8 @@ class SiteManagerDialog(QDialog):
         # Populate sites
         first_site_item: Optional[QTreeWidgetItem] = None
         for s in self.cfg.sites:
-            folder = s.get("folder", "").strip()
+            folder = s.get("folder") if isinstance(s.get("folder"), str) else ""
+            folder = folder.strip()
             parent_widget = group_items.get(folder) or self.site_tree
             item = QTreeWidgetItem(parent_widget)
             item.setText(0, s.get("name", "Unnamed"))
@@ -468,12 +498,7 @@ class SiteManagerDialog(QDialog):
             item.setData(0, Qt.ItemDataRole.UserRole + 1, "site")
             if first_site_item is None:
                 first_site_item = item
-
-        self.site_tree.blockSignals(False)
-        self._apply_filter(self.site_filter.text())
-
-        if first_site_item:
-            self.site_tree.setCurrentItem(first_site_item)
+        return first_site_item
 
     def _on_tree_selection_changed(self):
         items = self.site_tree.selectedItems()
@@ -557,14 +582,17 @@ class SiteManagerDialog(QDialog):
                 act_del = menu.addAction(icons.icon("trash", theme.current()["danger"]), "Delete")
                 act_del.triggered.connect(self._delete_current)
             elif item_type == "group":
+                grp_name = item.data(0, Qt.ItemDataRole.UserRole)
                 act_new_in_grp = menu.addAction(icons.icon("plus"), f"New site in '{item.text(0)}'")
-                act_new_in_grp.triggered.connect(self._create_new_site)
+                act_new_in_grp.triggered.connect(lambda: self._create_new_site(default_folder=grp_name))
                 menu.addSeparator()
                 act_del = menu.addAction(icons.icon("trash", theme.current()["danger"]), "Delete group")
                 act_del.triggered.connect(self._delete_current)
         else:
+            self.site_tree.clearSelection()
+            self.site_tree.setCurrentItem(None)
             act_new = menu.addAction(icons.icon("plus"), "New site")
-            act_new.triggered.connect(self._create_new_site)
+            act_new.triggered.connect(lambda: self._create_new_site(default_folder=""))
             act_new_grp = menu.addAction(icons.icon("folder-plus"), "New group")
             act_new_grp.triggered.connect(self._create_new_group)
         menu.exec(self.site_tree.viewport().mapToGlobal(pos))
@@ -641,6 +669,15 @@ class SiteManagerDialog(QDialog):
                 self.combo_folder.setCurrentText(site.get("folder", ""))
                 loc_str = f"group '{site.get('folder')}'" if site.get("folder") else "root level"
                 self.lbl_status.setText(f"Moved '{site.get('name')}' to {loc_str}.")
+            current_item.setHidden(False)
+            parent = current_item.parent()
+            if parent:
+                parent.setExpanded(True)
+                self.site_tree.expandItem(parent)
+            self.site_tree.scrollToItem(current_item)
+
+        self.site_tree.viewport().update()
+        self.site_tree.update()
 
     def _duplicate_current_site(self):
         if not self.selected_site:
@@ -807,18 +844,18 @@ class SiteManagerDialog(QDialog):
                 break
         self.lbl_status.setText(f"Created group '{group_name}'. Drag sites here or click 'New site'.")
 
-    def _create_new_site(self):
-        default_folder = ""
-        items = self.site_tree.selectedItems()
-        if items:
-            item = items[0]
-            if item.data(0, Qt.ItemDataRole.UserRole + 1) == "group":
-                default_folder = item.data(0, Qt.ItemDataRole.UserRole)
-            elif item.data(0, Qt.ItemDataRole.UserRole + 1) == "site":
-                site_id = item.data(0, Qt.ItemDataRole.UserRole)
-                site = self.cfg.get_site_by_id(site_id)
-                if site:
-                    default_folder = site.get("folder", "")
+    def _create_new_site(self, default_folder: Optional[str] = None):
+        if not isinstance(default_folder, str):
+            # Follow the tree selection: a group, or a site inside a group, puts the new
+            # site in that group; nothing selected (clicked on empty space) -> root level.
+            default_folder = ""
+            items = self.site_tree.selectedItems()
+            if items:
+                item = items[0]
+                if item.data(0, Qt.ItemDataRole.UserRole + 1) == "site":
+                    item = item.parent()
+                if item is not None and item.data(0, Qt.ItemDataRole.UserRole + 1) == "group":
+                    default_folder = item.data(0, Qt.ItemDataRole.UserRole) or ""
 
         new_site = {
             "id": str(uuid.uuid4())[:8],
