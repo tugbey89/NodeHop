@@ -5,13 +5,13 @@ from typing import Any, Dict, List, Optional
 from PyQt6.QtCore import QByteArray, Qt, QTimer
 from PyQt6.QtGui import QAction, QActionGroup, QColor, QIcon, QKeySequence, QPainter, QPixmap
 from PyQt6.QtWidgets import (
-    QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
+    QApplication, QDialog, QFrame, QHBoxLayout, QSizePolicy, QLabel, QLineEdit, QMainWindow, QMessageBox,
     QPushButton, QStatusBar, QTabWidget, QToolButton,
     QVBoxLayout, QWidget
 )
 
 from filecan.config import ConfigManager
-from filecan.ui import icons, theme
+from filecan.ui import brand, icons, theme
 from filecan.ui.async_utils import run_async, wait_for_all
 from filecan.ui.file_table import make_icon_button, retint_buttons
 from filecan.ui.widgets import PortEdit
@@ -28,7 +28,9 @@ def _field(placeholder: str, width: Optional[int] = None, password: bool = False
     e.setPlaceholderText(placeholder)
     e.setClearButtonEnabled(not password)
     if width:
-        e.setFixedWidth(width)
+        # Shrinks down to ~3/4 of its width on narrow windows instead of overlapping neighbours
+        e.setMinimumWidth(int(width * 0.74))
+        e.setMaximumWidth(width)
     if password:
         e.setEchoMode(QLineEdit.EchoMode.Password)
     return e
@@ -316,7 +318,26 @@ class MainWindow(QMainWindow):
         row = QHBoxLayout()
         row.setSpacing(8)
 
-        # Site Manager primary shortcut button on top-left (replacing logo/brand per user request)
+        # Logo + wordmark, recolored with the accent color (click: About)
+        self.brand_box = QWidget()
+        self.brand_box.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.brand_box.setToolTip("About NodeHop")
+        bb = QHBoxLayout(self.brand_box)
+        bb.setContentsMargins(0, 0, 0, 0)
+        bb.setSpacing(8)
+        self.brand_logo = QLabel()
+        self.brand_logo.setFixedSize(30, 30)
+        self.brand_name = QLabel()
+        self.brand_name.setObjectName("brandTitle")
+        self.brand_name.setTextFormat(Qt.TextFormat.RichText)
+        bb.addWidget(self.brand_logo)
+        bb.addWidget(self.brand_name)
+        self.brand_box.mousePressEvent = lambda _e: self._show_about()
+        self._update_brand(theme.current())
+        row.addWidget(self.brand_box)
+        row.addSpacing(10)
+
+        # Site Manager primary shortcut button
         self.btn_site_manager = QPushButton("Site Manager")
         self.btn_site_manager.setObjectName("primaryBtn")
         self.btn_site_manager.setProperty("iconName", "server")
@@ -331,7 +352,7 @@ class MainWindow(QMainWindow):
 
         # Quick connect
         self.qc_host = _field("Host (e.g. login.uhem.itu.edu.tr)")
-        self.qc_host.setMinimumWidth(200)
+        self.qc_host.setMinimumWidth(130)
         self.qc_user = _field("Username", 130)
         self.qc_pass = _field("Password", 130, password=True)
         self.qc_port = _port()
@@ -365,6 +386,11 @@ class MainWindow(QMainWindow):
         self.btn_quick_disconnect.clicked.connect(self.disconnect_session)
         self.btn_quick_disconnect.setVisible(False)
         row.addWidget(self.btn_quick_disconnect)
+
+        # Buttons keep their full text; the host field gives up space instead
+        for b in (self.brand_box, self.btn_site_manager, self.btn_toggle_jump,
+                  self.btn_quick_connect, self.btn_quick_disconnect):
+            b.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
 
         sep = QFrame()
         sep.setFixedWidth(1)
@@ -494,7 +520,16 @@ class MainWindow(QMainWindow):
     def _toggle_theme(self):
         self.set_theme("light" if theme.current()["name"] == "dark" else "dark")
 
+    def _update_brand(self, pal):
+        dpr = self.devicePixelRatioF() if self.isVisible() else 2.0
+        self.brand_logo.setPixmap(brand.logo_pixmap(30, "small", pal, dpr))
+        self.brand_name.setText(brand.wordmark_html(pal))
+        app = QApplication.instance()
+        if app is not None:
+            app.setWindowIcon(brand.app_icon(pal))  # title bar / taskbar follow the accent too
+
     def _on_theme_changed(self, pal):
+        self._update_brand(pal)
         self.btn_theme.setProperty("iconName", "sun" if pal["name"] == "dark" else "moon")
         retint_buttons(self.header)
         self.jump_icon.setPixmap(icons.pixmap("route", pal["text_muted"], 16))
@@ -948,6 +983,24 @@ class MainWindow(QMainWindow):
             self.cfg.save_settings()
         except Exception:
             pass
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not getattr(self, "_min_width_set", False):
+            # Never narrower than the connect bar needs with the logo mark only (no clipped buttons).
+            # Measured once shown, when styles and fonts are final.
+            self._min_width_set = True
+            shown = self.brand_name.isVisible()
+            self.brand_name.setVisible(False)
+            need = self.header.minimumSizeHint().width()
+            self.brand_name.setVisible(shown)
+            self.setMinimumWidth(max(980, need))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "brand_name"):
+            # Narrow window: keep just the logo mark so the connect bar fits
+            self.brand_name.setVisible(self.width() >= 1180)
 
     def closeEvent(self, event):
         active = sum(x.worker.active_count() for x in self.sessions)
