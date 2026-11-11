@@ -14,45 +14,33 @@ SITES_FILE = CONFIG_DIR / "sites.json"
 
 DEFAULT_SITES = [
     {
-        "id": "uhem_your_username",
-        "name": "UHeM (your_username)",
-        "host": "10.0.0.40",
+        "id": "example_direct",
+        "name": "Example Cluster (Direct)",
+        "host": "login.cluster.example.edu",
         "port": 22,
         "username": "your_username",
         "auth_type": "password",
-        "remote_dir": "/ari/users/your_username",
+        "remote_dir": "",
         "local_dir": str(Path.home()),
         "use_jump": False,
-        "notes": "UHeM Supercomputing Cluster Direct Access"
+        "notes": "Direct SSH/SFTP access (public host or via VPN)"
     },
     {
-        "id": "truba_your_username",
-        "name": "TRUBA (your_username)",
-        "host": "172.16.0.11",
-        "port": 22,
-        "username": "your_username",
-        "auth_type": "password",
-        "remote_dir": "/truba/home/",
-        "local_dir": str(Path.home()),
-        "use_jump": False,
-        "notes": "TRUBA National Cluster Direct Access"
-    },
-    {
-        "id": "school_jump_sample",
-        "name": "School Cluster (Jump Host Example)",
+        "id": "example_jump",
+        "name": "Example Cluster (Jump Host)",
         "host": "10.0.0.100",
         "port": 22,
         "username": "cluster_user",
         "auth_type": "password",
-        "remote_dir": "/home/",
+        "remote_dir": "",
         "local_dir": str(Path.home()),
         "use_jump": True,
-        "jump_host": "192.168.1.50",
+        "jump_host": "100.64.0.10",
         "jump_port": 22,
-        "jump_user": "school_pc_user",
+        "jump_user": "lab_pc_user",
         "jump_auth_type": "password",
         "jump_key_path": "",
-        "notes": "ProxyJump from home through lab PC into internal cluster"
+        "notes": "ProxyJump through a lab PC (e.g. its Tailscale address) into an internal cluster"
     },
     {
         "id": "localhost_test",
@@ -106,7 +94,7 @@ def parse_filezilla_sites() -> List[Dict[str, Any]]:
                 "auth_type": "password",
                 "password": password,
                 "key_path": "",
-                "remote_dir": "/ari/users/" + user if "uhem" in name.lower() or "10.0.0" in host else "/",
+                "remote_dir": "",  # empty = start in the user's home directory
                 "local_dir": str(Path.home()),
                 "use_jump": False,
                 "notes": f"Imported via FileZilla sitemanager.xml ({name})"

@@ -48,7 +48,7 @@ Launch directly from the terminal:
 ```bash
 ./run.sh
 ```
-Or open **NodeHop** from your desktop application launcher.
+Or install the launcher once with `./install_desktop.sh` and open **NodeHop** from your desktop application launcher.
 
 ---
 

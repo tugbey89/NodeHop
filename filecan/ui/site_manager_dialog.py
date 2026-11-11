@@ -170,7 +170,7 @@ class SiteManagerDialog(QDialog):
         grp_layout.setHorizontalSpacing(14)
 
         self.edit_jump_host = QLineEdit()
-        self.edit_jump_host.setPlaceholderText("Lab/Jump PC IP (e.g. 192.168.1.50 or Tailscale 100.x.x.x)")
+        self.edit_jump_host.setPlaceholderText("Lab/Jump PC IP (e.g. 192.168.x.x or Tailscale 100.x.y.z)")
         self.spin_jump_port = PortEdit(22, 90)
         self.spin_jump_port.setRange(1, 65535)
         self.spin_jump_port.setValue(22)
