@@ -433,6 +433,9 @@ class SiteManagerDialog(QDialog):
         form_gen.addRow("Remote directory:", self.edit_remote_dir)
         form_gen.addRow("Local directory:", local_widget)
 
+        self.check_startup = QCheckBox("Open this site automatically when NodeHop starts (in its own tab)")
+        form_gen.addRow("Startup:", self.check_startup)
+
         self.tabs.addTab(tab_general, "Server")
 
         # Tab 2: Jump Host (ProxyJump / Bastion)
@@ -629,6 +632,11 @@ class SiteManagerDialog(QDialog):
             sub = f"{s.get('username', '')}@{s.get('host', '')}"
             if s.get("use_jump"):
                 sub += f" via {s.get('jump_host', '')}"
+            if s.get("open_at_startup"):
+                sub += "\nOpens automatically at startup"
+                f = item.font(0)
+                f.setBold(True)  # startup sites stand out in the list
+                item.setFont(0, f)
             item.setToolTip(0, sub)
             item.setData(0, Qt.ItemDataRole.UserRole, s.get("id"))
             item.setData(0, Qt.ItemDataRole.UserRole + 1, "site")
@@ -688,6 +696,7 @@ class SiteManagerDialog(QDialog):
         self.edit_key.setText(site.get("key_path", "") if auth == "key" else "")
         self.edit_remote_dir.setText(site.get("remote_dir", ""))
         self.edit_local_dir.setText(site.get("local_dir", ""))
+        self.check_startup.setChecked(bool(site.get("open_at_startup", False)))
 
         use_jump = site.get("use_jump", False)
         self.check_use_jump.setChecked(use_jump)
@@ -715,6 +724,12 @@ class SiteManagerDialog(QDialog):
                 act_conn.triggered.connect(self._connect_site)
                 act_dup = menu.addAction(icons.icon("copy"), "Duplicate (Ctrl+D)")
                 act_dup.triggered.connect(self._duplicate_current_site)
+                site = self.cfg.get_site_by_id(item.data(0, Qt.ItemDataRole.UserRole)) or {}
+                act_start = menu.addAction("Open at startup")
+                act_start.setCheckable(True)
+                act_start.setChecked(bool(site.get("open_at_startup")))
+                act_start.toggled.connect(
+                    lambda on, sid=site.get("id"): self._set_open_at_startup(sid, on))
                 menu.addSeparator()
                 act_del = menu.addAction(icons.icon("trash", theme.current()["danger"]), "Delete")
                 act_del.triggered.connect(self._delete_current)
@@ -838,6 +853,18 @@ class SiteManagerDialog(QDialog):
                 return
             stack.extend(cur.child(i) for i in range(cur.childCount()))
 
+    def _set_open_at_startup(self, site_id: str, on: bool):
+        site = self.cfg.get_site_by_id(site_id)
+        if not site:
+            return
+        site["open_at_startup"] = bool(on)
+        self.cfg.save_sites(self.cfg.sites)
+        if self.selected_site and self.selected_site.get("id") == site_id:
+            self.check_startup.setChecked(bool(on))
+        self._load_sites_list()
+        self._select_site_id(site_id)
+        self.lbl_status.setText(f"'{site.get('name')}' will {'open' if on else 'no longer open'} at startup.")
+
     def _duplicate_current_site(self):
         if not self.selected_site:
             return
@@ -854,6 +881,7 @@ class SiteManagerDialog(QDialog):
 
         new_site = dict(orig_data)
         new_site["id"] = str(uuid.uuid4())[:8]
+        new_site["open_at_startup"] = False  # a copy should not open a second session at startup
         new_site["name"] = new_name
 
         idx = next((i for i, s in enumerate(self.cfg.sites) if s.get("id") == self.selected_site.get("id")), -1)
@@ -908,6 +936,7 @@ class SiteManagerDialog(QDialog):
             "key_path": self.edit_key.text().strip() if is_key else "",
             "remote_dir": self.edit_remote_dir.text().strip(),
             "local_dir": self.edit_local_dir.text().strip(),
+            "open_at_startup": self.check_startup.isChecked(),
             "use_jump": self.check_use_jump.isChecked(),
             "jump_host": self.edit_jump_host.text().strip(),
             "jump_port": self.spin_jump_port.value(),

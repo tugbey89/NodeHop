@@ -86,6 +86,8 @@ class MainWindow(QMainWindow):
         theme.manager.palette = theme.make_palette("light", self.cfg.settings.get("accent", theme.DEFAULT_ACCENT))
         self.set_theme(self.cfg.settings.get("theme", "light"), save=False)
         self._restore_window_state()
+        # Saved sites marked "Open at startup" connect by themselves, each in its own tab
+        QTimer.singleShot(250, self._open_startup_sites)
         self._set_status("idle", "Not connected")
 
     # ================================================================== sessions (tabs)
@@ -221,6 +223,9 @@ class MainWindow(QMainWindow):
         act_sites.setShortcut(QKeySequence("Ctrl+S"))
         act_sites.triggered.connect(self.open_site_manager)
         file_menu.addAction(act_sites)
+        act_startup = QAction("Startup connections…", self)
+        act_startup.triggered.connect(self.open_startup_sites)
+        file_menu.addAction(act_startup)
 
         act_new_tab = QAction("New connection tab", self)
         act_new_tab.setShortcut(QKeySequence("Ctrl+Shift+T"))
@@ -635,6 +640,21 @@ class MainWindow(QMainWindow):
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.connect_requested and dlg.target_site_to_connect:
             self.connect_to_site(dlg.target_site_to_connect)
 
+    def open_startup_sites(self):
+        from filecan.ui.startup_sites_dialog import StartupSitesDialog
+        dlg = StartupSitesDialog(self.cfg, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            n = len(dlg.selected_ids())
+            self._show_status_message(f"{n} site(s) will open at startup." if n else "No sites open at startup.")
+
+    def _open_startup_sites(self):
+        sites = [s for s in self.cfg.sites if s.get("open_at_startup")]
+        for site in sites:
+            # Errors stay in the tab (log + red tab icon) instead of a dialog per failed site
+            self.connect_to_site(site, notify_errors=False)
+        if sites:
+            self.session_tabs.setCurrentIndex(0)
+
     def open_hpc_dialog(self):
         if not self.conn.is_connected:
             QMessageBox.information(self, "Connection required",
@@ -740,7 +760,8 @@ class MainWindow(QMainWindow):
         }
         self.connect_to_site(site_config)
 
-    def connect_to_site(self, site_config: Dict[str, Any], auto: bool = False, session: Optional[Session] = None):
+    def connect_to_site(self, site_config: Dict[str, Any], auto: bool = False, session: Optional[Session] = None,
+                        notify_errors: bool = True):
         """Connect in ``session`` (reconnects) or, for a new connection, in the current tab if it is
         free, otherwise in a new tab: existing connections stay open."""
         s = session
@@ -769,11 +790,12 @@ class MainWindow(QMainWindow):
 
         cfg = dict(site_config)
         run_async(s.conn.connect, cfg,
-                  on_result=lambda res: self._on_connection_finished(s, gen, res, cfg, auto),
-                  on_error=lambda msg: self._on_connection_finished(s, gen, (False, msg), cfg, auto),
+                  on_result=lambda res: self._on_connection_finished(s, gen, res, cfg, auto, notify_errors),
+                  on_error=lambda msg: self._on_connection_finished(s, gen, (False, msg), cfg, auto, notify_errors),
                   owner=self)
 
-    def _on_connection_finished(self, s: Session, gen: int, result, site_config: Dict[str, Any], auto: bool):
+    def _on_connection_finished(self, s: Session, gen: int, result, site_config: Dict[str, Any], auto: bool,
+                                notify_errors: bool = True):
         success, message = result
         if s.closed or gen != s.gen:
             # Tab closed or attempt cancelled meanwhile: drop the result
@@ -828,7 +850,10 @@ class MainWindow(QMainWindow):
             s.transfer_widget.log_message("ERROR", f"Connection failed: {message}")
             if not auto:
                 s.site = None
+                if not notify_errors:
+                    s.pending_site = dict(site_config)  # keep the site name on the (red) tab
                 self._update_tab(s)
+            if not auto and notify_errors:
                 QMessageBox.critical(self, "Connection error",
                                      f"Could not connect to {site_config.get('name') or site_config.get('host')}:"
                                      f"\n\n{message}")

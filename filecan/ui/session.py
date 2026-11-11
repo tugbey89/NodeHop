@@ -35,6 +35,9 @@ class Session:
         self.remote_pane.show_hidden = show_hidden
         self.remote_pane.set_auto_refresh(auto_refresh)
         self.transfer_widget = TransferWidget(self.worker, self.conn)
+        if self.transfer_widget.terminal_widget is not None:
+            # the terminal follows this tab's Remote pane, not whichever tab is on screen
+            self.transfer_widget.terminal_widget.remote_pane = self.remote_pane
 
         # Workspace: [local | remote] above the bottom panel; this widget is the tab page
         self.h_splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -90,7 +93,8 @@ class Session:
         return self.connecting or self.conn.is_connected or self.site is not None
 
     def tab_title(self) -> str:
-        site = self.site or (self.pending_site if self.connecting else None)
+        # While connecting, or after a failed attempt, the tab keeps the name of the site it tried
+        site = self.site or (self.pending_site if (self.connecting or self.status[0] == "error") else None)
         if site:
             return site.get("name") or site.get("host") or "Connection"
         return "Not connected"

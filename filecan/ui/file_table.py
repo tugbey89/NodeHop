@@ -149,6 +149,31 @@ class PinnedParentRow(QFrame):
             self.files_dropped.emit(event.mimeData(), self.table.parent_entry["path"])
 
 
+PINNED_ROW_H = 30
+
+
+class _PinnedRowHeader(QHeaderView):
+    """Column header that is ``extra`` px taller than normal; the pinned ".." row sits
+    in that extra strip. Letting QTableView itself reserve the space (instead of
+    changing the viewport margins after it) keeps its layout and scroll range
+    consistent; adjusting the margins fought QTableView's own layout pass and could
+    loop until the window stopped responding."""
+
+    def __init__(self, parent=None):
+        super().__init__(Qt.Orientation.Horizontal, parent)
+        self.extra = 0
+
+    def sizeHint(self):
+        s = super().sizeHint()
+        s.setHeight(s.height() + self.extra)
+        return s
+
+    def paintSection(self, painter, rect, logical_index):
+        if self.extra:
+            rect = rect.adjusted(0, 0, 0, -self.extra)  # labels stay in the normal header strip
+        super().paintSection(painter, rect, logical_index)
+
+
 class FileTable(QTableWidget):
     """File list with folders-first sorting, '..' pinned on top and drag & drop."""
     activated_entry = pyqtSignal(dict)  # double-click / Enter
@@ -164,9 +189,12 @@ class FileTable(QTableWidget):
         self._sort_desc = False
         self.drag_payload_fn = None  # callable(entries) -> QMimeData
 
+        self._pin_header = _PinnedRowHeader(self)
+        self.setHorizontalHeader(self._pin_header)
         self.setColumnCount(len(columns))
         self.setHorizontalHeaderLabels([c.upper() for c in columns])
         hdr = self.horizontalHeader()
+        hdr.setSectionsClickable(True)
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         for c in range(1, len(columns)):
             hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
@@ -202,8 +230,7 @@ class FileTable(QTableWidget):
 
         self.cellDoubleClicked.connect(self._on_double_clicked)
 
-        # Permanent pinned parent row below horizontal header
-        self._in_update_geometries = False
+        # Permanent pinned parent row in the bottom strip of the (taller) header
         self.pinned_parent_row = PinnedParentRow(self)
         self.pinned_parent_row.activated.connect(self._on_pinned_activated)
         self.pinned_parent_row.files_dropped.connect(self.files_dropped)
@@ -213,54 +240,25 @@ class FileTable(QTableWidget):
             self.activated_entry.emit(self.parent_entry)
 
     def updateGeometries(self):
-        if getattr(self, "_in_update_geometries", False):
+        super().updateGeometries()
+        row = getattr(self, "pinned_parent_row", None)
+        if row is None:
             return
-        self._in_update_geometries = True
-        # QTableView first applies a range that is 30 px too short (see
-        # _sync_vertical_scroll_range) and clamps the scroll position to it; keep it.
-        prev_scroll = self.verticalScrollBar().value()
-        try:
-            super().updateGeometries()
-            if hasattr(self, "pinned_parent_row") and getattr(self, "parent_entry", None):
-                hh = self.horizontalHeader()
-                hdr_h = hh.height() if (hh and hh.isVisible()) else 0
-                vh = self.verticalHeader()
-                vh_w = vh.width() if (vh and vh.isVisible()) else 0
-                # Give a 30px top margin for the pinned parent row so row 0 never overlaps
-                self.setViewportMargins(vh_w, hdr_h + 30, 0, 0)
-                vw = self.viewport().width()
-                self.pinned_parent_row.setGeometry(vh_w, hdr_h, vw, 30)
-                self.pinned_parent_row.show()
-            elif hasattr(self, "pinned_parent_row"):
-                self.pinned_parent_row.hide()
-            self._sync_vertical_scroll_range()
-            sb = self.verticalScrollBar()
-            if sb.value() < prev_scroll:
-                sb.setValue(min(prev_scroll, sb.maximum()))
-        finally:
-            self._in_update_geometries = False
+        if self.parent_entry and self._pin_header.extra:
+            hh = self._pin_header
+            g = hh.geometry()
+            row.setGeometry(g.x(), g.y() + g.height() - hh.extra, g.width(), hh.extra)
+            row.show()
+            row.raise_()
+        else:
+            row.hide()
 
-    def _sync_vertical_scroll_range(self):
-        """Recompute the scroll range for the current viewport height.
-
-        QTableView sizes the range before the extra 30 px margin for the pinned ".."
-        row is applied (the nested updateGeometries call is suppressed above), so the
-        last ~30 px, i.e. the bottom row, could not be reached with the mouse wheel.
-        """
-        if self.verticalScrollMode() != QAbstractItemView.ScrollMode.ScrollPerPixel:
-            return
-        sb = self.verticalScrollBar()
-        view_h = self.viewport().height()
-        content_h = self.verticalHeader().length()
-        sb.setPageStep(max(1, view_h))
-        sb.setRange(0, max(0, content_h - view_h))
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self.updateGeometries()
-
-    def _update_pinned_geometry(self):
-        self.updateGeometries()
+    def _set_pinned_row_visible(self, visible: bool):
+        extra = PINNED_ROW_H if visible else 0
+        if self._pin_header.extra != extra:
+            self._pin_header.extra = extra
+            self._pin_header.updateGeometry()
+            self.updateGeometries()
 
     # ----------------------------------------------------------- population
     def set_entries(self, entries: List[Dict[str, Any]], parent_entry: Optional[Dict[str, Any]],
@@ -268,6 +266,7 @@ class FileTable(QTableWidget):
         self.entries = list(entries)
         self.parent_entry = parent_entry
         self._row_builder = row_builder
+        self._set_pinned_row_visible(parent_entry is not None)
         self._repopulate()
 
     def _sorted_entries(self) -> List[Dict[str, Any]]:

@@ -89,6 +89,10 @@ def main():
     window = MainWindow()
     window.show()
 
+    # If the window ever freezes, log where the GUI thread was stuck (see nodehop.log)
+    from filecan.ui import stall_watch
+    window._stall_timer = stall_watch.start(_log_exception, window)
+
     # Let Ctrl+C in the terminal close the app
     import signal
     signal.signal(signal.SIGINT, lambda *_: window.close())

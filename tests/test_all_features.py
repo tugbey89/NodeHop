@@ -433,12 +433,14 @@ class TestNodeHopComprehensive(unittest.TestCase):
         self.assertIsNotNone(table.parent_entry)
         self.assertTrue(table.pinned_parent_row.isVisible())
 
-        hdr_h = table.horizontalHeader().height() if table.horizontalHeader().isVisible() else 0
+        hdr_geom = table.horizontalHeader().geometry()
         pinned_geom = table.pinned_parent_row.geometry()
         viewport_geom = table.viewport().geometry()
 
-        # Pinned row must sit right at or below the header
-        self.assertGreaterEqual(pinned_geom.top(), hdr_h - 1)
+        # The pinned row fills the reserved bottom strip of the (taller) header,
+        # below the column labels
+        self.assertEqual(pinned_geom.bottom(), hdr_geom.bottom())
+        self.assertGreaterEqual(pinned_geom.top(), hdr_geom.top() + 15)
         # Viewport must start below the pinned row (no overlap!)
         self.assertGreaterEqual(viewport_geom.top(), pinned_geom.bottom())
 

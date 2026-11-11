@@ -22,6 +22,7 @@ except ImportError:
     WEBENGINE_AVAILABLE = False
 
 from filecan.ui import icons, theme
+from filecan.ui.async_utils import run_async
 
 ASSETS_DIR = Path(__file__).resolve().parents[2] / "assets" / "xterm"
 
@@ -110,6 +111,9 @@ class EmbeddedTerminalWidget(QWidget):
     def __init__(self, sftp_connection, parent=None):
         super().__init__(parent)
         self.conn = sftp_connection
+        self.remote_pane = None  # the Remote pane of the same connection tab (set by Session)
+        self._starting = False
+        self._pending_dir: Optional[str] = None
         self.channel = None
         self.reader_thread: Optional[TerminalReaderThread] = None
 
@@ -155,24 +159,19 @@ class EmbeddedTerminalWidget(QWidget):
 
         layout.addLayout(top_bar)
 
-        # Terminal body
+        # Terminal body. The xterm.js view (a whole Chromium instance) is created only when
+        # this terminal is first shown: every connection tab has a terminal, and keeping
+        # hidden Chromium views around made switching tabs slow / "Not responding".
+        self._body_layout = layout
+        self._page_loaded = False
+        self._pending_output: list = []
+        self.web_view = None
         if WEBENGINE_AVAILABLE:
-            self.web_view = QWebEngineView()
-            self.web_view.setStyleSheet("background-color: #300a24;")
-            
-            # Setup WebChannel
-            self.bridge = PyBridge(self)
-            self.channel_web = QWebChannel()
-            self.channel_web.registerObject("pyBridge", self.bridge)
-            self.web_view.page().setWebChannel(self.channel_web)
-
-            # Load local xterm HTML
-            index_path = ASSETS_DIR / "index.html"
-            self.web_view.load(QUrl.fromLocalFile(str(index_path)))
-            layout.addWidget(self.web_view, 1)
+            self._placeholder = QWidget()
+            self._placeholder.setStyleSheet("background-color: #300a24;")
+            layout.addWidget(self._placeholder, 1)
         else:
             # Fallback for environments without WebEngine
-            self.web_view = None
             self.fallback_edit = QTextEdit()
             self.fallback_edit.setReadOnly(True)
             self.fallback_edit.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
@@ -180,63 +179,75 @@ class EmbeddedTerminalWidget(QWidget):
             layout.addWidget(self.fallback_edit, 1)
 
     def start_shell(self, start_dir: Optional[str] = None):
+        """Open an interactive shell. The SSH round-trips (channel, PTY, shell) run in the
+        background: over a jump host they can take seconds and used to freeze the window."""
         if not self.conn or not self.conn.is_connected:
             self._write_output("\r\nPlease connect to a cluster or server first.\r\n")
             return
+        if self._starting:
+            if start_dir:
+                self._pending_dir = start_dir  # cd there once the shell is up
+            return
 
         self.close_shell()
+        transport = self.conn.get_transport() if hasattr(self.conn, "get_transport") else None
+        if transport is None:
+            transport = (self.conn.ssh_client.get_transport() if self.conn.ssh_client
+                         else self.conn.target_transport)
+        if not transport:
+            self._write_output("\r\nFailed to access SSH transport.\r\n")
+            return
 
-        try:
-            transport = None
-            if self.conn.ssh_client:
-                transport = self.conn.ssh_client.get_transport()
-            elif self.conn.target_transport:
-                transport = self.conn.target_transport
+        self._ensure_view()
+        init = "export TERM=xterm-256color; export COLORTERM=truecolor"
+        start_dir = start_dir or self._remote_folder()
+        if start_dir:
+            init += f"; cd -- {shlex.quote(start_dir)}"
+        self._starting = True
+        self._pending_dir = None
+        self.lbl_status.setText("💻 <b>SSH Terminal:</b> Starting shell…")
+        self.btn_connect_term.setEnabled(False)
 
-            if not transport:
-                self._write_output("\r\nFailed to access SSH transport.\r\n")
+        def work():
+            channel = transport.open_session(timeout=20)
+            channel.get_pty(term="xterm-256color", width=120, height=32)
+            channel.invoke_shell()
+            channel.send(init + "\n")
+            return channel
+
+        def done(channel):
+            self._starting = False
+            self.btn_connect_term.setEnabled(True)
+            if not self.conn.is_connected:
+                channel.close()
                 return
-
-            self.channel = transport.open_session()
-            if not self.channel:
-                self._write_output("\r\nFailed to open interactive SSH session.\r\n")
-                return
-
-            # Request PTY with default size 120x32 and xterm-256color
-            self.channel.get_pty(term="xterm-256color", width=120, height=32)
-            self.channel.invoke_shell()
-
-            # Set up the environment and start in the folder shown in the Remote pane
-            init = "export TERM=xterm-256color; export COLORTERM=truecolor"
-            start_dir = start_dir or self._remote_folder()
-            if start_dir:
-                init += f"; cd -- {shlex.quote(start_dir)}"
-            try:
-                self.channel.send(init + "\n")
-            except Exception:
-                pass
-
+            self.channel = channel
             self.reader_thread = TerminalReaderThread(self.channel)
             self.reader_thread.data_received.connect(self._on_data_received)
             self.reader_thread.start()
 
-            host = self.conn.current_site_info.get("host", "remote")
-            user = self.conn.current_site_info.get("username", "")
+            info = self.conn.current_site_info or {}
+            host, user = info.get("host", "remote"), info.get("username", "")
             label = f"{user}@{host}" if user else host
             self.lbl_status.setText(f"💻 <b>SSH Terminal:</b> Connected to {label}")
             self.lbl_status.setStyleSheet("color: #2e7d32;")
             self.btn_connect_term.setText("🔄 Restart Shell")
+            if self._pending_dir:
+                self.open_in_folder(self._pending_dir)
+                self._pending_dir = None
+            self._fit_terminal()  # report the real size to the PTY
 
-            # Report dimensions to pty
-            self._fit_terminal()
+        def failed(msg):
+            self._starting = False
+            self.btn_connect_term.setEnabled(True)
+            self.lbl_status.setText("💻 <b>SSH Terminal:</b> Disconnected")
+            self._write_output(f"\r\nError launching shell: {msg}\r\n")
 
-        except Exception as e:
-            self._write_output(f"\r\nError launching shell: {e}\r\n")
+        run_async(work, on_result=done, on_error=failed, owner=self)
 
     def _remote_folder(self) -> str:
         """Folder currently shown in the Remote pane, else the site's Remote directory."""
-        win = self.window()
-        pane = getattr(win, "remote_pane", None)
+        pane = self.remote_pane if self.remote_pane is not None else getattr(self.window(), "remote_pane", None)
         path = (getattr(pane, "current_path", "") or "").strip() if pane is not None else ""
         if not path and self.conn is not None:
             path = ((getattr(self.conn, "current_site_info", None) or {}).get("remote_dir") or "").strip()
@@ -285,7 +296,36 @@ class EmbeddedTerminalWidget(QWidget):
     def _on_data_received(self, text: str):
         self._write_output(text)
 
+    def _ensure_view(self):
+        """Create the xterm.js view on first use."""
+        if not WEBENGINE_AVAILABLE or self.web_view is not None:
+            return
+        self.web_view = QWebEngineView()
+        self.web_view.setStyleSheet("background-color: #300a24;")
+        self.bridge = PyBridge(self)
+        self.channel_web = QWebChannel()
+        self.channel_web.registerObject("pyBridge", self.bridge)
+        self.web_view.page().setWebChannel(self.channel_web)
+        self.web_view.loadFinished.connect(self._on_page_loaded)
+        self.web_view.load(QUrl.fromLocalFile(str(ASSETS_DIR / "index.html")))
+        self._body_layout.replaceWidget(self._placeholder, self.web_view)
+        self._placeholder.deleteLater()
+
+    def _on_page_loaded(self, ok: bool):
+        self._page_loaded = bool(ok)
+        pending, self._pending_output = self._pending_output, []
+        for text in pending:
+            self._write_output(text)
+        self._fit_terminal()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._ensure_view()
+
     def _write_output(self, text: str):
+        if WEBENGINE_AVAILABLE and (self.web_view is None or not self._page_loaded):
+            self._pending_output.append(text)  # shown once the terminal page has loaded
+            return
         if self.web_view:
             js = f"window.writeToTerm && window.writeToTerm({json.dumps(text)});"
             self.web_view.page().runJavaScript(js)
@@ -299,7 +339,7 @@ class EmbeddedTerminalWidget(QWidget):
             self.fallback_edit.clear()
 
     def _fit_terminal(self):
-        if self.web_view:
+        if self.web_view and self._page_loaded:
             self.web_view.page().runJavaScript("reportSize && reportSize();")
 
     def resizeEvent(self, event):
@@ -307,15 +347,15 @@ class EmbeddedTerminalWidget(QWidget):
         self._fit_terminal()
 
     def _open_path_in_remote(self):
-        parent_win = self.window()
-        if hasattr(parent_win, "remote_pane"):
-            parent_win.remote_pane.sync_with_terminal_path()
+        pane = self.remote_pane if self.remote_pane is not None else getattr(self.window(), "remote_pane", None)
+        if pane is not None:
+            pane.sync_with_terminal_path()
         else:
             QMessageBox.information(self, "Remote Browser", "Please connect to a cluster or server first.")
 
     def _open_desktop_terminal(self):
-        parent_win = self.window()
-        if hasattr(parent_win, "remote_pane"):
-            parent_win.remote_pane.open_ssh_terminal_here()
+        pane = self.remote_pane if self.remote_pane is not None else getattr(self.window(), "remote_pane", None)
+        if pane is not None:
+            pane.open_ssh_terminal_here()
         else:
             QMessageBox.information(self, "Desktop Terminal", "Please connect to a cluster or server first.")
