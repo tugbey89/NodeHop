@@ -45,7 +45,8 @@ class SlurmJobMonitorWidget(QWidget):
     """
     Live SLURM Job Monitor for cluster jobs.
     Monitors jobs via `squeue -u $USER`, displays job state, runtime,
-    detects completions/failures, and allows cancellation via `scancel`.
+    detects completions/failures and opens a job's working folder. Jobs are
+    deliberately not cancellable from here (use scancel in the terminal).
     """
     notification_requested = pyqtSignal(str, str)  # title, message
     open_folder_requested = pyqtSignal(str)  # remote path of a job's working directory
@@ -98,10 +99,6 @@ class SlurmJobMonitorWidget(QWidget):
         self.btn_details.clicked.connect(self._show_selected_details)
         ctrl_bar.addWidget(self.btn_details)
 
-        self.btn_cancel = QPushButton("🚫 Cancel Job")
-        self.btn_cancel.setStyleSheet("color: #e53935;")
-        self.btn_cancel.clicked.connect(self._cancel_selected_job)
-        ctrl_bar.addWidget(self.btn_cancel)
 
         layout.addLayout(ctrl_bar)
 
@@ -263,8 +260,6 @@ class SlurmJobMonitorWidget(QWidget):
         menu = QMenu(self)
         menu.addAction("📂 Go to Job Folder", self._open_selected_job_folder)
         menu.addAction("ℹ Details", self._show_selected_details)
-        menu.addSeparator()
-        menu.addAction("🚫 Cancel Job", self._cancel_selected_job)
         menu.exec(self.table.viewport().mapToGlobal(pos))
 
     @staticmethod
@@ -322,42 +317,6 @@ class SlurmJobMonitorWidget(QWidget):
 
         def failed(msg):
             QMessageBox.warning(self, "Job details", f"Could not read job {job_id}:\n{msg}")
-
-        run_async(work, on_result=done, on_error=failed, owner=self)
-
-    def _cancel_selected_job(self):
-        row = self.table.currentRow()
-        if row < 0:
-            QMessageBox.information(self, "No selection", "Please select a SLURM job to cancel.")
-            return
-
-        job_id = self.table.item(row, 0).text()
-        job_name = self.table.item(row, 1).text()
-
-        confirm = QMessageBox.question(
-            self, "Confirm Cancel Job",
-            f"Are you sure you want to cancel SLURM job {job_id} ({job_name})?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No
-        )
-        if confirm != QMessageBox.StandardButton.Yes:
-            return
-
-        cmd = f"scancel {job_id}"
-
-        def work():
-            code, out, err = self.conn.exec_command(cmd, timeout=8)
-            if code != 0:
-                raise RuntimeError((err or out).strip() or f"scancel exited with code {code}")
-            return out + err
-
-        def done(out):
-            self.refresh_jobs()
-            QMessageBox.information(self, "Job Cancelled", f"scancel {job_id} executed.")
-
-        def failed(msg):
-            QMessageBox.warning(self, "Cancel job", f"scancel {job_id} failed:\n{msg}")
-            self.refresh_jobs()
 
         run_async(work, on_result=done, on_error=failed, owner=self)
 

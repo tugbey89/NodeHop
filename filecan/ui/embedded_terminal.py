@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import shlex
 import time
 from pathlib import Path
 from typing import Optional
@@ -132,6 +133,11 @@ class EmbeddedTerminalWidget(QWidget):
         self.btn_connect_term.clicked.connect(self.start_shell)
         top_bar.addWidget(self.btn_connect_term)
 
+        self.btn_cd_remote = QPushButton("📁 cd to Remote Folder")
+        self.btn_cd_remote.setToolTip("Change this terminal's directory to the folder shown in the Remote pane")
+        self.btn_cd_remote.clicked.connect(self.cd_to_remote_folder)
+        top_bar.addWidget(self.btn_cd_remote)
+
         self.btn_sync_remote = QPushButton("📂 Open Path in Remote")
         self.btn_sync_remote.setIcon(icons.icon("compass"))
         self.btn_sync_remote.setToolTip("Open this terminal's active working directory in the Remote pane (Ctrl+G)")
@@ -200,9 +206,13 @@ class EmbeddedTerminalWidget(QWidget):
             self.channel.get_pty(term="xterm-256color", width=120, height=32)
             self.channel.invoke_shell()
 
-            # Ensure remote environment exports xterm-256color and truecolor
+            # Set up the environment and start in the folder shown in the Remote pane
+            init = "export TERM=xterm-256color; export COLORTERM=truecolor"
+            start_dir = self._remote_folder()
+            if start_dir:
+                init += f"; cd -- {shlex.quote(start_dir)}"
             try:
-                self.channel.send("export TERM=xterm-256color; export COLORTERM=truecolor\n")
+                self.channel.send(init + "\n")
             except Exception:
                 pass
 
@@ -222,6 +232,26 @@ class EmbeddedTerminalWidget(QWidget):
 
         except Exception as e:
             self._write_output(f"\r\nError launching shell: {e}\r\n")
+
+    def _remote_folder(self) -> str:
+        """Folder currently shown in the Remote pane, else the site's Remote directory."""
+        win = self.window()
+        pane = getattr(win, "remote_pane", None)
+        path = (getattr(pane, "current_path", "") or "").strip() if pane is not None else ""
+        if not path and self.conn is not None:
+            path = ((getattr(self.conn, "current_site_info", None) or {}).get("remote_dir") or "").strip()
+        return path
+
+    def cd_to_remote_folder(self):
+        if not (self.channel and not self.channel.closed):
+            self.start_shell()  # a new shell already starts in the Remote folder
+            return
+        path = self._remote_folder()
+        if path:
+            try:
+                self.channel.send(f"cd -- {shlex.quote(path)}\n")
+            except Exception as e:
+                self._write_output(f"\r\nCould not change directory: {e}\r\n")
 
     def close_shell(self):
         if self.reader_thread:
