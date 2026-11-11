@@ -1,277 +1,285 @@
-import os
-from typing import Optional, List, Dict, Any
+import posixpath
+from typing import Any, Dict, List, Optional
 
-from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
-    QPushButton, QTableWidget, QTableWidgetItem, QHeaderView,
-    QMenu, QInputDialog, QMessageBox, QAbstractItemView, QStyle
+from PyQt6.QtCore import QMimeData, pyqtSignal
+from PyQt6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox
+
+from filecan.ui import theme
+from filecan.ui.async_utils import run_async
+from filecan.ui.file_editor_dialog import FileEditorDialog
+from filecan.ui.file_table import (
+    MIME_LOCAL, MIME_REMOTE, BrowserPane, encode_entries, make_icon_button, urls_to_paths
 )
-from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QIcon
 
-from filecan.utils.formatters import format_size, format_time
 
-class RemotePane(QWidget):
+class RemotePane(BrowserPane):
     """
-    Remote cluster/server filesystem browser pane with navigation,
-    sorting, context menu, and download triggering.
+    Remote server/cluster browser. All network operations run in the background so a
+    slow or stalled connection never freezes the window.
     """
-    download_requested = pyqtSignal(list, str) # list of remote dicts, target local dir
-    path_changed = pyqtSignal(str)
+    download_requested = pyqtSignal(list, str)  # list of remote dicts, target local dir
+    upload_drop_requested = pyqtSignal(list, str)  # local paths dropped here, target remote dir
+    connection_problem = pyqtSignal(str)
+
+    COLUMNS = ["Name", "Size", "Permissions", "Modified"]
 
     def __init__(self, sftp_connection, parent=None):
-        super().__init__(parent)
+        super().__init__("Remote", "server", accept_formats=[MIME_LOCAL, "text/uri-list"], own_format=MIME_REMOTE,
+                         parent=parent)
         self.conn = sftp_connection
         self.current_path = "/"
-        self.show_hidden = False
-        self._init_ui()
+        self._request_id = 0
+        self._sync_busy = False
 
-    def _init_ui(self):
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(4, 4, 4, 4)
-        layout.setSpacing(4)
+        self.btn_terminal_sync = make_icon_button("compass", "Jump to your SSH terminal's folder (Ctrl+G)",
+                                                  self.sync_with_terminal_path)
+        self.btn_new_folder = make_icon_button("folder-plus", "New folder (Ctrl+Shift+N)", self.create_folder)
+        self.btn_download = make_icon_button("download", "Download selected to the local folder",
+                                             self._download_selected)
+        self.btn_download.setProperty("iconColor", "accent")
+        for b in (self.btn_download, self.btn_new_folder, self.btn_terminal_sync):
+            self.actions_layout.addWidget(b)
+        self._on_theme_changed(theme.current())
+        self.set_connected_state(False)
 
-        # Header
-        header_layout = QHBoxLayout()
-        header_layout.setSpacing(4)
-        self.lbl_title = QLabel("🌐 <b>Uzak Sunucu / Cluster:</b>")
-        self.path_edit = QLineEdit(self.current_path)
-        self.path_edit.returnPressed.connect(self._on_path_entered)
-
-        self.btn_up = QPushButton("⬆")
-        self.btn_up.setToolTip("Bir Üst Dizine Git")
-        self.btn_up.setFixedWidth(32)
-        self.btn_up.clicked.connect(self._go_up)
-
-        self.btn_home = QPushButton("🏠")
-        self.btn_home.setToolTip("Ev Dizinine Git")
-        self.btn_home.setFixedWidth(32)
-        self.btn_home.clicked.connect(self._go_home)
-
-        self.btn_refresh = QPushButton("🔄")
-        self.btn_refresh.setToolTip("Yenile (Refresh)")
-        self.btn_refresh.setFixedWidth(32)
-        self.btn_refresh.clicked.connect(self.refresh)
-
-        header_layout.addWidget(self.lbl_title)
-        header_layout.addWidget(self.path_edit)
-        header_layout.addWidget(self.btn_up)
-        header_layout.addWidget(self.btn_home)
-        header_layout.addWidget(self.btn_refresh)
-        layout.addLayout(header_layout)
-
-        # Table
-        self.table = QTableWidget()
-        self.table.setColumnCount(4)
-        self.table.setHorizontalHeaderLabels(["Dosya Adı", "Boyut", "İzinler", "Son Değiştirme"])
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.table.setSortingEnabled(True)
-        self.table.verticalHeader().setVisible(False)
-        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.table.customContextMenuRequested.connect(self._show_context_menu)
-        self.table.cellDoubleClicked.connect(self._on_item_double_clicked)
-
-        layout.addWidget(self.table)
-
+    # ----------------------------------------------------------- state
     def set_connected_state(self, is_connected: bool, host_label: str = ""):
+        for w in (self.path_edit, self.btn_up, self.btn_home, self.btn_refresh, self.btn_terminal_sync,
+                  self.btn_new_folder, self.btn_download):
+            w.setEnabled(is_connected)
         if is_connected:
-            self.lbl_title.setText(f"🌐 <b>Uzak ({host_label}):</b>")
-            self.path_edit.setEnabled(True)
-            self.btn_up.setEnabled(True)
-            self.btn_home.setEnabled(True)
-            self.btn_refresh.setEnabled(True)
+            self.subtitle_label.setText(host_label)
         else:
-            self.lbl_title.setText("🌐 <b>Uzak Sunucu (Bağlı Değil):</b>")
+            self._request_id += 1  # drop any in-flight listing
+            self.subtitle_label.setText("not connected")
             self.path_edit.setText("")
-            self.table.setRowCount(0)
-            self.path_edit.setEnabled(False)
-            self.btn_up.setEnabled(False)
-            self.btn_home.setEnabled(False)
-            self.btn_refresh.setEnabled(False)
+            self.table.set_entries([], None, self.build_row)
+            self.footer_label.setText("")
+            self.set_busy("")
+            self.show_empty("Not connected\n\nOpen Sites (Ctrl+S) or use the quick connect bar above.")
 
-    def navigate_to(self, path: str):
+    def show_connecting(self, label: str):
+        self.subtitle_label.setText(label)
+        self.show_empty(f"Connecting to {label}…")
+
+    # ----------------------------------------------------------- navigation
+    def navigate_to(self, path: str, quiet: bool = False):
         if not self.conn.is_connected:
             return
-        try:
-            items = self.conn.list_dir(path, show_hidden=self.show_hidden)
-            self.current_path = path
+        path = path.strip() or "/"
+        self._request_id += 1
+        req = self._request_id
+        self.set_busy("Loading…")
+        self.path_edit.setEnabled(False)
+
+        def work():
+            with self.conn._lock:
+                real = self.conn.sftp.normalize(path) if self.conn.sftp else path
+            return real, self.conn.list_dir(real, show_hidden=self.show_hidden)
+
+        def done(res):
+            if req != self._request_id:
+                return  # a newer navigation superseded this one
+            real, items = res
+            self.set_busy("")
+            self.path_edit.setEnabled(True)
+            changed = real != self.current_path
+            self.current_path = real
+            self.path_edit.setText(real)
+            for e in items:
+                e["_col2"] = e.get("permissions", "")
+            parent = posixpath.dirname(real.rstrip("/")) or "/"
+            self.populate(items, parent if real != "/" else None)
+            if changed:
+                self.path_changed.emit(real)
+
+        def failed(msg):
+            if req != self._request_id:
+                return
+            self.set_busy("")
+            self.path_edit.setEnabled(True)
             self.path_edit.setText(self.current_path)
-            self.path_changed.emit(self.current_path)
-            self._populate_table(items)
-        except Exception as e:
-            QMessageBox.warning(self, "Dizin Açılamadı", f"Uzak dizin listelenemedi:\n{e}")
+            if not self.conn.check_alive():
+                self.connection_problem.emit(msg)
+                return
+            if not quiet:
+                QMessageBox.warning(self, "Remote folder", f"Could not open '{path}':\n{msg}")
+            else:
+                self.status_message_requested.emit(f"Could not list {path}: {msg}")
+
+        run_async(work, on_result=done, on_error=failed, owner=self)
 
     def refresh(self):
         if self.conn.is_connected:
-            self.navigate_to(self.current_path)
+            self.navigate_to(self.current_path, quiet=True)
 
-    def _go_home(self):
-        if self.conn.is_connected:
-            home = self.conn.get_home_dir()
-            self.navigate_to(home)
-
-    def _go_up(self):
+    def go_home(self):
         if not self.conn.is_connected:
             return
-        if self.current_path in ("/", ""):
+        run_async(self.conn.get_home_dir, on_result=self.navigate_to, owner=self)
+
+    def go_up(self):
+        if not self.conn.is_connected or self.current_path in ("/", ""):
             return
-        parent_dir = os.path.dirname(self.current_path.rstrip("/"))
-        if not parent_dir:
-            parent_dir = "/"
-        self.navigate_to(parent_dir)
+        self.navigate_to(posixpath.dirname(self.current_path.rstrip("/")) or "/")
 
-    def _on_path_entered(self):
-        p = self.path_edit.text().strip()
-        if p:
-            self.navigate_to(p)
-
-    def _populate_table(self, items: List[Dict[str, Any]]):
-        self.table.setSortingEnabled(False)
-        self.table.setRowCount(0)
-
-        # Parent directory item
-        if self.current_path != "/":
-            row = self.table.rowCount()
-            self.table.insertRow(row)
-            item_name = QTableWidgetItem("..")
-            item_name.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogToParent))
-            parent_dir = os.path.dirname(self.current_path.rstrip("/")) or "/"
-            item_name.setData(Qt.ItemDataRole.UserRole, {
-                "name": "..",
-                "path": parent_dir,
-                "is_dir": True,
-                "size": 0
-            })
-            self.table.setItem(row, 0, item_name)
-            self.table.setItem(row, 1, QTableWidgetItem("-"))
-            self.table.setItem(row, 2, QTableWidgetItem("d---------"))
-            self.table.setItem(row, 3, QTableWidgetItem("-"))
-
-        for entry in items:
-            row = self.table.rowCount()
-            self.table.insertRow(row)
-
-            item_name = QTableWidgetItem(entry["name"])
-            if entry["is_dir"]:
-                item_name.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon))
-                size_str = "-"
-            else:
-                item_name.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_FileIcon))
-                size_str = format_size(entry["size"])
-
-            item_name.setData(Qt.ItemDataRole.UserRole, entry)
-
-            item_size = QTableWidgetItem(size_str)
-            item_size.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-
-            item_perms = QTableWidgetItem(entry.get("permissions", "-"))
-            item_mtime = QTableWidgetItem(format_time(entry.get("mtime", 0)))
-
-            self.table.setItem(row, 0, item_name)
-            self.table.setItem(row, 1, item_size)
-            self.table.setItem(row, 2, item_perms)
-            self.table.setItem(row, 3, item_mtime)
-
-        self.table.setSortingEnabled(True)
-
-    def _on_item_double_clicked(self, row: int, col: int):
-        item = self.table.item(row, 0)
-        if not item:
-            return
-        entry = item.data(Qt.ItemDataRole.UserRole)
-        if not entry:
-            return
-        if entry["is_dir"]:
-            self.navigate_to(entry["path"])
-        else:
-            # Double click file -> download
-            self.download_requested.emit([entry], "")
+    def on_file_activated(self, entry: Dict[str, Any]):
+        self.download_requested.emit([entry], "")
 
     def get_selected_entries(self) -> List[Dict[str, Any]]:
-        selected_rows = set(index.row() for index in self.table.selectedIndexes())
-        entries = []
-        for r in selected_rows:
-            item = self.table.item(r, 0)
-            if item and item.text() != "..":
-                data = item.data(Qt.ItemDataRole.UserRole)
-                if data:
-                    entries.append(data)
-        return entries
+        return self.table.selected_entries()
 
-    def _show_context_menu(self, pos):
+    def _download_selected(self):
+        sel = self.table.selected_entries()
+        if not sel:
+            self.status_message_requested.emit("Select files or folders to download.")
+            return
+        self.download_requested.emit(sel, "")
+
+    # ----------------------------------------------------------- terminal sync
+    def sync_with_terminal_path(self):
+        """Jumps to the working directory of an SSH shell open on this server; cycles if several."""
+        if not self.conn.is_connected:
+            self.status_message_requested.emit("Connect to a server first.")
+            return
+        if self._sync_busy:
+            return
+        self._sync_busy = True
+        self.set_busy("Looking for terminal sessions…")
+
+        def done(term_cwds):
+            self._sync_busy = False
+            self.set_busy("")
+            if not term_cwds:
+                self.status_message_requested.emit(
+                    "No interactive shell found on this server. Open an SSH terminal to it first.")
+                return
+            if self.current_path in term_cwds:
+                idx = (term_cwds.index(self.current_path) + 1) % len(term_cwds)
+            else:
+                idx = 0
+            target = term_cwds[idx]
+            self.navigate_to(target)
+            suffix = f" ({idx + 1}/{len(term_cwds)})" if len(term_cwds) > 1 else ""
+            self.status_message_requested.emit(f"Remote folder synced to terminal{suffix}: {target}")
+
+        def failed(msg):
+            self._sync_busy = False
+            self.set_busy("")
+            self.status_message_requested.emit(f"Terminal sync failed: {msg}")
+
+        run_async(self.conn.get_active_terminal_cwds, on_result=done, on_error=failed, owner=self)
+
+    # ----------------------------------------------------------- drag & drop
+    def _make_drag_payload(self, entries: List[Dict[str, Any]]) -> QMimeData:
+        md = QMimeData()
+        md.setData(MIME_REMOTE, encode_entries(entries))
+        return md
+
+    def _on_files_dropped(self, md: QMimeData, target: str):
+        if not self.conn.is_connected:
+            self.status_message_requested.emit("Connect to a server before uploading.")
+            return
+        paths = urls_to_paths(md)
+        if paths:
+            self.upload_drop_requested.emit(paths, target or self.current_path)
+
+    # ----------------------------------------------------------- context menu
+    def build_context_menu(self, menu: QMenu, selected: List[Dict[str, Any]]):
         if not self.conn.is_connected:
             return
-        menu = QMenu(self)
-        selected = self.get_selected_entries()
-
         if selected:
-            act_dl = menu.addAction("⬇ Seçilenleri İndir (Download)")
-            act_dl.triggered.connect(lambda: self.download_requested.emit(selected, ""))
+            self.add_menu_action(menu, "Download", "download", lambda: self.download_requested.emit(selected, ""))
             menu.addSeparator()
-
             if len(selected) == 1:
-                act_rename = menu.addAction("Yeniden Adlandır")
-                act_rename.triggered.connect(lambda: self._rename_entry(selected[0]))
-
-            act_del = menu.addAction("Sil (Delete)")
-            act_del.triggered.connect(lambda: self._delete_entries(selected))
-
-            act_copy = menu.addAction("Uzak Yolu Kopyala")
-            act_copy.triggered.connect(lambda: self._copy_path(selected[0]["path"]))
+                e = selected[0]
+                if not e["is_dir"]:
+                    self.add_menu_action(menu, "Edit", "edit", lambda: self.open_file_editor(e["path"]), "F4")
+                self.add_menu_action(menu, "Rename", "rename", lambda: self.rename_entry(e), "F2")
+            self.add_menu_action(menu, "Copy remote path", "copy",
+                                 lambda: QApplication.clipboard().setText("\n".join(x["path"] for x in selected)))
             menu.addSeparator()
+            self.add_menu_action(menu, "Delete", "trash", lambda: self.delete_entries(selected), "Delete",
+                                 danger=True)
+            menu.addSeparator()
+        self.add_menu_action(menu, "New folder", "folder-plus", self.create_folder, "Ctrl+Shift+N")
+        self.add_menu_action(menu, "Jump to terminal folder", "compass", self.sync_with_terminal_path, "Ctrl+G")
+        self.add_menu_action(menu, "Copy current path", "copy",
+                             lambda: QApplication.clipboard().setText(self.current_path))
+        self.add_menu_action(menu, "Refresh", "refresh", self.refresh, "F5")
 
-        act_mkdir = menu.addAction("📁 Yeni Klasör Oluştur")
-        act_mkdir.triggered.connect(self._create_folder)
+    # ----------------------------------------------------------- actions
+    def open_file_editor(self, remote_path: str):
+        editor = FileEditorDialog(remote_path, is_remote=True, sftp_conn=self.conn, parent=self.window())
+        editor.file_saved.connect(lambda p, r: self.refresh())
+        self._track_editor(editor)
+        editor.show()
 
-        act_refresh = menu.addAction("🔄 Yenile")
-        act_refresh.triggered.connect(self.refresh)
+    def _run_remote_op(self, busy_text: str, fn, error_title: str):
+        self.set_busy(busy_text)
 
-        menu.exec(self.table.viewport().mapToGlobal(pos))
-
-    def _create_folder(self):
-        name, ok = QInputDialog.getText(self, "Yeni Klasör", "Klasör adı:")
-        if ok and name.strip():
-            new_path = self.current_path.rstrip("/") + "/" + name.strip()
-            try:
-                self.conn.mkdir(new_path)
-                self.refresh()
-            except Exception as e:
-                QMessageBox.critical(self, "Hata", f"Klasör oluşturulamadı: {e}")
-
-    def _rename_entry(self, entry: Dict[str, Any]):
-        old_path = entry["path"]
-        old_name = entry["name"]
-        new_name, ok = QInputDialog.getText(self, "Yeniden Adlandır", "Yeni isim:", text=old_name)
-        if ok and new_name.strip() and new_name.strip() != old_name:
-            new_path = self.current_path.rstrip("/") + "/" + new_name.strip()
-            try:
-                self.conn.rename(old_path, new_path)
-                self.refresh()
-            except Exception as e:
-                QMessageBox.critical(self, "Hata", f"İsim değiştirilemedi: {e}")
-
-    def _delete_entries(self, entries: List[Dict[str, Any]]):
-        reply = QMessageBox.question(
-            self, "Silme Onayı",
-            f"Uzak sunucudan {len(entries)} adet öğeyi silmek istediğinizden emin misiniz?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-        )
-        if reply == QMessageBox.StandardButton.Yes:
-            for entry in entries:
-                try:
-                    if entry["is_dir"]:
-                        self.conn.remove_dir_recursive(entry["path"])
-                    else:
-                        self.conn.remove_file(entry["path"])
-                except Exception as e:
-                    QMessageBox.warning(self, "Silinemedi", f"'{entry['name']}' silinemedi: {e}")
+        def done(_):
+            self.set_busy("")
             self.refresh()
 
-    def _copy_path(self, path: str):
-        from PyQt6.QtWidgets import QApplication
-        QApplication.clipboard().setText(path)
+        def failed(msg):
+            self.set_busy("")
+            QMessageBox.critical(self, error_title, msg)
+            self.refresh()
+
+        run_async(fn, on_result=done, on_error=failed, owner=self)
+
+    def create_folder(self):
+        if not self.conn.is_connected:
+            return
+        name, ok = QInputDialog.getText(self, "New folder", "Folder name:")
+        name = name.strip()
+        if not ok or not name:
+            return
+        if "/" in name:
+            QMessageBox.warning(self, "Invalid name", "Folder names cannot contain '/'.")
+            return
+        new_path = posixpath.join(self.current_path, name)
+        self._run_remote_op("Creating folder…", lambda: self.conn.mkdir(new_path), "Could not create folder")
+
+    def rename_entry(self, entry: Dict[str, Any]):
+        old_path = entry["path"]
+        old_name = entry["name"]
+        new_name, ok = QInputDialog.getText(self, "Rename", "New name:", text=old_name)
+        new_name = new_name.strip()
+        if not ok or not new_name or new_name == old_name:
+            return
+        if "/" in new_name:
+            QMessageBox.warning(self, "Invalid name", "Names cannot contain '/'.")
+            return
+        new_path = posixpath.join(posixpath.dirname(old_path), new_name)
+        self._run_remote_op("Renaming…", lambda: self.conn.rename(old_path, new_path), "Could not rename")
+
+    def delete_entries(self, entries: List[Dict[str, Any]]):
+        if not self.conn.is_connected:
+            return
+        names = ", ".join(e["name"] for e in entries[:3]) + ("…" if len(entries) > 3 else "")
+        reply = QMessageBox.question(
+            self, "Delete from server",
+            f"Permanently delete {len(entries)} item(s) from the remote server?\n\n{names}\n\nThis cannot be undone.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        items = list(entries)
+
+        def work():
+            errors = []
+            for e in items:
+                try:
+                    if e["is_dir"] and not e.get("is_link"):
+                        self.conn.remove_dir_recursive(e["path"])
+                    else:
+                        self.conn.remove_file(e["path"])  # symlinks are unlinked, never followed
+                except Exception as ex:  # noqa: BLE001
+                    errors.append(f"{e['name']}: {ex}")
+            if errors:
+                raise RuntimeError("Some items could not be deleted:\n\n" + "\n".join(errors[:10]))
+
+        self._run_remote_op(f"Deleting {len(items)} item(s)…", work, "Delete")

@@ -3,6 +3,7 @@ import stat
 import time
 import socket
 import threading
+import subprocess
 from typing import List, Dict, Optional, Callable, Tuple, Any
 from pathlib import Path
 
@@ -10,7 +11,7 @@ import paramiko
 from filecan.utils.formatters import format_permissions
 
 def load_private_key(key_path: str, password: Optional[str] = None) -> Optional[paramiko.PKey]:
-    """Attempts to load private key using known key types (Ed25519, RSA, ECDSA)."""
+    """Attempts to load a private key using supported key types (Ed25519, RSA, ECDSA)."""
     if not key_path or not os.path.exists(key_path):
         return None
     for key_cls in (paramiko.Ed25519Key, paramiko.RSAKey, paramiko.ECDSAKey):
@@ -22,7 +23,7 @@ def load_private_key(key_path: str, password: Optional[str] = None) -> Optional[
 
 class SftpConnection:
     """
-    Manages an active SFTP and SSH connection, supporting both direct
+    Manages active SFTP and SSH connections, supporting both direct
     and Jump Host (ProxyJump / Bastion) connections.
     """
     def __init__(self):
@@ -33,12 +34,21 @@ class SftpConnection:
         self.is_connected: bool = False
         self.current_site_info: Dict[str, Any] = {}
         self._lock = threading.RLock()
+        # Pool of idle SFTP sessions reused by the transfer workers.
+        self._pool: List[paramiko.SFTPClient] = []
+        self._pool_lock = threading.Lock()
+        self._connect_lock = threading.Lock()  # serializes connect() attempts
+        self.keepalive_interval = 30
 
     def connect(self, config: Dict[str, Any]) -> Tuple[bool, str]:
         """
         Establishes connection based on config dictionary.
         Returns (success: bool, message: str).
         """
+        with self._connect_lock:
+            return self._connect(config)
+
+    def _connect(self, config: Dict[str, Any]) -> Tuple[bool, str]:
         self.close()
         self.current_site_info = dict(config)
 
@@ -47,7 +57,8 @@ class SftpConnection:
         target_user = config.get("username", "").strip()
         target_auth = config.get("auth_type", "password")
         target_pass = config.get("password", "")
-        target_key = config.get("key_path", "")
+        # If auth_type is password, ignore any SSH key configured!
+        target_key = config.get("key_path", "") if target_auth == "key" else ""
         target_passphrase = config.get("key_passphrase", "")
 
         use_jump = config.get("use_jump", False)
@@ -56,15 +67,15 @@ class SftpConnection:
         jump_user = config.get("jump_user", "").strip()
         jump_auth = config.get("jump_auth_type", "password")
         jump_pass = config.get("jump_password", "")
-        jump_key = config.get("jump_key_path", "")
+        jump_key = config.get("jump_key_path", "") if jump_auth == "key" else ""
 
         if not target_host or not target_user:
-            return False, "Hedef sunucu adresi ve kullanıcı adı gereklidir."
+            return False, "Target host and username are required."
 
         try:
             if use_jump:
                 if not jump_host or not jump_user:
-                    return False, "Jump Host (Ara Bilgisayar) seçildi ancak sunucu veya kullanıcı adı boş."
+                    return False, "Jump Host (Intermediate host) was enabled, but host or username is empty."
 
                 # Step 1: Connect to Jump Host
                 self.jump_client = paramiko.SSHClient()
@@ -81,19 +92,24 @@ class SftpConnection:
                     password=jump_pass if not jump_pkey else None,
                     pkey=jump_pkey,
                     timeout=15,
-                    look_for_keys=False
+                    banner_timeout=20,
+                    auth_timeout=30,
+                    look_for_keys=(jump_auth == "key"),
+                    allow_agent=(jump_auth == "key")
                 )
 
                 # Step 2: Open channel through Jump Host to Target
                 jump_trans = self.jump_client.get_transport()
                 if not jump_trans:
-                    return False, "Jump host transport başlatılamadı."
+                    self.close()
+                    return False, "Failed to start Jump host transport."
 
                 dest_addr = (target_host, target_port)
-                local_addr = (jump_host, jump_port)
+                local_addr = ("127.0.0.1", 0)
                 channel = jump_trans.open_channel("direct-tcpip", dest_addr, local_addr, timeout=15)
                 if not channel:
-                    return False, f"Jump host üzerinden {target_host}:{target_port} adresine tünel açılamadı."
+                    self.close()
+                    return False, f"Failed to open tunnel to {target_host}:{target_port} via Jump host."
 
                 # Step 3: Connect SSH Transport over the channel
                 self.target_transport = paramiko.Transport(channel)
@@ -111,10 +127,12 @@ class SftpConnection:
                     try:
                         self.target_transport.auth_none(target_user)
                     except Exception:
-                        return False, "Şifre veya geçerli SSH anahtarı sağlanmadı."
+                        self.close()
+                        return False, "Password or valid SSH key not provided."
 
                 if not self.target_transport.is_authenticated():
-                    return False, f"{target_host} üzerinde kimlik doğrulanamadı."
+                    self.close()
+                    return False, f"Authentication failed on {target_host}."
 
                 self.sftp = paramiko.SFTPClient.from_transport(self.target_transport)
 
@@ -127,7 +145,7 @@ class SftpConnection:
                 if target_auth == "key" and target_key and os.path.exists(target_key):
                     target_pkey = load_private_key(target_key, target_passphrase or target_pass)
 
-                use_keys = bool(target_pkey) or (target_auth == "key")
+                use_keys = bool(target_pkey) and (target_auth == "key")
                 self.ssh_client.connect(
                     hostname=target_host,
                     port=target_port,
@@ -135,29 +153,59 @@ class SftpConnection:
                     password=target_pass if not target_pkey else None,
                     pkey=target_pkey,
                     timeout=15,
+                    banner_timeout=20,
+                    auth_timeout=30,
                     look_for_keys=use_keys,
                     allow_agent=use_keys
                 )
                 self.sftp = self.ssh_client.open_sftp()
 
+            for trans in (self.get_transport(), self.jump_client.get_transport() if self.jump_client else None):
+                if trans is not None:
+                    try:
+                        trans.set_keepalive(self.keepalive_interval)
+                    except Exception:
+                        pass
+
             self.is_connected = True
-            msg = f"{target_host} sunucusuna bağlandı"
+            msg = f"Connected to {target_host}"
             if use_jump:
-                msg += f" (Jump Host: {jump_host} üzerinden)"
+                msg += f" (via Jump Host: {jump_host})"
             return True, msg
 
+        except paramiko.ChannelException as e:
+            self.close()
+            return False, (f"Jump host could not open a tunnel to {target_host}:{target_port} "
+                           f"({e}). Check the target address and that TCP forwarding is allowed.")
         except paramiko.AuthenticationException:
             self.close()
-            return False, "Kimlik doğrulama hatası: Kullanıcı adı, şifre veya SSH anahtarı hatalı."
-        except socket.timeout:
+            return False, "Authentication failed: Invalid username, password, or SSH key."
+        except (socket.timeout, TimeoutError):
             self.close()
-            return False, "Bağlantı zaman aşımına uğradı (Timeout). Ağ bağlantısını kontrol edin."
+            return False, "Connection timed out. Please check network connection and host settings."
+        except paramiko.ssh_exception.NoValidConnectionsError:
+            self.close()
+            h, pt = (jump_host, jump_port) if use_jump else (target_host, target_port)
+            return False, f"Could not reach {h}:{pt}. The host is down, the port is wrong or a firewall blocks it."
+        except socket.gaierror:
+            self.close()
+            return False, f"Host name could not be resolved: {target_host if not use_jump else jump_host}"
+        except ConnectionRefusedError:
+            self.close()
+            return False, "Connection refused. Is the SSH service running on that host/port?"
         except Exception as e:
             self.close()
-            return False, f"Bağlantı hatası: {str(e)}"
+            return False, f"Connection error: {str(e) or e.__class__.__name__}"
 
     def close(self):
         """Closes all active SFTP and SSH connections."""
+        with self._pool_lock:
+            pool, self._pool = self._pool, []
+        for client in pool:
+            try:
+                client.close()
+            except Exception:
+                pass
         with self._lock:
             self.is_connected = False
             if self.sftp:
@@ -188,14 +236,75 @@ class SftpConnection:
                     pass
                 self.jump_client = None
 
+    def get_transport(self) -> Optional[paramiko.Transport]:
+        if self.ssh_client is not None:
+            return self.ssh_client.get_transport()
+        return self.target_transport
+
+    def check_alive(self) -> bool:
+        """Cheap, non-blocking liveness check. Marks the connection as lost if the transport died."""
+        if not self.is_connected:
+            return False
+        trans = self.get_transport()
+        if trans is None or not trans.is_active():
+            self.is_connected = False
+            return False
+        return True
+
+    def open_sftp_client(self) -> Optional[paramiko.SFTPClient]:
+        """Opens a new independent SFTP client channel over the active connection."""
+        with self._lock:
+            if not self.is_connected:
+                return None
+            try:
+                if self.ssh_client:
+                    return self.ssh_client.open_sftp()
+                if self.target_transport:
+                    return paramiko.SFTPClient.from_transport(self.target_transport)
+            except Exception:
+                return None
+        return None
+
+    def acquire_sftp(self) -> Optional[paramiko.SFTPClient]:
+        """Returns a dedicated SFTP session (reused from the pool when possible)."""
+        while True:
+            with self._pool_lock:
+                client = self._pool.pop() if self._pool else None
+            if client is None:
+                return self.open_sftp_client()
+            chan = client.get_channel()
+            if chan is not None and not chan.closed and chan.get_transport().is_active():
+                return client
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    def release_sftp(self, client: Optional[paramiko.SFTPClient], broken: bool = False):
+        """Gives a session back to the pool (or closes it if it is broken / pool is full)."""
+        if client is None:
+            return
+        if not broken and self.is_connected:
+            chan = client.get_channel()
+            if chan is not None and not chan.closed:
+                with self._pool_lock:
+                    if len(self._pool) < 8:
+                        self._pool.append(client)
+                        return
+        try:
+            client.close()
+        except Exception:
+            pass
+
     def get_home_dir(self) -> str:
         """Returns the remote user's initial or home directory."""
-        if not self.is_connected or not self.sftp:
-            return "/"
-        try:
-            return self.sftp.normalize(".")
-        except Exception:
-            return "/"
+        with self._lock:
+            if not self.is_connected or not self.sftp:
+                return "/"
+            try:
+                return self.sftp.normalize(".")
+            except Exception:
+                return "/"
 
     def list_dir(self, remote_path: str, show_hidden: bool = False) -> List[Dict[str, Any]]:
         """
@@ -204,7 +313,7 @@ class SftpConnection:
         """
         with self._lock:
             if not self.is_connected or not self.sftp:
-                raise RuntimeError("Sunucuya bağlı değilsiniz.")
+                raise RuntimeError("Not connected to server.")
 
             normalized = self.sftp.normalize(remote_path)
             items = self.sftp.listdir_attr(normalized)
@@ -222,6 +331,16 @@ class SftpConnection:
                 is_link = stat.S_ISLNK(mode)
 
                 full_path = (normalized.rstrip("/") + "/" + name) if normalized != "/" else "/" + name
+
+                # Follow symlinks so links to directories can be browsed like folders.
+                if is_link:
+                    try:
+                        target_st = self.sftp.stat(full_path)
+                        is_dir = stat.S_ISDIR(target_st.st_mode)
+                        if not is_dir:
+                            item.st_size = target_st.st_size
+                    except Exception:
+                        pass  # dangling link -> shown as a file
 
                 entry = {
                     "name": name,
@@ -248,25 +367,25 @@ class SftpConnection:
         """Creates remote directory."""
         with self._lock:
             if not self.is_connected or not self.sftp:
-                raise RuntimeError("Bağlantı yok.")
+                raise RuntimeError("Not connected to server.")
             self.sftp.mkdir(remote_path)
 
     def remove_file(self, remote_path: str):
         """Removes a single remote file."""
         with self._lock:
             if not self.is_connected or not self.sftp:
-                raise RuntimeError("Bağlantı yok.")
+                raise RuntimeError("Not connected to server.")
             self.sftp.remove(remote_path)
 
     def remove_dir_recursive(self, remote_path: str):
         """Recursively removes a remote directory and all its contents."""
         with self._lock:
             if not self.is_connected or not self.sftp:
-                raise RuntimeError("Bağlantı yok.")
+                raise RuntimeError("Not connected to server.")
 
             for item in self.sftp.listdir_attr(remote_path):
                 child_path = remote_path.rstrip("/") + "/" + item.filename
-                if stat.S_ISDIR(item.st_mode):
+                if stat.S_ISDIR(item.st_mode) and not stat.S_ISLNK(item.st_mode):
                     self.remove_dir_recursive(child_path)
                 else:
                     self.sftp.remove(child_path)
@@ -276,43 +395,131 @@ class SftpConnection:
         """Renames remote file or folder."""
         with self._lock:
             if not self.is_connected or not self.sftp:
-                raise RuntimeError("Bağlantı yok.")
+                raise RuntimeError("Not connected to server.")
             self.sftp.rename(old_path, new_path)
 
-    def exec_command(self, cmd: str, timeout: int = 15) -> Tuple[int, str, str]:
+    def exec_command(self, cmd: str, timeout: int = 30) -> Tuple[int, str, str]:
         """
         Executes an SSH command on the remote host (e.g. squeue, nvidia-smi).
-        Returns (exit_code, stdout, stderr).
+        Returns (exit_code, stdout, stderr). Runs on its own channel so it never
+        blocks directory listing or transfers.
         """
-        with self._lock:
-            if not self.is_connected:
-                raise RuntimeError("Bağlantı yok.")
+        if not self.is_connected:
+            raise RuntimeError("Not connected to server.")
+        trans = self.get_transport()
+        if trans is None or not trans.is_active():
+            raise RuntimeError("SSH session is no longer active.")
 
-            # Direct client
-            if self.ssh_client:
-                stdin, stdout, stderr = self.ssh_client.exec_command(cmd, timeout=timeout)
-                exit_code = stdout.channel.recv_exit_status()
-                return exit_code, stdout.read().decode('utf-8', errors='replace'), stderr.read().decode('utf-8', errors='replace')
-
-            # Jump Host transport channel
-            if self.target_transport:
-                channel = self.target_transport.open_session(timeout=timeout)
-                channel.exec_command(cmd)
-                stdout_data = []
-                stderr_data = []
-                while not channel.exit_status_ready():
-                    if channel.recv_ready():
-                        stdout_data.append(channel.recv(4096).decode('utf-8', errors='replace'))
-                    if channel.recv_stderr_ready():
-                        stderr_data.append(channel.recv_stderr(4096).decode('utf-8', errors='replace'))
-                    time.sleep(0.05)
-                # Read remainder
-                while channel.recv_ready():
-                    stdout_data.append(channel.recv(4096).decode('utf-8', errors='replace'))
-                while channel.recv_stderr_ready():
-                    stderr_data.append(channel.recv_stderr(4096).decode('utf-8', errors='replace'))
-                exit_code = channel.recv_exit_status()
+        channel = trans.open_session(timeout=timeout)
+        try:
+            channel.settimeout(1.0)
+            channel.exec_command(cmd)
+            out_chunks: List[bytes] = []
+            err_chunks: List[bytes] = []
+            deadline = time.time() + timeout
+            while True:
+                got = False
+                if channel.recv_ready():
+                    out_chunks.append(channel.recv(65536))
+                    got = True
+                if channel.recv_stderr_ready():
+                    err_chunks.append(channel.recv_stderr(65536))
+                    got = True
+                if channel.exit_status_ready() and not channel.recv_ready() and not channel.recv_stderr_ready():
+                    break
+                if time.time() > deadline:
+                    raise TimeoutError(f"Command timed out after {timeout} s: {cmd}")
+                if not got:
+                    time.sleep(0.03)
+            exit_code = channel.recv_exit_status()
+            return (exit_code,
+                    b"".join(out_chunks).decode("utf-8", errors="replace"),
+                    b"".join(err_chunks).decode("utf-8", errors="replace"))
+        finally:
+            try:
                 channel.close()
-                return exit_code, "".join(stdout_data), "".join(stderr_data)
+            except Exception:
+                pass
 
-            return -1, "", "Geçerli SSH oturumu bulunamadı."
+    def get_active_terminal_cwds(self) -> List[str]:
+        """
+        Detects all current working directories of active interactive terminal shells
+        (bash, zsh, sh, fish) for the current user on the remote cluster.
+        Returns a list of unique directory paths ordered by most recently active.
+        """
+        if not self.is_connected:
+            return []
+
+        # Script to query active TTYs ordered by access time, and their cwd
+        script = (
+            'for dev in $(ls -t /dev/pts/ 2>/dev/null); do '
+            '  case "$dev" in '
+            '    ptmx) continue ;; '
+            '    [0-9]*) '
+            '      tty="pts/$dev"; '
+            '      for p in $(pgrep -u "$USER" -t "$tty" 2>/dev/null); do '
+            '        c=$(readlink -e "/proc/$p/cwd" 2>/dev/null); '
+            '        if [ -n "$c" ] && [ -d "$c" ]; then '
+            '          echo "$c"; '
+            '        fi; '
+            '      done ;; '
+            '  esac; '
+            'done; '
+            'ps -u "$USER" -o pid=,tty=,comm= 2>/dev/null | while read -r pid tty comm; do '
+            '  if [ -n "$tty" ] && [ "$tty" != "?" ]; then '
+            '    case "$comm" in '
+            '      *bash*|*zsh*|*sh*|*csh*|*tcsh*|*fish*) '
+            '        c=$(readlink -e "/proc/$pid/cwd" 2>/dev/null); '
+            '        if [ -n "$c" ] && [ -d "$c" ]; then '
+            '          echo "$c"; '
+            '        fi ;; '
+            '    esac; '
+            '  fi; '
+            'done'
+        )
+        cwds = []
+        try:
+            code, stdout, stderr = self.exec_command(f"sh -c '{script}'", timeout=5)
+            if code == 0 and stdout:
+                for line in stdout.splitlines():
+                    path = line.strip()
+                    if path.startswith("/") and path not in cwds:
+                        cwds.append(path)
+        except Exception:
+            pass
+
+        # Also inspect local GNOME terminal window titles for host match
+        try:
+            target_user = self.current_site_info.get("username", "")
+            target_host = self.current_site_info.get("host", "")
+            w_out = subprocess.check_output(['xprop', '-root', '_NET_CLIENT_LIST'], text=True, timeout=2, stderr=subprocess.DEVNULL)
+            if '#' in w_out:
+                win_ids = w_out.split('#')[1].strip().split(',')
+                for wid in win_ids:
+                    wid = wid.strip()
+                    try:
+                        w_class = subprocess.check_output(['xprop', '-id', wid, 'WM_CLASS'], text=True, timeout=2, stderr=subprocess.DEVNULL).lower()
+                        if 'terminal' in w_class:
+                            w_name = subprocess.check_output(['xprop', '-id', wid, '_NET_WM_NAME'], text=True, timeout=2, stderr=subprocess.DEVNULL).strip()
+                            # Title format: username@host:path
+                            if ':' in w_name and (target_user in w_name or target_host in w_name):
+                                raw_path = w_name.split(':')[-1].strip().strip('"')
+                                if raw_path.startswith('~'):
+                                    home = self.get_home_dir()
+                                    resolved = home.rstrip('/') + raw_path[1:]
+                                    if resolved not in cwds:
+                                        cwds.append(resolved)
+                                elif raw_path.startswith('/'):
+                                    if raw_path not in cwds:
+                                        cwds.append(raw_path)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+        return cwds
+
+    def get_active_terminal_cwd(self) -> Optional[str]:
+        """Returns the most recent active terminal cwd, or None."""
+        cwds = self.get_active_terminal_cwds()
+        return cwds[0] if cwds else None

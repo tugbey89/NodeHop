@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """
-Filecan Yerel Test SFTP Sunucusu.
-Kullanıcıların harici bir sunucuya ihtiyaç duymadan Filecan'ı
-kendi bilgisayarlarında doğrudan test edebilmeleri için hazırlanmıştır.
+NodeHop Local Test SFTP Server.
+Designed for local end-to-end testing without needing an external cluster or server.
 
-Kullanım:
+Usage:
     python3 test_server.py [port]
-Varsayılan Port: 2222
-Kullanıcı Adı: testuser
-Şifre: testpassword
+Default Port: 2222
+Username: testuser
+Password: testpassword
 """
 
 import sys
@@ -20,7 +19,13 @@ from pathlib import Path
 import paramiko
 
 HOST = "127.0.0.1"
-PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 2222
+PORT = 2222
+if len(sys.argv) > 1:
+    try:
+        PORT = int(sys.argv[1])
+    except ValueError:
+        pass
+
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "test_sftp_root"))
 
 # Ensure root dir and dummy files exist
@@ -29,10 +34,11 @@ os.makedirs(os.path.join(ROOT_DIR, "ornek_proje"), exist_ok=True)
 os.makedirs(os.path.join(ROOT_DIR, "cluster_datalari"), exist_ok=True)
 
 with open(os.path.join(ROOT_DIR, "README_TEST.txt"), "w", encoding="utf-8") as f:
-    f.write("Tebrikler! Filecan yerel test sunucusuna basariyla baglandiniz.\nBu alandan dosya indirip yukleyebilirsiniz.\n")
+    f.write("Congratulations! You have successfully connected to the NodeHop local test server.\n"
+            "You can upload, download, and edit files directly in this environment.\n")
 
 with open(os.path.join(ROOT_DIR, "ornek_proje", "slurm_job.sh"), "w", encoding="utf-8") as f:
-    f.write("#!/bin/bash\n#SBATCH -p short\n#SBATCH -N 1\necho 'Test job running...'\n")
+    f.write("#!/bin/bash\n#SBATCH -p short\n#SBATCH -N 1\necho 'Test job running on cluster...'\n")
 
 KEY_PATH = os.path.join(os.path.dirname(__file__), ".test_server_key")
 if not os.path.exists(KEY_PATH):
@@ -53,7 +59,7 @@ class StubServer(paramiko.ServerInterface):
         return paramiko.AUTH_FAILED
 
     def check_channel_exec_request(self, channel, command):
-        # Stub command execution (e.g. squeue, nvidia-smi) in background thread
+        # Stub command execution (e.g. squeue, nvidia-smi, terminal sync) in background thread
         def run_exec():
             time.sleep(0.05)
             cmd_str = command.decode('utf-8', errors='replace').strip()
@@ -74,6 +80,9 @@ class StubServer(paramiko.ServerInterface):
                 channel.send("Filesystem     1K-blocks      Used Available Use% Mounted on\n"
                              "/dev/root       98858924  24521400  74320800  25% /\n"
                              "/truba/home    500000000  84210000 415790000  17% /truba/home\n")
+            elif "readlink" in cmd_str or "pts" in cmd_str or "terminal" in cmd_str:
+                # Simulated terminal path for terminal sync feature
+                channel.send("/ornek_proje\n")
             else:
                 channel.send(f"Simulated execution for: {cmd_str}\n")
             channel.send_exit_status(0)
@@ -195,13 +204,13 @@ def start_server():
     sock.bind((HOST, PORT))
     sock.listen(5)
     print(f"==================================================")
-    print(f"🚀 Filecan Yerel Test SFTP Sunucusu Başlatıldı!")
-    print(f"📍 Adres: {HOST}:{PORT}")
-    print(f"👤 Kullanıcı: testuser")
-    print(f"🔑 Şifre: testpassword")
-    print(f"📁 Kök Dizin: {ROOT_DIR}")
+    print(f"🚀 NodeHop Local Test SFTP Server Started!")
+    print(f"📍 Address:  {HOST}:{PORT}")
+    print(f"👤 Username: testuser")
+    print(f"🔑 Password: testpassword")
+    print(f"📁 Root Dir: {ROOT_DIR}")
     print(f"==================================================")
-    print(f"Durdurmak için Ctrl+C tuşlarına basın.")
+    print(f"Press Ctrl+C to terminate.")
 
     try:
         while True:
@@ -209,7 +218,7 @@ def start_server():
             t = threading.Thread(target=handle_client, args=(conn,), daemon=True)
             t.start()
     except KeyboardInterrupt:
-        print("\nSunucu kapatıldı.")
+        print("\nServer stopped.")
     finally:
         sock.close()
 

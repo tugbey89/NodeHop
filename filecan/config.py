@@ -1,6 +1,9 @@
 import os
 import json
+import time
 import base64
+import hashlib
+import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Dict, List, Optional, Any
@@ -20,7 +23,7 @@ DEFAULT_SITES = [
         "remote_dir": "/ari/users/your_username",
         "local_dir": str(Path.home()),
         "use_jump": False,
-        "notes": "UHeM Hesaplama Kümesi Doğrudan Erişim"
+        "notes": "UHeM Supercomputing Cluster Direct Access"
     },
     {
         "id": "truba_your_username",
@@ -32,11 +35,11 @@ DEFAULT_SITES = [
         "remote_dir": "/truba/home/",
         "local_dir": str(Path.home()),
         "use_jump": False,
-        "notes": "TRUBA Kümesi Doğrudan Erişim"
+        "notes": "TRUBA National Cluster Direct Access"
     },
     {
         "id": "school_jump_sample",
-        "name": "Okul Cluster (Jump Host Örneği)",
+        "name": "School Cluster (Jump Host Example)",
         "host": "10.0.0.100",
         "port": 22,
         "username": "cluster_user",
@@ -46,14 +49,14 @@ DEFAULT_SITES = [
         "use_jump": True,
         "jump_host": "192.168.1.50",
         "jump_port": 22,
-        "jump_user": "okul_pc_user",
+        "jump_user": "school_pc_user",
         "jump_auth_type": "password",
         "jump_key_path": "",
-        "notes": "Evden okul PC'sine, oradan da iç ağdaki cluster'a tek tıkla zıplama (ProxyJump)"
+        "notes": "ProxyJump from home through lab PC into internal cluster"
     },
     {
         "id": "localhost_test",
-        "name": "Yerel Test (Localhost / Test Server)",
+        "name": "Local Test (Localhost / Test Server)",
         "host": "127.0.0.1",
         "port": 2222,
         "username": "testuser",
@@ -62,7 +65,7 @@ DEFAULT_SITES = [
         "remote_dir": "/",
         "local_dir": str(Path.home()),
         "use_jump": False,
-        "notes": "Filecan yerel test sunucusu bağlantısı"
+        "notes": "NodeHop local test server connection"
     }
 ]
 
@@ -92,7 +95,8 @@ def parse_filezilla_sites() -> List[Dict[str, Any]]:
                 else:
                     password = pass_elem.text
 
-            site_id = f"fz_{abs(hash(name + host + user)) % 1000000}"
+            # Stable id (built-in hash() is randomized per process)
+            site_id = "fz_" + hashlib.sha1(f"{name}|{host}|{user}".encode("utf-8")).hexdigest()[:10]
             imported_sites.append({
                 "id": site_id,
                 "name": f"{name} (FileZilla)",
@@ -105,12 +109,41 @@ def parse_filezilla_sites() -> List[Dict[str, Any]]:
                 "remote_dir": "/ari/users/" + user if "uhem" in name.lower() or "10.0.0" in host else "/",
                 "local_dir": str(Path.home()),
                 "use_jump": False,
-                "notes": f"FileZilla sitemanager.xml üzerinden aktarıldı ({name})"
+                "notes": f"Imported via FileZilla sitemanager.xml ({name})"
             })
     except Exception as e:
         print(f"Error parsing FileZilla sites: {e}")
 
     return imported_sites
+
+def _atomic_write_json(path: Path, data: Any, private: bool = False):
+    """Writes JSON atomically (temp file + rename) so a crash never leaves a truncated file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        if private:
+            os.chmod(tmp, 0o600)  # sites.json contains credentials
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _backup_corrupt(path: Path):
+    try:
+        bak = path.with_name(f"{path.name}.corrupt-{time.strftime('%Y%m%d-%H%M%S')}")
+        os.replace(path, bak)
+        print(f"Warning: {path} was unreadable; moved to {bak}")
+    except OSError:
+        pass
+
 
 class ConfigManager:
     """Manages application settings, site bookmarks, and recent connections."""
@@ -123,7 +156,7 @@ class ConfigManager:
         default_settings = {
             "theme": "light",  # Default theme set to light
             "show_hidden_files": False,
-            "max_concurrent_transfers": 2,
+            "max_concurrent_transfers": 4,
             "buffer_size": 65536,
             "keepalive_interval": 30,
             "last_local_dir": str(Path.home()),
@@ -133,15 +166,15 @@ class ConfigManager:
             try:
                 with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                     data = json.load(f)
+                if isinstance(data, dict):
                     default_settings.update(data)
             except Exception:
-                pass
+                _backup_corrupt(CONFIG_FILE)
         return default_settings
 
     def save_settings(self):
         try:
-            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-                json.dump(self.settings, f, indent=2, ensure_ascii=False)
+            _atomic_write_json(CONFIG_FILE, self.settings)
         except Exception as e:
             print(f"Error saving settings: {e}")
 
@@ -152,7 +185,12 @@ class ConfigManager:
             try:
                 with open(SITES_FILE, "r", encoding="utf-8") as f:
                     loaded = json.load(f)
+                if not isinstance(loaded, list):
+                    raise ValueError("sites.json must contain a list")
+                loaded = [s for s in loaded if isinstance(s, dict)]
             except Exception:
+                # Never silently overwrite the user's saved sites: keep a backup copy
+                _backup_corrupt(SITES_FILE)
                 loaded = []
 
         # Auto-merge FileZilla sites and update passwords
@@ -178,8 +216,7 @@ class ConfigManager:
     def save_sites(self, sites: List[Dict[str, Any]]):
         self.sites = sites
         try:
-            with open(SITES_FILE, "w", encoding="utf-8") as f:
-                json.dump(sites, f, indent=2, ensure_ascii=False)
+            _atomic_write_json(SITES_FILE, sites, private=True)
         except Exception as e:
             print(f"Error saving sites: {e}")
 

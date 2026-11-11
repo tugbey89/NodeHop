@@ -1,65 +1,70 @@
-# 🌐 NodeHop - HPC & Multi-Hop SFTP Dosya Transfer İstemcisi
+# 🌐 NodeHop - HPC & Multi-Hop SFTP File Transfer Client
 
 <div align="center">
   <img src="assets/tactical_jump_logo.jpg" alt="NodeHop Logo" width="160" style="border-radius: 32px;" />
-  <p><strong>Ağlar, güvenlik duvarları ve düğümler arasında kesintisiz sıçrama (Multi-Hop SFTP).</strong></p>
+  <p><strong>Seamless multi-hop file transfer across networks, firewalls, and HPC clusters.</strong></p>
 </div>
 
 ---
 
-**NodeHop**, özellikle üniversite, araştırma enstitüleri ve HPC kümeleriyle (TRUBA, UHeM, yerel küme sunucuları) çalışan araştırmacılar için geliştirilmiş; çift panelli (FileZilla konforunda) ve dahili **SSH Jump Host (ProxyJump / Node-Hop)** mimarisine sahip modern bir SFTP dosya transfer istemcisidir.
+**NodeHop** is a modern, dual-pane SFTP client engineered specifically for researchers, engineers, and scientists working with HPC clusters (TRUBA, UHeM, university computing labs, cloud servers). It features built-in **SSH Jump Host (ProxyJump / Node-Hop)** support, in-place file editing without downloading, and one-click active terminal synchronization.
 
 ---
 
-## ✨ Neden NodeHop?
+## ✨ Features
 
-* **Düğümler Arası Sıçrama (Multi-Hop / Jump Host):**
-  - Dış dünyaya kapalı olan okul ve laboratuvar cluster'larına, ara bir bilgisayar (Bastion / Jump Host) üzerinden **tek tıkla doğrudan** bağlanır.
-  - Dosyalar ara bilgisayarda yer kaplamaz; doğrudan bellek üzerinden eviniz ile hedef küme arasında akar.
-* **FileZilla Konforunda Çift Panel:**
-  - Sol panelde yerel bilgisayarınız, sağ panelde uzak küme dizinleri.
-  - Sürükle-bırak, çift tıklama ve çoklu seçim desteği.
-* **Otomatik FileZilla Entegrasyonu:**
-  - Bilgisayarınızdaki mevcut FileZilla kayıtlarını (`sitemanager.xml`) otomatik algılar ve tüm sunucu/şifre ayarlarınızı NodeHop'a aktarır.
-* **HPC & SLURM Konsolu (`Ctrl + T`):**
-  - Kümedeki işlerinizi takip etmek için yerleşik terminal araçları:
-    - `squeue -u $USER` (Aktif işleriniz)
-    - `sinfo` (Küme ve bölüm durumları)
-    - `nvidia-smi` (GPU bellek ve kullanım durumları)
-    - `df -h` (Disk kotaları)
-* **Arka Plan Transfer Kuyruğu:**
-  - Büyük veri setleri aktarılırken donmayan çok kanallı transfer motoru, hız göstergesi (MB/s) ve kalan süre hesaplama.
-* **Modern Açık / Koyu Tema Desteği:**
-  - Göz yormayan açık (Light) ve koyu (Dark) tema seçenekleri.
+* **Multi-Hop / SSH Jump Host (ProxyJump / Bastion):**
+  - Connect directly to internal lab and university clusters through an intermediate bastion or lab PC in a single click.
+  - Files do not touch the intermediate computer's disk; transfers stream purely in-memory between your local machine and the destination cluster.
+* **Dual-Pane Browser (FileZilla Style):**
+  - Local computer on the left, remote cluster on the right.
+  - Multi-selection, drag-and-drop, path bar, and keyboard shortcuts.
+* **Direct In-Place File Editing (Remote & Local):**
+  - Right-click any file and select **Edit File (F4)** to view and edit files without manual downloading.
+  - Built-in editor with syntax-friendly monospace font, line numbers, search and replace (Ctrl+F), and dirty-state tracking.
+  - Saves directly to the remote server or local disk with Ctrl+S.
+* **Active Terminal Path Synchronization (`Ctrl + G`):**
+  - If you have an active SSH terminal open to the cluster (or local terminal), click **🧭 Sync Terminal** to instantly navigate NodeHop to the directory where your terminal is currently located.
+* **Automatic FileZilla Site Import:**
+  - Automatically detects and imports existing sites and credentials from FileZilla's `sitemanager.xml`.
+* **HPC & SLURM Tools Console (`Ctrl + T`):**
+  - Monitor cluster workload with built-in commands:
+    - `squeue -u $USER` (My active jobs)
+    - `sinfo` (Cluster partitions & node states)
+    - `nvidia-smi` (GPU utilization & memory)
+    - `df -h` (Disk space & quotas)
+* **Multi-Channel Background Transfer Queue:**
+  - Non-blocking asynchronous transfers with real-time speed (MB/s), progress bars, and ETA calculations.
+* **Modern Themes:**
+  - Clean Light and Dark theme modes with instant switching.
 
 ---
 
-## 🚀 Hızlı Başlangıç
+## 🚀 Quick Start
 
-### 1. Başlatma
+### 1. Launch NodeHop
 
-Terminalde tek komutla çalıştırabilirsiniz:
+Launch directly from the terminal:
 ```bash
-cd /path/to/NodeHop
 ./run.sh
 ```
-Ayrıca Ubuntu / GNOME uygulama menünüzden **NodeHop** simgesine tıklayarak da açabilirsiniz.
+Or open **NodeHop** from your desktop application launcher.
 
 ---
 
-### 2. UHeM veya TRUBA'ya Bağlanma
+### 2. Connecting to Clusters (UHeM, TRUBA, Lab Clusters)
 
-1. NodeHop'u açın.
-2. Sol üstteki **🗂 Siteler** butonuna basın (veya `Ctrl + S`).
-3. FileZilla'dan otomatik aktarılan **`UHeM_your_username`** veya **`Truba_your_username`** profilini seçin.
-4. **🚀 Bağlan** butonuna tıklayın!
+1. Open NodeHop.
+2. Click **🗂 Sites** on the top toolbar (or press `Ctrl + S`).
+3. Select an existing or imported profile, or create a new profile with Jump Host enabled.
+4. Click **🚀 Connect**!
 
 ---
 
-### 3. Kendi Bilgisayarınızda Test Etme
+### 3. Local Testing
 
-Harici bir sunucuya bağlanmadan önce yerel test sunucusunu çalıştırarak deneyebilirsiniz:
+To test NodeHop without external servers:
 ```bash
 ./start_test_server.sh
 ```
-Ardından NodeHop Site Yöneticisinden **"Yerel Test (Localhost)"** profiliyle anında bağlanabilirsiniz.
+Then open Site Manager in NodeHop and select **"Local Test (Localhost / Test Server)"**.

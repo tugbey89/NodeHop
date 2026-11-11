@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# NodeHop Başlatıcı Script
+# NodeHop Launcher Script
 set -e
 
 DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )"
 cd "$DIR"
 
-# Sanal ortam kontrolü
+# Virtual environment check
 if [ ! -d ".venv" ]; then
-    echo "📦 Sanal ortam (.venv) oluşturuluyor..."
+    echo "📦 Initializing virtual environment (.venv)..."
     if command -v uv &> /dev/null; then
         uv venv .venv
         source .venv/bin/activate
@@ -21,6 +21,6 @@ else
     source .venv/bin/activate
 fi
 
-# NodeHop'u başlat
-echo "🚀 NodeHop başlatılıyor..."
+# Launch NodeHop
+echo "🚀 Starting NodeHop..."
 exec python3 main.py "$@"

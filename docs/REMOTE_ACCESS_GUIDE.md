@@ -1,103 +1,96 @@
-# Filecan: Okul Cluster'ı ve Uzak Sunuculara Doğrudan Erişim Rehberi
+# NodeHop: Remote Cluster & HPC Direct Access Guide
 
-Bu rehber, okulunuzdaki hesaplama kümesine (HPC Cluster) doğrudan dışarıdan erişilemediği durumlarda **Filecan** kullanarak dosya transferlerini nasıl tek adıma indireceğinizi ve AnyDesk bağımlılığını nasıl ortadan kaldıracağınızı anlatır.
-
----
-
-## 1. Mevcut Sorun Nedir?
-
-* **Güvenlik Duvarı:** Üniversiteler ve kurumlar, hesaplama kümelerini (Cluster) güvenlik gerekçesiyle dış internete kapatır ya da sadece kampüs içi IP bloklarına izin verir.
-* **Mevcut Geçici Çözüm (AnyDesk):** Laboratuvardaki bir bilgisayara AnyDesk kurulur, evden o bilgisayara bağlanılır ve o bilgisayar üzerinden cluster terminaline girilir.
-* **Dosya Transferi Sıkıntısı:** AnyDesk dosya transfer aracı çok yavaştır, büyük klasörlerde kopmalar yaşanır ve en kötüsü dosyayı önce laboratuvardaki PC'ye indirip oradan tekrar cluster'a göndermek (çift transfer) gerekir.
+This guide explains how to use **NodeHop** to streamline file transfers to high-performance computing (HPC) clusters behind institution firewalls without slow screen-sharing tools like AnyDesk.
 
 ---
 
-## 2. Filecan Nasıl Çözer? (SSH Jump Host / ProxyJump)
+## 1. The Challenge
 
-Filecan'ın içinde **Jump Host (ProxyJump / Bastion)** mimarisi dahili olarak bulunur.
+* **Firewalls & Restricted Networks:** Universities and research centers protect computational clusters behind internal network segments inaccessible from the external Internet.
+* **Legacy Workarounds (AnyDesk / TeamViewer):** Researchers typically connect to a desktop PC inside the lab via screen sharing, and then use that lab PC to reach the cluster.
+* **Transfer Friction:** Transferring files through screen-sharing tools is slow, prone to timeouts with large datasets, and requires double storage and copying (Home -> Lab PC -> Cluster).
+
+---
+
+## 2. The NodeHop Solution (SSH Jump Host / ProxyJump)
+
+NodeHop provides native **SSH Jump Host (ProxyJump / Bastion)** support:
 
 ```
-[Evdeki Bilgisayarınız] ──(SSH Tüneli)──> [Okuldaki PC (Jump Host)] ──(SFTP)──> [Hedef Cluster]
-                                                  │
-                                     (Dosya buraya kaydedilmez!
-                                      Doğrudan hafızadan akar.)
+[Home Computer] ──(SSH Tunnel)──> [Lab/Jump PC (Bastion)] ──(SFTP)──> [Target Cluster]
+                                                │
+                                  (Files stream purely in-memory;
+                                   no disk space consumed on Jump PC)
 ```
 
-Bu sayede:
-1. Dosyalar okuldaki ara bilgisayarın diskini doldurmaz.
-2. Çift transferle uğraşmazsınız; eviniz ile cluster arasında doğrudan akış sağlanır.
-3. Tıpkı FileZilla'daki gibi sol tarafta yerel dosyalarınız, sağ tarafta cluster dosyalarınız listelenir.
+Advantages:
+1. Files do not consume storage on the intermediate computer.
+2. Direct end-to-end memory streaming between your local system and the cluster.
+3. Dual-pane interface (FileZilla style) with drag-and-drop, multi-selection, and queue management.
+4. **Direct in-place editing:** Right-click any file and choose **Edit File (F4)** to edit on the cluster without manual downloading.
+5. **Terminal path synchronization:** Click **🧭 Sync Terminal (Ctrl+G)** to immediately navigate NodeHop to the directory where your active SSH terminal shell is working!
 
 ---
 
-## 3. Okuldaki Bilgisayara Evden Ulaşma Yolları
+## 3. Remote Connectivity Options
 
-Okuldaki bilgisayar kampüs ağı arkasında (NAT / güvenlik duvarı) olduğu için doğrudan evden okuldaki PC'nin yerel IP'sine bağlanamazsınız. Bunu çözmek için en pratik yöntemler:
+### Method A: Tailscale (Recommended - 2 Minutes Setup)
 
-### Yöntem A: Tailscale Kullanmak (Şiddetle Tavsiye Edilir - 2 Dakika)
+**Tailscale** provides secure, zero-config WireGuard mesh networking that traverses NAT firewalls without open ports.
 
-**Tailscale**, tıpkı AnyDesk gibi hiçbir port açmaya veya ağ yöneticisinden izin almaya gerek kalmadan güvenlik duvarını aşar. Farkı şudur: Ekrana bağlanmak yerine bilgisayarlarınız arasında güvenli, şifreli bir özel ağ (WireGuard) kurar.
-
-1. **Okuldaki PC'ye Tailscale Kurun:**
-   - [tailscale.com](https://tailscale.com) adresinden ücretsiz indirin (Linux, Windows, macOS hepsi desteklenir).
-   - Linux için tek komut:
+1. **Install Tailscale on the Lab PC:**
+   - Linux:
      ```bash
      curl -fsSL https://tailscale.com/install.sh | sh
      sudo tailscale up
      ```
-   - Google veya GitHub hesabınızla giriş yapın.
-   - Okuldaki bilgisayara bir sanal IP atanacaktır (Örnek: `100.x.y.z`).
+   - Note the assigned Tailscale IP (e.g. `100.x.y.z`).
 
-2. **Kendi Ev Bilgisayarınıza Tailscale Kurun:**
-   - Aynı hesapla ev bilgisayarınızda da oturum açın.
-   - Artık okuldaki PC'ye evinizden `100.x.y.z` IP'si ile doğrudan SSH yapabilirsiniz!
+2. **Install Tailscale on your Home PC:**
+   - Log in with the same account.
+   - You can now reach the Lab PC directly using its `100.x.x.x` address.
 
-3. **Filecan Üzerinde Ayarlama:**
-   - **Site Yöneticisi**'ni açın (`Ctrl + S`).
-   - Yeni bir site ekleyin:
-     * **Hedef Sunucu:** Okul kümesinin yerel IP'si (örn: `10.0.0.100` veya cluster hostname)
-     * **Hedef Kullanıcı:** Cluster kullanıcı adınız ve şifreniz.
-   - **🔀 Jump Host (Ara Bilgisayar)** sekmesine geçin:
-     * *"Bu hedefe Ara Bilgisayar (Jump Host) üzerinden bağlan"* kutusunu işaretleyin.
-     * **Ara PC Sunucu / IP:** Okuldaki PC'nin Tailscale IP'si (`100.x.y.z`)
-     * **Ara PC Kullanıcı / Şifre:** Okuldaki bilgisayarın kullanıcı adı ve şifresi.
-   - **Bağlan**'a tıklayın!
-   - Artık AnyDesk ekranını açmadan, doğrudan evinizden cluster'a dosya atıp çekebilirsiniz.
+3. **Configure in NodeHop:**
+   - Open **Site Manager** (`Ctrl + S`).
+   - Create a new site:
+     * **Target Host:** Cluster local IP or hostname (e.g. `10.0.0.100` or `cluster.local`).
+     * **Target User:** Your cluster login and password/key.
+   - Go to the **🔀 Jump Host** tab:
+     * Check *"Connect through Intermediate Host (Jump Host / ProxyJump)"*.
+     * **Jump Host IP:** The Lab PC Tailscale IP (`100.x.y.z`).
+     * **Jump User / Password:** The Lab PC credentials.
+   - Click **Connect**!
 
 ---
 
-### Yöntem B: Reverse SSH Tüneli (Eğer bir sunucunuz varsa)
+### Method B: Reverse SSH Tunnel
 
-Eğer kendinize ait bir bulut sunucunuz (AWS, DigitalOcean, Oracle Free Tier vb.) varsa:
-Okuldaki bilgisayardan şu komutu çalıştırarak tünel açabilirsiniz:
+If you have a public VPS or cloud server:
 ```bash
-ssh -R 2222:cluster_ip:22 user@sunucu_ip
+ssh -R 2222:cluster_ip:22 user@vps_ip
 ```
-Filecan'dan doğrudan `sunucu_ip:2222` adresine bağlanarak cluster'a ulaşabilirsiniz.
+In NodeHop, connect to `vps_ip:2222` to reach the cluster.
 
 ---
 
-### Yöntem C: Doğrudan Bağlantı (TRUBA / TRUNA ve UHeM)
+### Method C: Direct Connection (TRUBA / UHeM)
 
-TÜBİTAK ULAKBİM TRUBA veya İTÜ UHeM gibi süper bilgisayarlar genellikle yetkili kullanıcıların IP'lerine veya doğrudan internete açıktır:
-1. **Site Yöneticisi**'ni açın (`Ctrl + S`).
-2. Hazır şablonlardan **TRUBA / TRUNA (Doğrudan)** veya **UHeM (Doğrudan)** seçin.
-3. Kullanıcı adınızı ve SSH anahtarınızı (`~/.ssh/id_ed25519` vb.) belirtin.
-4. Jump Host seçeneğini **kapalı** bırakarak doğrudan bağlanın.
+For supercomputing facilities with direct Internet or VPN access (e.g., TRUBA, UHeM):
+1. Open **Site Manager** (`Ctrl + S`).
+2. Select your profile.
+3. Leave Jump Host unchecked and connect directly.
 
 ---
 
-## 4. Kendi Bilgisayarınızda Hemen Test Etme
+## 4. Local Testing
 
-Hiçbir uzak sunucuya bağlanmadan önce Filecan'ın tüm özelliklerini kendi bilgisayarınızda test etmek için yerleşik test sunucumuz mevcuttur:
-
-1. Terminalde test sunucusunu başlatın:
+You can test all NodeHop capabilities locally without an external server:
+1. Start the test server:
    ```bash
    ./start_test_server.sh
    ```
-2. Başka bir terminalde Filecan'ı açın:
+2. Launch NodeHop:
    ```bash
    ./run.sh
    ```
-3. Site Yöneticisinde (`Ctrl + S`) hazır gelen **"Yerel Test (Localhost / Test Server)"** profilini seçip **Bağlan**'a tıklayın.
-4. Dosya yükleme, indirme, silme, SLURM simülasyonları (`squeue`, `nvidia-smi` vb.) araçlarını deneyebilirsiniz.
+3. Open Site Manager (`Ctrl + S`) and choose **Local Test (Localhost / Test Server)**.

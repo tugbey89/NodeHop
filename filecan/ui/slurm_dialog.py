@@ -1,112 +1,149 @@
-import os
-from typing import Optional
+import html
+
+from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QTextCursor
 from PyQt6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QPushButton, QLabel,
-    QTextEdit, QLineEdit, QComboBox, QMessageBox
+    QDialog, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QTextEdit, QVBoxLayout
 )
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
 
-class CommandRunnerThread(QThread):
-    finished_signal = pyqtSignal(int, str, str)
+from filecan.ui import icons, theme
+from filecan.ui.async_utils import run_async
 
-    def __init__(self, sftp_connection, command: str):
-        super().__init__()
-        self.conn = sftp_connection
-        self.command = command
+QUICK_COMMANDS = [
+    ("My jobs", "squeue -u $USER", "list"),
+    ("Partitions", "sinfo", "server"),
+    ("GPUs", "nvidia-smi", "cpu"),
+    ("Disk", "df -h", "folder"),
+    ("Quota", "quota -s 2>/dev/null || lfs quota -h -u $USER $HOME 2>/dev/null", "info"),
+]
 
-    def run(self):
-        try:
-            code, out, err = self.conn.exec_command(self.command)
-            self.finished_signal.emit(code, out, err)
-        except Exception as e:
-            self.finished_signal.emit(-1, "", str(e))
 
 class HpcToolsDialog(QDialog):
     """
-    Dialog for running HPC/SLURM commands (squeue, sinfo, nvidia-smi, df -h, sbatch)
-    directly on the remote cluster over the existing SSH/Jump connection.
+    Runs HPC/SLURM commands (squeue, sinfo, nvidia-smi, df -h, sbatch…) on the
+    connected cluster over the existing SSH / jump connection.
     """
+
     def __init__(self, sftp_connection, parent=None):
         super().__init__(parent)
         self.conn = sftp_connection
-        self.thread: Optional[CommandRunnerThread] = None
-        self.setWindowTitle("HPC & Küme Araçları (SLURM / GPU / Disk)")
-        self.resize(750, 480)
+        self._running = False
+        self._history = []
+        self._hist_idx = 0
+        self.setWindowTitle("HPC & SLURM console")
+        self.resize(860, 540)
         self._init_ui()
 
     def _init_ui(self):
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
 
-        # Quick commands bar
+        title = QLabel("Cluster console")
+        title.setObjectName("paneTitle")
+        sub = QLabel("Commands run on the connected cluster through the current SSH session.")
+        sub.setObjectName("mutedLabel")
+        layout.addWidget(title)
+        layout.addWidget(sub)
+
+        pal = theme.current()
         top_bar = QHBoxLayout()
-        top_bar.addWidget(QLabel("<b>Hızlı Komutlar:</b>"))
-
-        btn_squeue = QPushButton("İşlerim (squeue -u $USER)")
-        btn_squeue.clicked.connect(lambda: self.run_command("squeue -u $USER"))
-        top_bar.addWidget(btn_squeue)
-
-        btn_sinfo = QPushButton("Küme Durumu (sinfo)")
-        btn_sinfo.clicked.connect(lambda: self.run_command("sinfo"))
-        top_bar.addWidget(btn_sinfo)
-
-        btn_gpu = QPushButton("GPU Durumu (nvidia-smi)")
-        btn_gpu.clicked.connect(lambda: self.run_command("nvidia-smi"))
-        top_bar.addWidget(btn_gpu)
-
-        btn_df = QPushButton("Disk Alanı (df -h)")
-        btn_df.clicked.connect(lambda: self.run_command("df -h"))
-        top_bar.addWidget(btn_df)
-
+        top_bar.setSpacing(6)
+        self.quick_buttons = []
+        for label, cmd, icon_name in QUICK_COMMANDS:
+            b = QPushButton(label)
+            b.setIcon(icons.icon(icon_name, pal["text_muted"]))
+            b.setToolTip(cmd)
+            b.clicked.connect(lambda _=False, c=cmd: self.run_command(c))
+            top_bar.addWidget(b)
+            self.quick_buttons.append(b)
+        top_bar.addStretch()
+        btn_clear = QPushButton("Clear")
+        btn_clear.setObjectName("ghostBtn")
+        btn_clear.clicked.connect(lambda: self.output_text.clear())
+        top_bar.addWidget(btn_clear)
         layout.addLayout(top_bar)
 
-        # Custom command bar
-        cmd_bar = QHBoxLayout()
-        cmd_bar.addWidget(QLabel("Özel Komut:"))
-        self.cmd_input = QLineEdit()
-        self.cmd_input.setPlaceholderText("Örn: squeue, sbatch job.sh, scancel 12345, ls -la /scratch")
-        self.cmd_input.returnPressed.connect(self._run_custom)
-        cmd_bar.addWidget(self.cmd_input)
+        self.output_text = QTextEdit()
+        self.output_text.setObjectName("console")
+        self.output_text.setReadOnly(True)
+        self.output_text.document().setMaximumBlockCount(20000)
+        layout.addWidget(self.output_text, 1)
 
-        self.btn_run = QPushButton("Çalıştır")
+        cmd_bar = QHBoxLayout()
+        cmd_bar.setSpacing(6)
+        self.cmd_input = QLineEdit()
+        self.cmd_input.setPlaceholderText("Command, e.g. sbatch job.sh · scancel 12345 · ls -la /scratch   (↑/↓ history)")
+        self.cmd_input.returnPressed.connect(self._run_custom)
+        self.cmd_input.installEventFilter(self)
+        cmd_bar.addWidget(self.cmd_input, 1)
+        self.btn_run = QPushButton("Run")
         self.btn_run.setObjectName("primaryBtn")
+        self.btn_run.setIcon(icons.icon("terminal", pal["accent_text"]))
         self.btn_run.clicked.connect(self._run_custom)
         cmd_bar.addWidget(self.btn_run)
-        layout.addLayout(cmd_bar)
-
-        # Output box
-        self.output_text = QTextEdit()
-        self.output_text.setReadOnly(True)
-        self.output_text.setStyleSheet("font-family: monospace; background-color: #1a1a20; color: #a5d6a7;")
-        layout.addWidget(self.output_text)
-
-        # Bottom
-        btn_close = QPushButton("Kapat")
+        btn_close = QPushButton("Close")
         btn_close.clicked.connect(self.accept)
-        layout.addWidget(btn_close, alignment=Qt.AlignmentFlag.AlignRight)
+        cmd_bar.addWidget(btn_close)
+        layout.addLayout(cmd_bar)
+        self.cmd_input.setFocus()
+
+    def eventFilter(self, obj, event):
+        from PyQt6.QtCore import QEvent
+        if obj is self.cmd_input and event.type() == QEvent.Type.KeyPress and self._history:
+            if event.key() == Qt.Key.Key_Up:
+                self._hist_idx = max(0, self._hist_idx - 1)
+                self.cmd_input.setText(self._history[self._hist_idx])
+                return True
+            if event.key() == Qt.Key.Key_Down:
+                self._hist_idx = min(len(self._history), self._hist_idx + 1)
+                self.cmd_input.setText(self._history[self._hist_idx] if self._hist_idx < len(self._history) else "")
+                return True
+        return super().eventFilter(obj, event)
 
     def _run_custom(self):
         cmd = self.cmd_input.text().strip()
         if cmd:
+            if not self._history or self._history[-1] != cmd:
+                self._history.append(cmd)
+            self._hist_idx = len(self._history)
+            self.cmd_input.clear()
             self.run_command(cmd)
 
+    def _append_html(self, s: str):
+        self.output_text.moveCursor(QTextCursor.MoveOperation.End)
+        self.output_text.insertHtml(s)
+        self.output_text.moveCursor(QTextCursor.MoveOperation.End)
+
+    def _set_running(self, running: bool):
+        self._running = running
+        self.btn_run.setEnabled(not running)
+        for b in self.quick_buttons:
+            b.setEnabled(not running)
+
     def run_command(self, cmd: str):
-        if not self.conn.is_connected:
-            QMessageBox.warning(self, "Bağlantı Yok", "Komut çalıştırmak için önce bir kümeye bağlanmalısınız.")
+        if self._running:
             return
-
-        self.output_text.append(f"\n$ {cmd}")
-        self.btn_run.setEnabled(False)
-
-        self.thread = CommandRunnerThread(self.conn, cmd)
-        self.thread.finished_signal.connect(self._on_command_finished)
-        self.thread.start()
+        if not self.conn.is_connected:
+            QMessageBox.warning(self, "No connection", "Connect to a cluster to run commands.")
+            return
+        pal = theme.current()
+        self._append_html(f"<br><span style='color:{pal['accent']}; font-weight:600'>$ {html.escape(cmd)}</span><br>")
+        self._set_running(True)
+        run_async(self.conn.exec_command, cmd, 60,
+                  on_result=lambda res: self._on_command_finished(*res),
+                  on_error=lambda msg: self._on_command_finished(-1, "", msg),
+                  owner=self)
 
     def _on_command_finished(self, code: int, stdout: str, stderr: str):
-        self.btn_run.setEnabled(True)
+        self._set_running(False)
+        pal = theme.current()
         if stdout:
-            self.output_text.append(stdout)
+            self._append_html(f"<pre style='margin:0'>{html.escape(stdout.rstrip())}</pre>")
         if stderr:
-            self.output_text.append(f"<span style='color: #ff5252;'>{stderr}</span>")
+            self._append_html(f"<pre style='margin:0; color:{pal['danger']}'>{html.escape(stderr.rstrip())}</pre>")
         if code != 0:
-            self.output_text.append(f"<span style='color: #ffb74d;'>[Çıkış Kodu: {code}]</span>")
-        self.output_text.verticalScrollBar().setValue(self.output_text.verticalScrollBar().maximum())
+            self._append_html(f"<span style='color:{pal['warning']}'>[exit code {code}]</span><br>")
+        if not stdout and not stderr and code == 0:
+            self._append_html(f"<span style='color:{pal['text_faint']}'>(no output)</span><br>")
+        self.cmd_input.setFocus()

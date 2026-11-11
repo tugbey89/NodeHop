@@ -2,236 +2,455 @@ import os
 import stat
 import time
 import uuid
+import errno
+import socket
 import threading
-from queue import Queue, Empty
-from typing import Dict, Any, List, Optional
+from typing import Dict, List, Optional, Tuple
+
+import paramiko
 from PyQt6.QtCore import QObject, pyqtSignal
 
+LARGE_FILE_THRESHOLD = 100 * 1024 * 1024  # 100 MB
+MAX_CONCURRENT_SMALL = 4                 # Parallel transfers for small files (one SSH connection is shared)
+MAX_RETRIES = 2                          # Automatic retries on transient network errors
+PART_SUFFIX = ".nodehop-part"
+
+# Statuses
+QUEUED, RUNNING, COMPLETED, FAILED, CANCELLED = "Queued", "Running", "Completed", "Failed", "Cancelled"
+FINISHED_STATES = (COMPLETED, FAILED, CANCELLED)
+
+
+class TransferCancelled(Exception):
+    pass
+
+
 class TransferTask:
-    """Represents a single transfer task (file or directory, upload or download)."""
-    def __init__(self, task_type: str, src_path: str, dst_path: str, is_dir: bool = False, size: int = 0):
-        self.id = str(uuid.uuid4())[:8]
+    """Represents a single file transfer (upload or download)."""
+
+    def __init__(self, task_type: str, src_path: str, dst_path: str, size: int = 0):
+        self.id = uuid.uuid4().hex[:10]
         self.type = task_type  # 'upload' or 'download'
         self.src_path = src_path
-        self.dst_path = dst_path
-        self.is_dir = is_dir
+        self.dst_path = dst_path  # destination directory (or full path)
         self.filename = os.path.basename(src_path.rstrip("/")) or src_path
-        self.total_size = size
+        self.total_size = max(0, int(size or 0))
         self.transferred_size = 0
-        self.status = "Queued"  # Queued, Running, Completed, Failed, Cancelled
+        self.status = QUEUED
         self.speed = 0.0  # bytes/sec
         self.eta = 0.0  # seconds
         self.error_msg = ""
         self.start_time = 0.0
+        self.end_time = 0.0
+        self.attempts = 0
         self.cancel_requested = False
+        self.is_large = self.total_size >= LARGE_FILE_THRESHOLD
+
+    @property
+    def progress(self) -> float:
+        if self.status == COMPLETED:
+            return 1.0
+        if self.total_size <= 0:
+            return 0.0
+        return min(1.0, self.transferred_size / self.total_size)
+
+
+def _is_transient(exc: BaseException) -> bool:
+    """True for network-level errors worth retrying (not permission / missing file errors)."""
+    if isinstance(exc, (TransferCancelled, InterruptedError)):
+        return False
+    if isinstance(exc, (EOFError, socket.timeout, TimeoutError, ConnectionError, paramiko.SSHException)):
+        return True
+    if isinstance(exc, (IOError, OSError)):
+        code = getattr(exc, "errno", None)
+        if code in (errno.EACCES, errno.EPERM, errno.ENOENT, errno.ENOSPC, errno.EISDIR, errno.ENOTDIR):
+            return False
+        msg = str(exc).lower()
+        if "permission" in msg or "no such file" in msg:
+            return False
+        return "socket" in msg or "closed" in msg or "reset" in msg or "timed out" in msg
+    return False
+
 
 class TransferWorker(QObject):
     """
-    Background worker managing queued file transfers using the active SFTP session.
-    Emits PyQt signals to update GUI in real-time.
+    Background transfer queue with adaptive concurrency:
+    - Files >= 100 MB run exclusively (one at a time) for maximum single-stream throughput.
+    - Smaller files run in parallel on pooled SFTP sessions.
+    Transient network errors are retried automatically; downloads are written to a
+    temporary ``.nodehop-part`` file and only renamed when complete.
     """
     task_added = pyqtSignal(object)
     task_started = pyqtSignal(str)
-    task_progress = pyqtSignal(str, int, int, float, float) # id, trans, total, speed, eta
+    task_progress = pyqtSignal(str, object, object, float, float)  # id, trans, total, speed, eta
     task_completed = pyqtSignal(str)
-    task_failed = pyqtSignal(str, str) # id, error
-    log_event = pyqtSignal(str, str) # level ('INFO', 'ERROR', 'SUCCESS'), message
+    task_failed = pyqtSignal(str, str)  # id, error
+    task_requeued = pyqtSignal(str)
+    log_event = pyqtSignal(str, str)  # level ('INFO', 'ERROR', 'SUCCESS', 'WARNING'), message
     queue_cleared = pyqtSignal()
 
-    def __init__(self, sftp_connection):
+    def __init__(self, sftp_connection, max_concurrent: int = MAX_CONCURRENT_SMALL):
         super().__init__()
         self.conn = sftp_connection
-        self.queue: Queue = Queue()
+        self.max_concurrent = max(1, min(10, int(max_concurrent or MAX_CONCURRENT_SMALL)))
         self.tasks: Dict[str, TransferTask] = {}
+        self._pending: List[TransferTask] = []
+        self._active: Dict[str, TransferTask] = {}
+        self._large_running = False
+        self._lock = threading.RLock()
+        self._wake = threading.Event()
         self.is_running = True
-        self.current_task: Optional[TransferTask] = None
-        self._worker_thread = threading.Thread(target=self._run, daemon=True)
-        self._worker_thread.start()
 
+        self._dispatcher_thread = threading.Thread(target=self._dispatcher_loop, name="nodehop-dispatcher", daemon=True)
+        self._dispatcher_thread.start()
+
+    # ------------------------------------------------------------------ public API
     def add_transfer(self, task_type: str, src: str, dst: str, is_dir: bool = False, size: int = 0):
-        task = TransferTask(task_type, src, dst, is_dir, size)
-        self.tasks[task.id] = task
-        self.queue.put(task)
-        self.task_added.emit(task)
-        self.log_event.emit("INFO", f"Kuyruğa eklendi: {task.type.upper()} '{task.filename}'")
+        if is_dir:
+            # Expand directories in the background so the GUI never blocks
+            threading.Thread(target=self._expand_directory_safe, args=(task_type, src, dst),
+                             name="nodehop-expand", daemon=True).start()
+            return
+        self._enqueue(task_type, src, dst, size)
 
     def cancel_task(self, task_id: str):
-        if task_id in self.tasks:
-            task = self.tasks[task_id]
+        with self._lock:
+            task = self.tasks.get(task_id)
+            if not task or task.status in FINISHED_STATES:
+                return
             task.cancel_requested = True
-            if task.status == "Queued":
-                task.status = "Cancelled"
-                self.task_failed.emit(task.id, "Kullanıcı tarafından iptal edildi.")
+            if task.status == QUEUED:
+                task.status = CANCELLED
+                if task in self._pending:
+                    self._pending.remove(task)
+                emit = True
+            else:
+                emit = False
+        if emit:
+            self.task_failed.emit(task.id, "Cancelled")
+
+    def cancel_all(self):
+        with self._lock:
+            ids = [t.id for t in self.tasks.values() if t.status in (QUEUED, RUNNING)]
+        for tid in ids:
+            self.cancel_task(tid)
+        if ids:
+            self.log_event.emit("WARNING", f"Cancelled {len(ids)} transfer(s).")
+
+    def retry_task(self, task_id: str):
+        with self._lock:
+            task = self.tasks.get(task_id)
+            if not task or task.status not in (FAILED, CANCELLED):
+                return
+            task.status = QUEUED
+            task.cancel_requested = False
+            task.error_msg = ""
+            task.transferred_size = 0
+            task.speed = task.eta = 0.0
+            task.attempts = 0
+            self._pending.append(task)
+        self.task_requeued.emit(task.id)
+        self._wake.set()
+
+    def retry_failed(self):
+        with self._lock:
+            ids = [t.id for t in self.tasks.values() if t.status == FAILED]
+        for tid in ids:
+            self.retry_task(tid)
+        if ids:
+            self.log_event.emit("INFO", f"Retrying {len(ids)} failed transfer(s).")
 
     def clear_finished(self):
-        to_del = [tid for tid, t in self.tasks.items() if t.status in ("Completed", "Failed", "Cancelled")]
-        for tid in to_del:
-            del self.tasks[tid]
+        with self._lock:
+            for tid in [tid for tid, t in self.tasks.items() if t.status in FINISHED_STATES]:
+                del self.tasks[tid]
         self.queue_cleared.emit()
+
+    def active_count(self) -> int:
+        with self._lock:
+            return sum(1 for t in self.tasks.values() if t.status in (QUEUED, RUNNING))
+
+    def stats(self) -> Tuple[int, int, int, float]:
+        """Returns (running, queued, failed, total_speed_bytes_per_sec)."""
+        with self._lock:
+            running = queued = failed = 0
+            speed = 0.0
+            for t in self.tasks.values():
+                if t.status == RUNNING:
+                    running += 1
+                    speed += t.speed
+                elif t.status == QUEUED:
+                    queued += 1
+                elif t.status == FAILED:
+                    failed += 1
+            return running, queued, failed, speed
 
     def stop(self):
         self.is_running = False
-        if self.current_task:
-            self.current_task.cancel_requested = True
+        with self._lock:
+            for task in self.tasks.values():
+                task.cancel_requested = True
+        self._wake.set()
 
-    def _run(self):
+    # ------------------------------------------------------------------ internals
+    def _enqueue(self, task_type: str, src: str, dst: str, size: int = 0):
+        if size <= 0 and task_type == "upload":
+            try:
+                size = os.path.getsize(src)
+            except OSError:
+                size = 0
+        task = TransferTask(task_type, src, dst, size=size)
+        with self._lock:
+            self.tasks[task.id] = task
+            self._pending.append(task)
+        self.task_added.emit(task)
+        self._wake.set()
+
+    def _dispatcher_loop(self):
         while self.is_running:
-            try:
-                task: TransferTask = self.queue.get(timeout=0.5)
-            except Empty:
-                continue
-
-            if not self.conn.is_connected or not self.conn.sftp:
-                task.status = "Failed"
-                task.error_msg = "Sunucu bağlantısı yok."
-                self.task_failed.emit(task.id, task.error_msg)
-                self.log_event.emit("ERROR", f"Transfer başarısız (Bağlantı yok): {task.filename}")
-                continue
-
-            if task.cancel_requested:
-                task.status = "Cancelled"
-                self.task_failed.emit(task.id, "İptal edildi.")
-                continue
-
-            self.current_task = task
-            task.status = "Running"
-            task.start_time = time.time()
-            self.task_started.emit(task.id)
-            self.log_event.emit("INFO", f"Transfer başladı: {task.type.upper()} {task.filename}")
-
-            try:
-                if task.is_dir:
-                    if task.type == "upload":
-                        self._upload_dir(task, task.src_path, task.dst_path)
-                    else:
-                        self._download_dir(task, task.src_path, task.dst_path)
-                else:
-                    if task.type == "upload":
-                        self._upload_file(task, task.src_path, task.dst_path)
-                    else:
-                        self._download_file(task, task.src_path, task.dst_path)
-
-                if task.cancel_requested:
-                    task.status = "Cancelled"
-                    self.task_failed.emit(task.id, "Kullanıcı tarafından durduruldu.")
-                    self.log_event.emit("WARNING", f"Transfer iptal edildi: {task.filename}")
-                else:
-                    task.status = "Completed"
-                    task.transferred_size = task.total_size
-                    self.task_completed.emit(task.id)
-                    self.log_event.emit("SUCCESS", f"Transfer tamamlandı: {task.filename}")
-
-            except Exception as e:
-                task.status = "Failed"
-                task.error_msg = str(e)
-                self.task_failed.emit(task.id, str(e))
-                self.log_event.emit("ERROR", f"Transfer hatası ({task.filename}): {str(e)}")
-
-            finally:
-                self.current_task = None
-
-    def _upload_file(self, task: TransferTask, local_path: str, remote_path: str):
-        file_size = os.path.getsize(local_path)
-        task.total_size = file_size
-
-        last_time = [time.time()]
-        last_bytes = [0]
-
-        def cb(transferred, total):
-            if task.cancel_requested:
-                raise InterruptedError("Transfer cancelled by user")
-            task.transferred_size = transferred
-            now = time.time()
-            dt = now - last_time[0]
-            if dt >= 0.3:
-                dbytes = transferred - last_bytes[0]
-                task.speed = dbytes / dt if dt > 0 else 0
-                remaining = max(0, total - transferred)
-                task.eta = (remaining / task.speed) if task.speed > 0 else 0
-                last_time[0] = now
-                last_bytes[0] = transferred
-                self.task_progress.emit(task.id, transferred, total, task.speed, task.eta)
-
-        with self.conn._lock:
-            # Check if remote target is a dir; if so append filename
-            try:
-                st = self.conn.sftp.stat(remote_path)
-                if stat.S_ISDIR(st.st_mode):
-                    remote_path = remote_path.rstrip("/") + "/" + os.path.basename(local_path)
-            except Exception:
-                pass
-            self.conn.sftp.put(local_path, remote_path, callback=cb)
-
-    def _download_file(self, task: TransferTask, remote_path: str, local_path: str):
-        with self.conn._lock:
-            st = self.conn.sftp.stat(remote_path)
-            total_size = st.st_size
-            task.total_size = total_size
-
-            if os.path.isdir(local_path):
-                local_path = os.path.join(local_path, os.path.basename(remote_path))
-
-        last_time = [time.time()]
-        last_bytes = [0]
-
-        def cb(transferred, total):
-            if task.cancel_requested:
-                raise InterruptedError("Transfer cancelled by user")
-            task.transferred_size = transferred
-            now = time.time()
-            dt = now - last_time[0]
-            if dt >= 0.3:
-                dbytes = transferred - last_bytes[0]
-                task.speed = dbytes / dt if dt > 0 else 0
-                remaining = max(0, total - transferred)
-                task.eta = (remaining / task.speed) if task.speed > 0 else 0
-                last_time[0] = now
-                last_bytes[0] = transferred
-                self.task_progress.emit(task.id, transferred, total, task.speed, task.eta)
-
-        with self.conn._lock:
-            self.conn.sftp.get(remote_path, local_path, callback=cb)
-
-    def _upload_dir(self, task: TransferTask, local_dir: str, remote_parent: str):
-        dir_name = os.path.basename(local_dir.rstrip("/"))
-        target_remote_dir = remote_parent.rstrip("/") + "/" + dir_name
-        with self.conn._lock:
-            try:
-                self.conn.sftp.mkdir(target_remote_dir)
-            except Exception:
-                pass
-
-        for root, dirs, files in os.walk(local_dir):
-            if task.cancel_requested:
+            self._wake.wait(0.25)
+            self._wake.clear()
+            if not self.is_running:
                 break
-            rel_path = os.path.relpath(root, local_dir)
-            curr_remote_dir = target_remote_dir if rel_path == "." else target_remote_dir + "/" + rel_path.replace("\\", "/")
+            with self._lock:
+                if not self._pending or not self.conn.is_connected:
+                    continue
+                while self._pending and not self._large_running:
+                    nxt = self._pending[0]
+                    if nxt.cancel_requested:
+                        self._pending.pop(0)
+                        continue
+                    if nxt.is_large:
+                        if self._active:
+                            break  # wait for the small ones to drain
+                        self._pending.pop(0)
+                        self._large_running = True
+                        self._start_task(nxt)
+                        break
+                    if len(self._active) >= self.max_concurrent:
+                        break
+                    self._pending.pop(0)
+                    self._start_task(nxt)
 
-            with self.conn._lock:
-                for d in dirs:
-                    try:
-                        self.conn.sftp.mkdir(curr_remote_dir + "/" + d)
-                    except Exception:
-                        pass
+    def _start_task(self, task: TransferTask):
+        task.status = RUNNING
+        self._active[task.id] = task
+        threading.Thread(target=self._run_task, args=(task,), name=f"nodehop-xfer-{task.id}", daemon=True).start()
 
-            for f in files:
+    def _on_task_finished(self, task: TransferTask):
+        task.end_time = time.time()
+        with self._lock:
+            self._active.pop(task.id, None)
+            if task.is_large:
+                self._large_running = False
+        self._wake.set()
+
+    def _run_task(self, task: TransferTask):
+        task.start_time = time.time()
+        self.task_started.emit(task.id)
+        try:
+            while True:
                 if task.cancel_requested:
+                    raise TransferCancelled()
+                if not self.conn.is_connected:
+                    raise ConnectionError("Not connected to server.")
+                task.attempts += 1
+                sftp = self.conn.acquire_sftp()
+                shared = sftp is None
+                broken = False
+                try:
+                    if shared:
+                        if not self.conn.sftp:
+                            raise ConnectionError("Not connected to server.")
+                        with self.conn._lock:
+                            self._transfer(task, self.conn.sftp)
+                    else:
+                        self._transfer(task, sftp)
                     break
-                loc_file = os.path.join(root, f)
-                rem_file = curr_remote_dir + "/" + f
-                self._upload_file(task, loc_file, rem_file)
+                except Exception as e:
+                    broken = True
+                    if task.cancel_requested or isinstance(e, (TransferCancelled, InterruptedError)):
+                        raise TransferCancelled() from e
+                    if task.attempts <= MAX_RETRIES and _is_transient(e) and self.conn.check_alive():
+                        self.log_event.emit("WARNING", f"Retrying '{task.filename}' after error: {e}")
+                        time.sleep(1.0 * task.attempts)
+                        continue
+                    raise
+                finally:
+                    if not shared:
+                        self.conn.release_sftp(sftp, broken=broken)
 
-    def _download_dir(self, task: TransferTask, remote_dir: str, local_parent: str):
-        dir_name = os.path.basename(remote_dir.rstrip("/"))
-        target_local_dir = os.path.join(local_parent, dir_name)
-        os.makedirs(target_local_dir, exist_ok=True)
+            task.status = COMPLETED
+            task.transferred_size = task.total_size
+            task.speed = 0.0
+            task.eta = 0.0
+            self.task_completed.emit(task.id)
+            elapsed = max(0.001, time.time() - task.start_time)
+            self.log_event.emit("SUCCESS", f"{'Uploaded' if task.type == 'upload' else 'Downloaded'} "
+                                           f"'{task.filename}' ({_fmt_size(task.total_size)} in {elapsed:.1f} s)")
+        except TransferCancelled:
+            task.status = CANCELLED
+            task.speed = 0.0
+            self.task_failed.emit(task.id, "Cancelled")
+            self.log_event.emit("WARNING", f"Transfer cancelled: {task.filename}")
+        except Exception as e:  # noqa: BLE001
+            task.status = FAILED
+            task.speed = 0.0
+            task.error_msg = str(e) or e.__class__.__name__
+            self.task_failed.emit(task.id, task.error_msg)
+            self.log_event.emit("ERROR", f"Transfer failed ({task.filename}): {task.error_msg}")
+        finally:
+            self._on_task_finished(task)
 
-        items = self.conn.list_dir(remote_dir, show_hidden=True)
-        for item in items:
-            if task.cancel_requested:
-                break
-            if item["is_dir"]:
-                self._download_dir(task, item["path"], target_local_dir)
-            else:
-                loc_file = os.path.join(target_local_dir, item["name"])
-                self._download_file(task, item["path"], loc_file)
+    def _make_callback(self, task: TransferTask):
+        last = {"t": time.time(), "b": 0}
+
+        def cb(transferred, total):
+            if task.cancel_requested or not self.is_running:
+                raise TransferCancelled()
+            task.transferred_size = transferred
+            if total:
+                task.total_size = total
+            now = time.time()
+            dt = now - last["t"]
+            if dt >= 0.3:
+                inst = (transferred - last["b"]) / dt
+                # Exponential smoothing gives a calmer speed / ETA readout
+                task.speed = inst if task.speed <= 0 else (0.6 * task.speed + 0.4 * inst)
+                remaining = max(0, (total or task.total_size) - transferred)
+                task.eta = (remaining / task.speed) if task.speed > 0 else 0
+                last["t"] = now
+                last["b"] = transferred
+                self.task_progress.emit(task.id, transferred, total, task.speed, task.eta)
+        return cb
+
+    def _transfer(self, task: TransferTask, sftp: paramiko.SFTPClient):
+        task.transferred_size = 0
+        if task.type == "upload":
+            self._exec_upload(task, sftp)
+        else:
+            self._exec_download(task, sftp)
+
+    def _exec_upload(self, task: TransferTask, sftp: paramiko.SFTPClient):
+        local_path = task.src_path
+        remote_path = task.dst_path
+        task.total_size = os.path.getsize(local_path)
+
+        try:
+            if stat.S_ISDIR(sftp.stat(remote_path).st_mode):
+                remote_path = remote_path.rstrip("/") + "/" + os.path.basename(local_path)
+        except IOError:
+            pass
+
+        try:
+            sftp.put(local_path, remote_path, callback=self._make_callback(task), confirm=True)
+        except TransferCancelled:
+            try:
+                sftp.remove(remote_path)  # don't leave half-written files on the server
+            except Exception:
+                pass
+            raise
+
+    def _exec_download(self, task: TransferTask, sftp: paramiko.SFTPClient):
+        remote_path = task.src_path
+        local_path = task.dst_path
+        if os.path.isdir(local_path):
+            local_path = os.path.join(local_path, os.path.basename(remote_path.rstrip("/")))
+
+        try:
+            task.total_size = sftp.stat(remote_path).st_size or 0
+        except IOError:
+            pass
+
+        os.makedirs(os.path.dirname(local_path) or ".", exist_ok=True)
+        part_path = local_path + PART_SUFFIX
+        try:
+            sftp.get(remote_path, part_path, callback=self._make_callback(task))
+            os.replace(part_path, local_path)
+        except BaseException:
+            try:
+                if os.path.exists(part_path):
+                    os.remove(part_path)
+            except OSError:
+                pass
+            raise
+
+    def _expand_directory_safe(self, task_type: str, src: str, dst: str):
+        try:
+            count = self._expand_directory(task_type, src, dst, visited=set(), depth=0)
+            self.log_event.emit("INFO", f"Queued folder '{os.path.basename(src.rstrip('/')) or src}' ({count} file(s)).")
+        except Exception as e:  # noqa: BLE001
+            self.log_event.emit("ERROR", f"Could not queue folder '{src}': {e}")
+
+    def _expand_directory(self, task_type: str, src: str, dst: str, visited: set, depth: int) -> int:
+        """Recursively traverses folders and queues individual file tasks. Returns number of files queued."""
+        if depth > 64 or not self.is_running:
+            return 0
+        count = 0
+        if task_type == "upload":
+            dir_name = os.path.basename(src.rstrip("/"))
+            target_remote_dir = dst.rstrip("/") + "/" + dir_name
+            self._remote_mkdir(target_remote_dir)
+
+            for root, dirs, files in os.walk(src):
+                rel_path = os.path.relpath(root, src)
+                curr_remote_dir = target_remote_dir if rel_path == "." else target_remote_dir + "/" + rel_path.replace("\\", "/")
+                for d in dirs:
+                    self._remote_mkdir(curr_remote_dir + "/" + d)
+                for f in files:
+                    loc_file = os.path.join(root, f)
+                    try:
+                        f_size = os.path.getsize(loc_file)
+                    except OSError:
+                        self.log_event.emit("WARNING", f"Skipped unreadable file: {loc_file}")
+                        continue
+                    self._enqueue("upload", loc_file, curr_remote_dir, size=f_size)
+                    count += 1
+        else:  # download
+            try:
+                with self.conn._lock:
+                    real = self.conn.sftp.normalize(src) if self.conn.sftp else src
+            except Exception:
+                real = src
+            if real in visited:
+                self.log_event.emit("WARNING", f"Skipped symlink loop: {src}")
+                return 0
+            visited.add(real)
+
+            dir_name = os.path.basename(src.rstrip("/"))
+            target_local_dir = os.path.join(dst, dir_name)
+            os.makedirs(target_local_dir, exist_ok=True)
+
+            try:
+                items = self.conn.list_dir(src, show_hidden=True)
+            except Exception as e:
+                self.log_event.emit("WARNING", f"Could not list remote folder '{src}': {e}")
+                return 0
+
+            for item in items:
+                if item["is_dir"]:
+                    count += self._expand_directory("download", item["path"], target_local_dir, visited, depth + 1)
+                else:
+                    self._enqueue("download", item["path"], target_local_dir, size=item["size"])
+                    count += 1
+        return count
+
+    def _remote_mkdir(self, path: str):
+        with self.conn._lock:
+            if not self.conn.sftp:
+                raise ConnectionError("Not connected to server.")
+            try:
+                self.conn.sftp.mkdir(path)
+            except IOError:
+                # Most likely "already exists" - verify it really is a directory
+                try:
+                    if not stat.S_ISDIR(self.conn.sftp.stat(path).st_mode):
+                        raise IOError(f"Remote path exists and is not a folder: {path}")
+                except IOError as e:
+                    if "not a folder" in str(e):
+                        raise
+                    self.log_event.emit("WARNING", f"Could not create remote folder '{path}': {e}")
+
+
+def _fmt_size(n: int) -> str:
+    from filecan.utils.formatters import format_size
+    return format_size(n)

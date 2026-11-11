@@ -1,8 +1,8 @@
 [Desktop Entry]
 Version=1.0
 Type=Application
-Name=Filecan
-Comment=HPC & SFTP Dosya Transfer İstemcisi
+Name=NodeHop
+Comment=HPC & Multi-Hop SFTP File Transfer Client
 Exec=@NODEHOP_DIR@/run.sh
 Icon=@NODEHOP_DIR@/assets/icon.png
 Terminal=false

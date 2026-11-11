@@ -1,203 +1,351 @@
+import html
 import time
-from typing import Dict, Any
+from typing import Dict, List
 
+from PyQt6.QtCore import QAbstractTableModel, QModelIndex, QRectF, QSize, Qt, QTimer, pyqtSlot
+from PyQt6.QtGui import QColor, QPainter, QPainterPath, QTextCursor
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QTabWidget, QTableWidget,
-    QTableWidgetItem, QHeaderView, QPushButton, QProgressBar,
-    QTextEdit, QAbstractItemView, QLabel
+    QAbstractItemView, QFrame, QHBoxLayout, QHeaderView, QLabel, QMenu, QPushButton,
+    QStyledItemDelegate, QTableView, QTabWidget, QTextEdit, QVBoxLayout, QWidget, QStyle
 )
-from PyQt6.QtCore import Qt, pyqtSlot
-from PyQt6.QtGui import QColor, QTextCursor
 
-from filecan.utils.formatters import format_size, format_speed, format_eta
+from filecan.transfer_manager import CANCELLED, COMPLETED, FAILED, QUEUED, RUNNING
+from filecan.ui import icons, theme
+from filecan.utils.formatters import format_eta, format_size, format_speed
 
-class TransferWidget(QWidget):
-    """
-    Bottom widget with tabs for Active Queue, Completed, Failed, and Session Log.
-    """
+COLS = ["", "File", "Size", "Progress", "Speed", "ETA", "Status"]
+COL_TYPE, COL_FILE, COL_SIZE, COL_PROGRESS, COL_SPEED, COL_ETA, COL_STATUS = range(7)
+TASK_ROLE = Qt.ItemDataRole.UserRole + 10
+
+
+class TransferModel(QAbstractTableModel):
+    """Table model over the worker's tasks. Refreshed on a timer instead of per-signal."""
+
+    def __init__(self, worker, parent=None):
+        super().__init__(parent)
+        self.worker = worker
+        self.ids: List[str] = []
+        self.row_of: Dict[str, int] = {}
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.ids)
+
+    def columnCount(self, parent=QModelIndex()):
+        return len(COLS)
+
+    def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
+        if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
+            return COLS[section].upper()
+        if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.TextAlignmentRole:
+            return int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        return None
+
+    def add_task(self, task_id: str):
+        if task_id in self.row_of:
+            return
+        row = len(self.ids)
+        self.beginInsertRows(QModelIndex(), row, row)
+        self.ids.append(task_id)
+        self.row_of[task_id] = row
+        self.endInsertRows()
+
+    def rebuild(self):
+        self.beginResetModel()
+        self.ids = list(self.worker.tasks.keys())
+        self.row_of = {tid: i for i, tid in enumerate(self.ids)}
+        self.endResetModel()
+
+    def refresh_all(self):
+        if self.ids:
+            self.dataChanged.emit(self.index(0, 0), self.index(len(self.ids) - 1, len(COLS) - 1))
+
+    def task_at(self, row: int):
+        if 0 <= row < len(self.ids):
+            return self.worker.tasks.get(self.ids[row])
+        return None
+
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        if not index.isValid():
+            return None
+        task = self.task_at(index.row())
+        if task is None:
+            return None
+        col = index.column()
+        pal = theme.current()
+
+        if role == TASK_ROLE:
+            return task
+        if role == Qt.ItemDataRole.DecorationRole and col == COL_TYPE:
+            return icons.icon("upload" if task.type == "upload" else "download", pal["accent"], 16)
+        if role == Qt.ItemDataRole.ToolTipRole:
+            if col == COL_STATUS and task.error_msg:
+                return task.error_msg
+            if col == COL_FILE:
+                arrow = "→"
+                return f"{task.src_path}\n{arrow} {task.dst_path}"
+            return None
+        if role == Qt.ItemDataRole.TextAlignmentRole and col in (COL_SIZE, COL_SPEED, COL_ETA):
+            return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        if role == Qt.ItemDataRole.ForegroundRole:
+            if col == COL_STATUS:
+                return QColor({
+                    RUNNING: pal["accent"], COMPLETED: pal["success"], FAILED: pal["danger"],
+                    CANCELLED: pal["text_faint"], QUEUED: pal["text_muted"],
+                }.get(task.status, pal["text_muted"]))
+            if col in (COL_SIZE, COL_SPEED, COL_ETA):
+                return QColor(pal["text_muted"])
+            return None
+        if role != Qt.ItemDataRole.DisplayRole:
+            return None
+
+        if col == COL_FILE:
+            return task.filename
+        if col == COL_SIZE:
+            return format_size(task.total_size) if task.total_size else "–"
+        if col == COL_SPEED:
+            return format_speed(task.speed) if task.status == RUNNING and task.speed > 0 else ""
+        if col == COL_ETA:
+            return format_eta(task.eta) if task.status == RUNNING else ""
+        if col == COL_STATUS:
+            if task.status == RUNNING:
+                return "Transferring" + (f" (try {task.attempts})" if task.attempts > 1 else "")
+            if task.status == FAILED:
+                return "Failed: " + (task.error_msg.splitlines()[0][:80] if task.error_msg else "error")
+            if task.status == COMPLETED:
+                return "Done"
+            return task.status
+        return None
+
+
+class ProgressDelegate(QStyledItemDelegate):
+    """Paints a slim rounded progress bar with percentage, no per-row widgets needed."""
+
+    def paint(self, painter: QPainter, option, index):
+        task = index.data(TASK_ROLE)
+        if task is None:
+            return super().paint(painter, option, index)
+        pal = theme.current()
+        if option.state & QStyle.StateFlag.State_Selected:
+            painter.fillRect(option.rect, QColor(pal["selection"]))
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = option.rect.adjusted(8, 0, -8, 0)
+        bar_h = 6
+        text_w = 40
+        bar = QRectF(r.left(), r.center().y() - bar_h / 2, max(10, r.width() - text_w - 6), bar_h)
+
+        path = QPainterPath()
+        path.addRoundedRect(bar, 3, 3)
+        painter.fillPath(path, QColor(pal["surface_hover"]))
+
+        frac = task.progress
+        color = {
+            COMPLETED: pal["success"], FAILED: pal["danger"], CANCELLED: pal["text_faint"]
+        }.get(task.status, pal["accent"])
+        if frac > 0:
+            fill = QRectF(bar.left(), bar.top(), max(bar_h, bar.width() * frac), bar_h)
+            fpath = QPainterPath()
+            fpath.addRoundedRect(fill, 3, 3)
+            painter.fillPath(fpath, QColor(color))
+
+        painter.setPen(QColor(pal["text_muted"]))
+        txt_rect = QRectF(bar.right() + 6, r.top(), text_w, r.height())
+        painter.drawText(txt_rect, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), f"{int(frac * 100)}%")
+        painter.restore()
+
+    def sizeHint(self, option, index):
+        return QSize(160, 28)
+
+
+class TransferWidget(QFrame):
+    """Bottom card with the transfer queue and the session log."""
+
     def __init__(self, transfer_worker, parent=None):
         super().__init__(parent)
+        self.setObjectName("card")
         self.worker = transfer_worker
-        self.task_row_map: Dict[str, int] = {}
+        self.model = TransferModel(transfer_worker, self)
         self._init_ui()
         self._connect_signals()
 
+        self._timer = QTimer(self)
+        self._timer.setInterval(400)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start()
+
     def _init_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(6, 4, 6, 6)
+        layout.setSpacing(0)
 
         self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
 
-        # Tab 1: Active / Queued Transfers
-        self.queue_tab = QWidget()
-        q_layout = QVBoxLayout(self.queue_tab)
-        q_layout.setContentsMargins(4, 4, 4, 4)
+        # Corner: summary + actions
+        corner = QWidget()
+        cl = QHBoxLayout(corner)
+        cl.setContentsMargins(0, 0, 4, 0)
+        cl.setSpacing(4)
+        self.summary_label = QLabel("")
+        self.summary_label.setObjectName("mutedLabel")
+        cl.addWidget(self.summary_label)
+        cl.addSpacing(8)
+        self.btn_retry = self._mk_btn("Retry failed", "retry", self.worker.retry_failed)
+        self.btn_cancel_all = self._mk_btn("Cancel all", "x", self._confirm_cancel_all)
+        self.btn_clear_finished = self._mk_btn("Clear finished", "broom", self.worker.clear_finished)
+        for b in (self.btn_retry, self.btn_cancel_all, self.btn_clear_finished):
+            cl.addWidget(b)
+        self.tabs.setCornerWidget(corner, Qt.Corner.TopRightCorner)
 
-        # Queue control buttons
-        btn_box = QHBoxLayout()
-        self.btn_clear_finished = QPushButton("Temizle (Tamamlananlar)")
-        self.btn_clear_finished.clicked.connect(self.worker.clear_finished)
-        btn_box.addStretch()
-        btn_box.addWidget(self.btn_clear_finished)
-        q_layout.addLayout(btn_box)
-
-        self.queue_table = QTableWidget()
-        self.queue_table.setColumnCount(8)
-        self.queue_table.setHorizontalHeaderLabels([
-            "Tür", "Dosya", "Boyut", "İlerleme", "Aktarılan", "Hız", "Kalan Süre", "Durum"
-        ])
-        self.queue_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        for col in [0, 2, 3, 4, 5, 6, 7]:
-            self.queue_table.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
-        self.queue_table.verticalHeader().setVisible(False)
+        # Queue
+        self.queue_table = QTableView()
+        self.queue_table.setModel(self.model)
+        self.queue_table.setItemDelegateForColumn(COL_PROGRESS, ProgressDelegate(self.queue_table))
+        hdr = self.queue_table.horizontalHeader()
+        hdr.setHighlightSections(False)
+        hdr.setSectionResizeMode(COL_TYPE, QHeaderView.ResizeMode.Fixed)
+        hdr.resizeSection(COL_TYPE, 34)
+        hdr.setSectionResizeMode(COL_FILE, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(COL_SIZE, QHeaderView.ResizeMode.Interactive)
+        hdr.resizeSection(COL_SIZE, 90)
+        hdr.setSectionResizeMode(COL_PROGRESS, QHeaderView.ResizeMode.Interactive)
+        hdr.resizeSection(COL_PROGRESS, 190)
+        hdr.setSectionResizeMode(COL_SPEED, QHeaderView.ResizeMode.Interactive)
+        hdr.resizeSection(COL_SPEED, 95)
+        hdr.setSectionResizeMode(COL_ETA, QHeaderView.ResizeMode.Interactive)
+        hdr.resizeSection(COL_ETA, 70)
+        hdr.setSectionResizeMode(COL_STATUS, QHeaderView.ResizeMode.Interactive)
+        hdr.resizeSection(COL_STATUS, 200)
+        vh = self.queue_table.verticalHeader()
+        vh.setVisible(False)
+        vh.setDefaultSectionSize(28)
+        self.queue_table.setShowGrid(False)
+        self.queue_table.setAlternatingRowColors(True)
+        self.queue_table.setWordWrap(False)
         self.queue_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        q_layout.addWidget(self.queue_table)
+        self.queue_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.queue_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.queue_table.customContextMenuRequested.connect(self._queue_menu)
+        self.tabs.addTab(self.queue_table, "Transfers")
 
-        self.tabs.addTab(self.queue_tab, "🚀 Transfer Kuyruğu (0)")
-
-        # Tab 2: Session Log
-        self.log_tab = QWidget()
-        l_layout = QVBoxLayout(self.log_tab)
-        l_layout.setContentsMargins(4, 4, 4, 4)
+        # Log
         self.log_text = QTextEdit()
+        self.log_text.setObjectName("logView")
         self.log_text.setReadOnly(True)
-        l_layout.addWidget(self.log_text)
-        self.tabs.addTab(self.log_tab, "📋 Oturum Günlüğü")
+        self.log_text.document().setMaximumBlockCount(5000)
+        self.tabs.addTab(self.log_text, "Activity log")
 
         layout.addWidget(self.tabs)
+        theme.manager.changed.connect(self._on_theme_changed)
+        self._on_theme_changed(theme.current())
+        self._update_summary()
+
+    def _mk_btn(self, text, icon_name, fn):
+        b = QPushButton(text)
+        b.setObjectName("ghostBtn")
+        b.setProperty("iconName", icon_name)
+        b.setIcon(icons.icon(icon_name))
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        b.clicked.connect(fn)
+        return b
+
+    def _on_theme_changed(self, pal):
+        from filecan.ui.file_table import retint_buttons
+        retint_buttons(self)
+        self.tabs.setTabIcon(0, icons.icon("list", pal["text_muted"], 16))
+        self.tabs.setTabIcon(1, icons.icon("terminal", pal["text_muted"], 16))
+        self.model.refresh_all()
 
     def _connect_signals(self):
         self.worker.task_added.connect(self._on_task_added)
-        self.worker.task_started.connect(self._on_task_started)
-        self.worker.task_progress.connect(self._on_task_progress)
-        self.worker.task_completed.connect(self._on_task_completed)
-        self.worker.task_failed.connect(self._on_task_failed)
         self.worker.log_event.connect(self.log_message)
         self.worker.queue_cleared.connect(self._on_queue_cleared)
 
     @pyqtSlot(object)
     def _on_task_added(self, task):
-        row = self.queue_table.rowCount()
-        self.queue_table.insertRow(row)
-        self.task_row_map[task.id] = row
-
-        type_icon = "⬆ Yükle" if task.type == "upload" else "⬇ İndir"
-        item_type = QTableWidgetItem(type_icon)
-        item_file = QTableWidgetItem(task.filename)
-        item_size = QTableWidgetItem(format_size(task.total_size) if task.total_size > 0 else "-")
-        item_trans = QTableWidgetItem("0 B")
-        item_speed = QTableWidgetItem("-")
-        item_eta = QTableWidgetItem("-")
-        item_status = QTableWidgetItem("Kuyrukta")
-
-        # Progress bar
-        pbar = QProgressBar()
-        pbar.setRange(0, 100)
-        pbar.setValue(0)
-        pbar.setTextVisible(True)
-
-        self.queue_table.setItem(row, 0, item_type)
-        self.queue_table.setItem(row, 1, item_file)
-        self.queue_table.setItem(row, 2, item_size)
-        self.queue_table.setCellWidget(row, 3, pbar)
-        self.queue_table.setItem(row, 4, item_trans)
-        self.queue_table.setItem(row, 5, item_speed)
-        self.queue_table.setItem(row, 6, item_eta)
-        self.queue_table.setItem(row, 7, item_status)
-
-        self._update_tab_title()
-
-    @pyqtSlot(str)
-    def _on_task_started(self, task_id: str):
-        row = self.task_row_map.get(task_id)
-        if row is not None and row < self.queue_table.rowCount():
-            item_status = self.queue_table.item(row, 7)
-            if item_status:
-                item_status.setText("Aktarılıyor...")
-                item_status.setForeground(QColor("#2979ff"))
-
-    @pyqtSlot(str, int, int, float, float)
-    def _on_task_progress(self, task_id: str, trans: int, total: int, speed: float, eta: float):
-        row = self.task_row_map.get(task_id)
-        if row is not None and row < self.queue_table.rowCount():
-            # Update size if wasn't known
-            item_size = self.queue_table.item(row, 2)
-            if item_size and (item_size.text() == "-" or item_size.text() == "0 B") and total > 0:
-                item_size.setText(format_size(total))
-
-            pbar = self.queue_table.cellWidget(row, 3)
-            if pbar and total > 0:
-                pct = int((trans / total) * 100)
-                pbar.setValue(min(100, pct))
-
-            item_trans = self.queue_table.item(row, 4)
-            if item_trans:
-                item_trans.setText(format_size(trans))
-
-            item_speed = self.queue_table.item(row, 5)
-            if item_speed:
-                item_speed.setText(format_speed(speed))
-
-            item_eta = self.queue_table.item(row, 6)
-            if item_eta:
-                item_eta.setText(format_eta(eta))
-
-    @pyqtSlot(str)
-    def _on_task_completed(self, task_id: str):
-        row = self.task_row_map.get(task_id)
-        if row is not None and row < self.queue_table.rowCount():
-            pbar = self.queue_table.cellWidget(row, 3)
-            if pbar:
-                pbar.setValue(100)
-
-            item_speed = self.queue_table.item(row, 5)
-            if item_speed:
-                item_speed.setText("-")
-
-            item_eta = self.queue_table.item(row, 6)
-            if item_eta:
-                item_eta.setText("Tamamlandı")
-
-            item_status = self.queue_table.item(row, 7)
-            if item_status:
-                item_status.setText("✔ Başarılı")
-                item_status.setForeground(QColor("#00e676"))
-
-        self._update_tab_title()
-
-    @pyqtSlot(str, str)
-    def _on_task_failed(self, task_id: str, err: str):
-        row = self.task_row_map.get(task_id)
-        if row is not None and row < self.queue_table.rowCount():
-            item_status = self.queue_table.item(row, 7)
-            if item_status:
-                item_status.setText(f"❌ Hata: {err}")
-                item_status.setForeground(QColor("#ff5252"))
-        self._update_tab_title()
+        at_bottom = self.queue_table.verticalScrollBar().value() >= self.queue_table.verticalScrollBar().maximum() - 2
+        self.model.add_task(task.id)
+        if at_bottom and self.worker.tasks.get(task.id) is not None:
+            self.queue_table.scrollToBottom()
 
     @pyqtSlot()
     def _on_queue_cleared(self):
-        self.queue_table.setRowCount(0)
-        self.task_row_map.clear()
-        self._update_tab_title()
+        self.model.rebuild()
+        self._update_summary()
 
-    def _update_tab_title(self):
-        count = sum(1 for t in self.worker.tasks.values() if t.status in ("Queued", "Running"))
-        self.tabs.setTabText(0, f"🚀 Transfer Kuyruğu ({count})")
+    def _tick(self):
+        if self.model.ids:
+            # Only repaint what is visible
+            top = self.queue_table.rowAt(0)
+            bottom = self.queue_table.rowAt(self.queue_table.viewport().height() - 1)
+            if top < 0:
+                top = 0
+            if bottom < 0:
+                bottom = len(self.model.ids) - 1
+            self.model.dataChanged.emit(self.model.index(top, 0), self.model.index(bottom, len(COLS) - 1))
+        self._update_summary()
+
+    def _update_summary(self):
+        running, queued, failed, speed = self.worker.stats()
+        parts = []
+        if running:
+            parts.append(f"{running} active · {format_speed(speed)}")
+        if queued:
+            parts.append(f"{queued} queued")
+        if failed:
+            parts.append(f"{failed} failed")
+        self.summary_label.setText("   ".join(parts) if parts else "Idle")
+        active = running + queued
+        self.tabs.setTabText(0, f"Transfers ({active})" if active else "Transfers")
+        self.btn_retry.setVisible(failed > 0)
+        self.btn_cancel_all.setEnabled(active > 0)
+
+    def _selected_tasks(self):
+        rows = sorted({i.row() for i in self.queue_table.selectionModel().selectedRows()})
+        return [t for t in (self.model.task_at(r) for r in rows) if t is not None]
+
+    def _queue_menu(self, pos):
+        tasks = self._selected_tasks()
+        menu = QMenu(self)
+        pal = theme.current()
+        if tasks:
+            cancellable = [t for t in tasks if t.status in (QUEUED, RUNNING)]
+            retryable = [t for t in tasks if t.status in (FAILED, CANCELLED)]
+            a = menu.addAction(icons.icon("x", pal["danger"]), f"Cancel ({len(cancellable)})")
+            a.setEnabled(bool(cancellable))
+            a.triggered.connect(lambda: [self.worker.cancel_task(t.id) for t in cancellable])
+            b = menu.addAction(icons.icon("retry"), f"Retry ({len(retryable)})")
+            b.setEnabled(bool(retryable))
+            b.triggered.connect(lambda: [self.worker.retry_task(t.id) for t in retryable])
+            if len(tasks) == 1 and tasks[0].error_msg:
+                c = menu.addAction(icons.icon("copy"), "Copy error message")
+                from PyQt6.QtWidgets import QApplication
+                c.triggered.connect(lambda: QApplication.clipboard().setText(tasks[0].error_msg))
+            menu.addSeparator()
+        menu.addAction(icons.icon("retry"), "Retry all failed", self.worker.retry_failed)
+        menu.addAction(icons.icon("broom"), "Clear finished", self.worker.clear_finished)
+        menu.exec(self.queue_table.viewport().mapToGlobal(pos))
+
+    def _confirm_cancel_all(self):
+        from PyQt6.QtWidgets import QMessageBox
+        n = self.worker.active_count()
+        if n and QMessageBox.question(self, "Cancel transfers", f"Cancel {n} queued/active transfer(s)?",
+                                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                      QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
+            self.worker.cancel_all()
 
     @pyqtSlot(str, str)
     def log_message(self, level: str, msg: str):
+        pal = theme.current()
         timestamp = time.strftime("%H:%M:%S")
-        color = "#e0e0e0"
-        if level == "INFO":
-            color = "#64b5f6"
-        elif level == "SUCCESS":
-            color = "#81c784"
-        elif level == "WARNING":
-            color = "#ffb74d"
-        elif level == "ERROR":
-            color = "#e57373"
-
-        html = f"<span style='color: #888888;'>[{timestamp}]</span> <b style='color: {color};'>[{level}]</b> {msg}"
-        self.log_text.append(html)
-        self.log_text.moveCursor(QTextCursor.MoveOperation.End)
+        color = {
+            "INFO": pal["accent"], "SUCCESS": pal["success"], "WARNING": pal["warning"], "ERROR": pal["danger"]
+        }.get(level, pal["text_muted"])
+        entry = (f"<span style='color:{pal['text_faint']}'>{timestamp}</span>&nbsp;&nbsp;"
+                 f"<span style='color:{color}; font-weight:600'>{html.escape(level):<7}</span>&nbsp;&nbsp;"
+                 f"<span style='color:{pal['text']}'>{html.escape(str(msg))}</span>")
+        sb = self.log_text.verticalScrollBar()
+        at_bottom = sb.value() >= sb.maximum() - 4
+        self.log_text.append(entry)
+        if at_bottom:
+            self.log_text.moveCursor(QTextCursor.MoveOperation.End)
