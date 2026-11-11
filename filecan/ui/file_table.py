@@ -111,7 +111,12 @@ class PinnedParentRow(QFrame):
 
         self.hide()
         self._update_theme()
-        theme.manager.changed.connect(lambda _: self._update_theme())
+        # A bound method (not a lambda): Qt drops the connection when this row is
+        # deleted, e.g. when its connection tab is closed.
+        theme.manager.changed.connect(self._on_theme_changed)
+
+    def _on_theme_changed(self, _palette):
+        self._update_theme()
 
     def _update_theme(self):
         pal = theme.current()
