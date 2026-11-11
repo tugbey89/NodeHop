@@ -98,17 +98,22 @@ def icon(name: str, color: Optional[str] = None, size: int = 18) -> QIcon:
 
 def write_check_icon(color: str) -> str:
     """Writes a small checkmark SVG used by the QSS checkbox indicator and returns its path."""
+    return write_icon_file("check", color, stroke=3.0)
+
+
+def write_icon_file(name: str, color: str, stroke: float = 2.0) -> str:
+    """Writes an icon as an SVG file (for QSS ``image: url(...)``) and returns its path."""
     from filecan.config import CONFIG_DIR
     cache_dir = CONFIG_DIR / "cache"
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
     except OSError:
         cache_dir = type(CONFIG_DIR)(tempfile.gettempdir())
-    path = str(cache_dir / f"check-{color.strip('#')}.svg")
+    path = str(cache_dir / f"{name}-{color.strip('#')}-{stroke:g}.svg")
     if not os.path.exists(path):
         try:
             with open(path, "wb") as f:
-                f.write(_svg("check", color, stroke=3.0))
+                f.write(_svg(name, color, stroke=stroke))
         except OSError:
             return ""
     return path.replace("\\", "/")

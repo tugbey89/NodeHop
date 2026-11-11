@@ -2,25 +2,22 @@ import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PyQt6.QtCore import QByteArray, QSize, Qt, QTimer, pyqtSlot
-from PyQt6.QtGui import QAction, QActionGroup, QColor, QIcon, QIntValidator, QKeySequence, QPainter, QPixmap
+from PyQt6.QtCore import QByteArray, Qt, QTimer
+from PyQt6.QtGui import QAction, QActionGroup, QColor, QIcon, QKeySequence, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
-    QPushButton, QSpinBox, QSplitter, QStatusBar, QVBoxLayout, QWidget
+    QPushButton, QStatusBar, QTabWidget, QToolButton,
+    QVBoxLayout, QWidget
 )
 
 from filecan.config import ConfigManager
-from filecan.sftp_engine import SftpConnection
-from filecan.transfer_manager import TransferWorker
 from filecan.ui import icons, theme
 from filecan.ui.async_utils import run_async, wait_for_all
 from filecan.ui.file_table import make_icon_button, retint_buttons
 from filecan.ui.widgets import PortEdit
-from filecan.ui.local_pane import LocalPane
-from filecan.ui.remote_pane import RemotePane
+from filecan.ui.session import Session
 from filecan.ui.site_manager_dialog import SiteManagerDialog
 from filecan.ui.slurm_dialog import HpcToolsDialog
-from filecan.ui.transfer_widget import TransferWidget
 
 APP_VERSION = "1.1.0"
 BASE_DIR = Path(__file__).resolve().parents[2]
@@ -57,23 +54,15 @@ class MainWindow(QMainWindow):
     """
     Main NodeHop window:
     - Header with quick connect (optional jump host) and shortcuts to Sites / HPC tools / theme
-    - Local and remote file cards side by side with drag & drop between them
-    - Transfer queue + activity log card at the bottom
-    - Connection watchdog with automatic reconnect
+    - Local file card plus one remote tab per connection (several servers at once)
+    - Each tab has its own transfer queue, activity log, SSH terminal and SLURM jobs
+    - Connection watchdog with automatic reconnect, per tab
     """
 
     def __init__(self):
         super().__init__()
         self.cfg = ConfigManager()
-        self.conn = SftpConnection()
-        self.conn.keepalive_interval = int(self.cfg.settings.get("keepalive_interval", 30) or 30)
-        self.transfer_worker = TransferWorker(self.conn, self.cfg.settings.get("max_concurrent_transfers", 4))
-
-        self._connecting = False
-        self._connect_gen = 0
-        self._active_site: Optional[Dict[str, Any]] = None
-        self._reconnect_attempts = 0
-        self._user_disconnected = True
+        self.sessions: List[Session] = []
 
         self.setWindowTitle("NodeHop")
         self.resize(1320, 860)
@@ -85,11 +74,6 @@ class MainWindow(QMainWindow):
         self._init_statusbar()
         self._connect_signals()
 
-        # Debounced pane refresh after transfers complete (avoids hundreds of listings)
-        self._refresh_remote_timer = QTimer(self, singleShot=True, interval=700)
-        self._refresh_remote_timer.timeout.connect(lambda: self.remote_pane.refresh())
-        self._refresh_local_timer = QTimer(self, singleShot=True, interval=700)
-        self._refresh_local_timer.timeout.connect(lambda: self.local_pane.refresh())
 
         # Connection watchdog
         self._watchdog = QTimer(self, interval=4000)
@@ -102,6 +86,130 @@ class MainWindow(QMainWindow):
         self._restore_window_state()
         self._set_status("idle", "Not connected")
 
+    # ================================================================== sessions (tabs)
+    @property
+    def session(self) -> Session:
+        """The connection tab currently shown."""
+        w = self.session_tabs.currentWidget()
+        for s in self.sessions:
+            if s.workspace is w:
+                return s
+        return self.sessions[0]
+
+    @property
+    def local_pane(self):
+        return self.session.local_pane
+
+    @property
+    def h_splitter(self):
+        return self.session.h_splitter
+
+    @property
+    def v_splitter(self):
+        return self.session.v_splitter
+
+    @property
+    def conn(self):
+        return self.session.conn
+
+    @property
+    def remote_pane(self):
+        return self.session.remote_pane
+
+    @property
+    def transfer_worker(self):
+        return self.session.worker
+
+    @property
+    def transfer_widget(self):
+        return self.session.transfer_widget
+
+    def _new_session(self, activate: bool = True) -> Session:
+        # A new tab starts in the local folder of the tab being looked at (or the last one used)
+        start = self.session.local_pane.current_path if self.sessions else \
+            self.cfg.settings.get("last_local_dir", str(Path.home()))
+        if self.sessions:
+            self._save_window_state()  # new tab inherits the current pane sizes
+        s = Session(self.cfg.settings, self, local_start=start)
+        lp, rp, tw = s.local_pane, s.remote_pane, s.transfer_widget
+        lp.upload_requested.connect(lambda paths, target, s=s: self._handle_upload(paths, target, s))
+        lp.download_drop_requested.connect(lambda entries, target, s=s: self._handle_download(entries, target, s))
+        lp.path_changed.connect(self._on_local_path_changed)
+        lp.status_message_requested.connect(lambda msg, s=s: self._show_status_message(msg, s))
+        rp.download_requested.connect(lambda entries, target, s=s: self._handle_download(entries, target, s))
+        rp.upload_drop_requested.connect(lambda paths, target, s=s: self._handle_upload(paths, target, s))
+        rp.connection_problem.connect(lambda _msg: self._check_connection())
+        rp.status_message_requested.connect(lambda msg, s=s: self._show_status_message(msg, s))
+        s.worker.task_completed.connect(lambda task_id, s=s: self._on_transfer_task_completed(task_id, s))
+        if tw.slurm_widget is not None:
+            tw.slurm_widget.open_folder_requested.connect(lambda p, s=s: self._open_job_folder(p, s))
+            tw.slurm_widget.open_terminal_requested.connect(lambda p, s=s: self._open_job_in_terminal(p, s))
+            tw.slurm_widget.open_desktop_terminal_requested.connect(
+                lambda p, s=s: self._open_job_in_desktop_terminal(p, s))
+        self.sessions.append(s)
+        idx = self.session_tabs.addTab(s.workspace, s.tab_title())
+        self._update_tab(s)
+        if activate:
+            self.session_tabs.setCurrentIndex(idx)
+        return s
+
+    def new_connection_tab(self):
+        """Empty tab: the next connect (header or Site Manager) uses it."""
+        current = self.session
+        if not current.is_busy:
+            return  # the current tab is already free
+        self._new_session()
+
+    def _update_tab(self, s: Session):
+        idx = self.session_tabs.indexOf(s.workspace)
+        if idx < 0:
+            return
+        pal = theme.current()
+        color = {"ok": pal["success"], "busy": pal["warning"], "error": pal["danger"]}.get(s.status[0], pal["text_faint"])
+        self.session_tabs.setTabText(idx, s.tab_title())
+        self.session_tabs.setTabIcon(idx, icons.icon("server", color, 16))
+        tip = s.status[1] + (f" — {s.status[2]}" if s.status[2] else "")
+        self.session_tabs.setTabToolTip(idx, tip)
+
+    def _on_session_changed(self, _index: int):
+        if not self.sessions or self.session_tabs.currentWidget() is None:
+            return
+        s = self.session
+        self.lbl_quota.setText(s.quota_text)
+        self._show_session_status(s)
+        self._update_header_buttons()
+
+    def _update_header_buttons(self):
+        s = self.session
+        live = s.connecting or s.conn.is_connected
+        self.btn_quick_disconnect.setVisible(live)
+        self.btn_quick_disconnect.setText("Cancel" if s.connecting else "Disconnect")
+        self.act_disconnect.setEnabled(live)
+
+    def close_session_tab(self, index: int):
+        w = self.session_tabs.widget(index)
+        s = next((x for x in self.sessions if x.workspace is w), None)
+        if s is None:
+            return
+        active = s.worker.active_count()
+        if active and QMessageBox.question(
+                self, "Close tab",
+                f"{active} transfer(s) in '{s.tab_title()}' are still running or queued. Close anyway?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        s.gen += 1  # ignore a connection attempt that is still running
+        s.connecting = False
+        s.shutdown()
+        self.sessions.remove(s)
+        if len(self.sessions) == 0:
+            self._new_session()  # keep one (empty) workspace
+        self.session_tabs.removeTab(self.session_tabs.indexOf(s.workspace))
+        s.workspace.deleteLater()
+        self._on_session_changed(self.session_tabs.currentIndex())
+
+    def close_current_tab(self):
+        self.close_session_tab(self.session_tabs.currentIndex())
+
     # ================================================================== UI setup
     def _init_menu(self):
         menubar = self.menuBar()
@@ -112,8 +220,17 @@ class MainWindow(QMainWindow):
         act_sites.triggered.connect(self.open_site_manager)
         file_menu.addAction(act_sites)
 
+        act_new_tab = QAction("New connection tab", self)
+        act_new_tab.setShortcut(QKeySequence("Ctrl+Shift+T"))
+        act_new_tab.triggered.connect(self.new_connection_tab)
+        file_menu.addAction(act_new_tab)
+        act_close_tab = QAction("Close tab", self)
+        act_close_tab.setShortcut(QKeySequence("Ctrl+W"))
+        act_close_tab.triggered.connect(self.close_current_tab)
+        file_menu.addAction(act_close_tab)
+
         self.act_disconnect = QAction("Disconnect", self)
-        self.act_disconnect.setShortcut(QKeySequence("Ctrl+D"))
+        self.act_disconnect.setShortcut(QKeySequence("Ctrl+Shift+D"))
         self.act_disconnect.triggered.connect(self.disconnect_session)
         self.act_disconnect.setEnabled(False)
         file_menu.addAction(self.act_disconnect)
@@ -303,35 +420,25 @@ class MainWindow(QMainWindow):
         bl = QVBoxLayout(body)
         bl.setContentsMargins(12, 10, 12, 8)
 
-        self.v_splitter = QSplitter(Qt.Orientation.Vertical)
-        self.v_splitter.setChildrenCollapsible(False)
-        self.h_splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.h_splitter.setChildrenCollapsible(False)
+        # One tab per connection; each tab is a complete workspace (local + remote + bottom panel)
+        self.session_tabs = QTabWidget()
+        self.session_tabs.setObjectName("sessionTabs")
+        self.session_tabs.setDocumentMode(True)
+        self.session_tabs.setTabsClosable(True)
+        self.session_tabs.setMovable(True)
+        self.session_tabs.tabCloseRequested.connect(self.close_session_tab)
+        self.btn_new_tab = QToolButton()
+        self.btn_new_tab.setObjectName("newTabBtn")
+        self.btn_new_tab.setProperty("iconName", "plus")
+        self.btn_new_tab.setIcon(icons.icon("plus"))
+        self.btn_new_tab.setToolTip("New connection tab (Ctrl+Shift+T)")
+        self.btn_new_tab.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_new_tab.clicked.connect(self.new_connection_tab)
+        self.session_tabs.setCornerWidget(self.btn_new_tab, Qt.Corner.TopRightCorner)
+        self._new_session()
+        self.session_tabs.currentChanged.connect(self._on_session_changed)
 
-        last_dir = self.cfg.settings.get("last_local_dir", str(Path.home()))
-        self.local_pane = LocalPane(initial_path=last_dir)
-        self.remote_pane = RemotePane(self.conn)
-        show_hidden = bool(self.cfg.settings.get("show_hidden_files", False))
-        self.local_pane.show_hidden = show_hidden
-        self.remote_pane.show_hidden = show_hidden
-        auto = bool(self.cfg.settings.get("auto_refresh", True))
-        self.local_pane.set_auto_refresh(auto)
-        self.remote_pane.set_auto_refresh(auto)
-        if show_hidden:
-            self.local_pane.refresh()
-
-        self.h_splitter.addWidget(self.local_pane)
-        self.h_splitter.addWidget(self.remote_pane)
-        self.h_splitter.setSizes([640, 640])
-
-        self.transfer_widget = TransferWidget(self.transfer_worker, self.conn)
-        self.v_splitter.addWidget(self.h_splitter)
-        self.v_splitter.addWidget(self.transfer_widget)
-        self.v_splitter.setStretchFactor(0, 3)
-        self.v_splitter.setStretchFactor(1, 1)
-        self.v_splitter.setSizes([560, 230])
-
-        bl.addWidget(self.v_splitter)
+        bl.addWidget(self.session_tabs)
         main_vbox.addWidget(body, 1)
         self.setCentralWidget(central)
 
@@ -360,20 +467,8 @@ class MainWindow(QMainWindow):
         self.statusbar.addPermanentWidget(ver)
 
     def _connect_signals(self):
-        self.local_pane.upload_requested.connect(self._handle_upload)
-        self.local_pane.download_drop_requested.connect(self._handle_download)
-        self.remote_pane.download_requested.connect(self._handle_download)
-        self.remote_pane.upload_drop_requested.connect(self._handle_upload)
-        self.remote_pane.connection_problem.connect(lambda msg: self._check_connection())
-        self.local_pane.path_changed.connect(self._on_local_path_changed)
-        self.local_pane.status_message_requested.connect(self._show_status_message)
-        self.remote_pane.status_message_requested.connect(self._show_status_message)
-        self.transfer_worker.task_completed.connect(self._on_transfer_task_completed)
-        if self.transfer_widget.slurm_widget is not None:
-            self.transfer_widget.slurm_widget.open_folder_requested.connect(self._open_job_folder)
-            self.transfer_widget.slurm_widget.open_terminal_requested.connect(self._open_job_in_terminal)
-            self.transfer_widget.slurm_widget.open_desktop_terminal_requested.connect(
-                self._open_job_in_desktop_terminal)
+        # Every pane belongs to a tab and is wired in _new_session()
+        pass
 
     # ================================================================== theme
     def set_theme(self, theme_name: str, save: bool = True):
@@ -409,10 +504,23 @@ class MainWindow(QMainWindow):
         # re-apply pill colors
         self.status_pill.style().unpolish(self.status_pill)
         self.status_pill.style().polish(self.status_pill)
+        for s in getattr(self, "sessions", []):
+            self._update_tab(s)
+        if hasattr(self, "btn_new_tab"):
+            self.btn_new_tab.setIcon(icons.icon("plus", pal["text_muted"]))
 
     # ================================================================== status
-    def _set_status(self, state: str, text: str, detail: str = ""):
-        """state: idle | busy | ok | error"""
+    def _set_status(self, state: str, text: str, detail: str = "", s: Optional[Session] = None):
+        """Record a tab's connection state (idle | busy | ok | error); show it if the tab is active."""
+        s = s or self.session
+        s.status = (state, text, detail)
+        self._update_tab(s)
+        if s is self.session:
+            self._show_session_status(s)
+            self._update_header_buttons()
+
+    def _show_session_status(self, s: Session):
+        state, text, detail = s.status
         dot = {"ok": "●", "busy": "◌", "error": "●", "idle": "○"}.get(state, "○")
         self.status_pill.setText(f"{dot}  {text}")
         self.status_pill.setProperty("state", state)
@@ -424,31 +532,33 @@ class MainWindow(QMainWindow):
             title = f"{detail} — NodeHop"
         self.setWindowTitle(title)
 
-    def _open_job_folder(self, path: str):
-        """SLURM Jobs -> "Go to Job Folder": show the job's working directory in the remote pane."""
-        if not self.conn.is_connected:
+    def _open_job_folder(self, path: str, s: Session):
+        """SLURM Jobs -> "Go to Job Folder": show the job's working directory in that tab's remote pane."""
+        if not s.conn.is_connected:
             return
-        self.remote_pane.navigate_to(path)
-        self.transfer_widget.log_message("INFO", f"Opened job folder: {path}")
+        s.remote_pane.navigate_to(path)
+        s.transfer_widget.log_message("INFO", f"Opened job folder: {path}")
 
-    def _open_job_in_terminal(self, path: str):
+    def _open_job_in_terminal(self, path: str, s: Session):
         """SLURM Jobs -> built-in SSH Terminal in the job's working directory."""
-        term = self.transfer_widget.terminal_widget
-        if term is None or not self.conn.is_connected:
+        term = s.transfer_widget.terminal_widget
+        if term is None or not s.conn.is_connected:
             return
         term.open_in_folder(path)  # start/cd first, so switching tabs does not start a second shell
-        self.transfer_widget.tabs.setCurrentWidget(term)
-        self.transfer_widget.log_message("INFO", f"SSH Terminal: {path}")
+        s.transfer_widget.tabs.setCurrentWidget(term)
+        s.transfer_widget.log_message("INFO", f"SSH Terminal: {path}")
 
-    def _open_job_in_desktop_terminal(self, path: str):
+    def _open_job_in_desktop_terminal(self, path: str, s: Session):
         """SLURM Jobs -> desktop terminal with an SSH session in the job's working directory."""
-        if not self.conn.is_connected:
+        if not s.conn.is_connected:
             return
-        self.remote_pane.open_ssh_terminal_here(path)
+        s.remote_pane.open_ssh_terminal_here(path)
 
-    def _show_status_message(self, message: str):
-        self.statusbar.showMessage(message, 6000)
-        self.transfer_widget.log_message("INFO", message)
+    def _show_status_message(self, message: str, s: Optional[Session] = None):
+        s = s or self.session
+        if s is self.session:
+            self.statusbar.showMessage(message, 6000)
+        s.transfer_widget.log_message("INFO", message)
 
     # ================================================================== view helpers
     def _toggle_quick_jump_bar(self, checked: bool):
@@ -457,14 +567,20 @@ class MainWindow(QMainWindow):
             self.qc_jump_host.setFocus()
 
     def _toggle_auto_refresh(self, checked: bool):
-        self.local_pane.set_auto_refresh(checked)
-        self.remote_pane.set_auto_refresh(checked)
+        for s in self.sessions:
+            s.local_pane.set_auto_refresh(checked)
+            s.remote_pane.set_auto_refresh(checked)
         self.cfg.settings["auto_refresh"] = bool(checked)
         self.cfg.save_settings()
 
     def _toggle_hidden_files(self, checked: bool):
-        self.local_pane.show_hidden = checked
-        self.remote_pane.show_hidden = checked
+        for s in self.sessions:
+            s.local_pane.show_hidden = checked
+            s.remote_pane.show_hidden = checked
+            if s is not self.session:
+                s.local_pane.refresh()
+                if s.conn.is_connected:
+                    s.remote_pane.refresh()
         self.cfg.settings["show_hidden_files"] = checked
         self.cfg.save_settings()
         self._refresh_all()
@@ -506,20 +622,28 @@ class MainWindow(QMainWindow):
         )
         dlg.exec()
 
-    def check_remote_quota(self, show_dialog: bool = False):
-        if not self.conn.is_connected:
-            self.lbl_quota.setText("")
+    def check_remote_quota(self, show_dialog: bool = False, s: Optional[Session] = None):
+        s = s or self.session
+        conn = s.conn
+
+        def set_quota(text: str):
+            s.quota_text = text
+            if s is self.session:
+                self.lbl_quota.setText(text)
+
+        if not conn.is_connected:
+            set_quota("")
             return
 
         cmd = "quota -s 2>/dev/null || lfs quota -h -u $USER $HOME 2>/dev/null || df -h \"$HOME\" 2>/dev/null"
 
         def work():
-            _code, out, _err = self.conn.exec_command(cmd, timeout=8)
+            _code, out, _err = conn.exec_command(cmd, timeout=8)
             return out.strip()
 
         def done(out):
             if not out:
-                self.lbl_quota.setText("")
+                set_quota("")
                 return
 
             lines = [l.strip() for l in out.splitlines() if l.strip()]
@@ -532,7 +656,7 @@ class MainWindow(QMainWindow):
                 elif len(parts) >= 4 and any(u in line.lower() for u in ["g", "m", "t"]):
                     summary = f"💾 Quota: {parts[1]} used"
                     break
-            self.lbl_quota.setText(f"{summary}  ")
+            set_quota(f"{summary}  ")
 
             if show_dialog:
                 from PyQt6.QtWidgets import QDialog, QVBoxLayout, QTextEdit, QPushButton
@@ -581,200 +705,195 @@ class MainWindow(QMainWindow):
         }
         self.connect_to_site(site_config)
 
-    def connect_to_site(self, site_config: Dict[str, Any], auto: bool = False):
-        if self._connecting:
-            self._show_status_message("A connection attempt is already in progress.")
+    def connect_to_site(self, site_config: Dict[str, Any], auto: bool = False, session: Optional[Session] = None):
+        """Connect in ``session`` (reconnects) or, for a new connection, in the current tab if it is
+        free, otherwise in a new tab: existing connections stay open."""
+        s = session
+        if s is None:
+            s = self.session
+            if s.is_busy:
+                s = self._new_session()
+        if s.connecting:
+            self._show_status_message("A connection attempt is already in progress in this tab.", s)
             return
-        if self.conn.is_connected and not auto:
-            active = self.transfer_worker.active_count()
-            msg = f"Disconnect from the current server and connect to {site_config.get('host')}?"
-            if active:
-                msg += f"\n\n{active} transfer(s) in progress will be interrupted."
-            if QMessageBox.question(self, "Switch server", msg,
-                                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) \
-                    != QMessageBox.StandardButton.Yes:
-                return
-            if active:
-                self.transfer_worker.cancel_all()
 
-        self._connecting = True
-        self._connect_gen += 1
-        gen = self._connect_gen
-        self._user_disconnected = False
-        self.btn_quick_connect.setEnabled(False)
-        self.btn_quick_disconnect.setVisible(True)
-        self.btn_quick_disconnect.setText("Cancel")
-
+        s.connecting = True
+        s.gen += 1
+        gen = s.gen
+        s.user_disconnected = False
+        if not auto:
+            s.site = None  # becomes the active site once connected
+            s.pending_site = dict(site_config)
         host = site_config.get("host", "")
         label = f"{site_config.get('username', '')}@{host}"
         if site_config.get("use_jump"):
             label += f" via {site_config.get('jump_host')}"
-        self._set_status("busy", "Reconnecting…" if auto else "Connecting…", label)
-        self.remote_pane.show_connecting(label)
-        self.transfer_widget.log_message("INFO", f"Connecting to {site_config.get('name') or host} ({label})")
+        self._set_status("busy", "Reconnecting…" if auto else "Connecting…", label, s)
+        s.remote_pane.show_connecting(label)
+        s.transfer_widget.log_message("INFO", f"Connecting to {site_config.get('name') or host} ({label})")
 
         cfg = dict(site_config)
-        run_async(self.conn.connect, cfg,
-                  on_result=lambda res: self._on_connection_finished(gen, res, cfg, auto),
-                  on_error=lambda msg: self._on_connection_finished(gen, (False, msg), cfg, auto),
+        run_async(s.conn.connect, cfg,
+                  on_result=lambda res: self._on_connection_finished(s, gen, res, cfg, auto),
+                  on_error=lambda msg: self._on_connection_finished(s, gen, (False, msg), cfg, auto),
                   owner=self)
 
-    def _on_connection_finished(self, gen: int, result, site_config: Dict[str, Any], auto: bool):
+    def _on_connection_finished(self, s: Session, gen: int, result, site_config: Dict[str, Any], auto: bool):
         success, message = result
-        if gen != self._connect_gen:
-            # The user cancelled / started another attempt meanwhile. A newer attempt
-            # closes the old session itself; only clean up if nothing newer is active.
-            if success and not self._connecting and self._active_site is None:
-                self.conn.close()
+        if s.closed or gen != s.gen:
+            # Tab closed or attempt cancelled meanwhile: drop the result
+            if success and (s.closed or (not s.connecting and s.site is None)):
+                s.conn.close()
             return
-        self._connecting = False
-        self.btn_quick_connect.setEnabled(True)
-        self.btn_quick_disconnect.setText("Disconnect")
+        s.connecting = False
 
         if success:
-            self._active_site = site_config
-            self._reconnect_attempts = 0
+            s.site = site_config
+            s.reconnect_attempts = 0
             host_label = f"{site_config.get('username')}@{site_config.get('host')}"
             if site_config.get("use_jump"):
                 host_label += f"  ⇢ via {site_config.get('jump_host')}"
-            self._set_status("ok", "Connected", host_label)
-            self.btn_quick_disconnect.setVisible(True)
-            self.act_disconnect.setEnabled(True)
-            self.remote_pane.set_connected_state(True, host_label)
-            self.local_pane.set_remote_connected(True)
-            self.transfer_widget.set_connected_state(True)
-            self.check_remote_quota(show_dialog=False)
+            self._set_status("ok", "Connected", host_label, s)
+            s.remote_pane.set_connected_state(True, host_label)
+            s.local_pane.set_remote_connected(True)
+            s.transfer_widget.set_connected_state(True)
+            self.check_remote_quota(show_dialog=False, s=s)
 
             target_dir = (site_config.get("remote_dir") or "").strip()
-            if auto and self.remote_pane.current_path not in ("", "/"):
-                target_dir = self.remote_pane.current_path
+            if auto and s.remote_pane.current_path not in ("", "/"):
+                target_dir = s.remote_pane.current_path
             if target_dir:
-                self.remote_pane.navigate_to(target_dir)
+                s.remote_pane.navigate_to(target_dir)
             else:
-                self.remote_pane.go_home()
+                s.remote_pane.go_home()
 
-            # Per-site local start folder (only on a fresh connect, not after a reconnect)
+            # Per-site local start folder, in this tab's own local pane (fresh connects only)
             local_dir = (site_config.get("local_dir") or "").strip()
             if local_dir and not auto:
                 local_path = os.path.abspath(os.path.expanduser(local_dir))
                 if os.path.isdir(local_path):
-                    self.local_pane.navigate_to(local_path, quiet=True)
+                    s.local_pane.navigate_to(local_path, quiet=True)
                 else:
-                    self.transfer_widget.log_message(
+                    s.transfer_widget.log_message(
                         "WARNING", f"Local start folder not found, staying in the current folder: {local_path}")
-            self.transfer_widget.log_message("SUCCESS", message)
+            s.transfer_widget.log_message("SUCCESS", message)
             if auto:
-                self.transfer_widget.log_message("INFO", "Reconnected. Resuming interrupted transfers.")
-                self.transfer_worker.retry_failed()
-            if not auto:
+                s.transfer_widget.log_message("INFO", "Reconnected. Resuming interrupted transfers.")
+                s.worker.retry_failed()
+            else:
                 self.cfg.add_recent(site_config.get("name", host_label), site_config.get("host"))
         else:
-            self._set_status("error", "Connection failed", message)
-            self.btn_quick_disconnect.setVisible(False)
-            self.act_disconnect.setEnabled(False)
-            self.remote_pane.set_connected_state(False)
-            self.local_pane.set_remote_connected(False)
-            self.transfer_widget.set_connected_state(False)
-            self.lbl_quota.setText("")
-            self.transfer_widget.log_message("ERROR", f"Connection failed: {message}")
+            self._set_status("error", "Connection failed", message, s)
+            s.remote_pane.set_connected_state(False)
+            s.local_pane.set_remote_connected(False)
+            s.transfer_widget.set_connected_state(False)
+            s.quota_text = ""
+            if s is self.session:
+                self.lbl_quota.setText("")
+            s.transfer_widget.log_message("ERROR", f"Connection failed: {message}")
             if not auto:
-                self._active_site = None
-                QMessageBox.critical(self, "Connection error", f"Could not connect to the server:\n\n{message}")
+                s.site = None
+                self._update_tab(s)
+                QMessageBox.critical(self, "Connection error",
+                                     f"Could not connect to {site_config.get('name') or site_config.get('host')}:"
+                                     f"\n\n{message}")
 
-    def disconnect_session(self):
-        if self._connecting:
+    def disconnect_session(self, s: Optional[Session] = None):
+        s = s if isinstance(s, Session) else self.session
+        if s.connecting:
             # Cancel the pending attempt: ignore its result when it arrives
-            self._connect_gen += 1
-            self._connecting = False
-            self.btn_quick_connect.setEnabled(True)
-            self.btn_quick_disconnect.setVisible(False)
-            self.btn_quick_disconnect.setText("Disconnect")
-            self.remote_pane.set_connected_state(False)
-            self.transfer_widget.set_connected_state(False)
-            self.lbl_quota.setText("")
-            self._set_status("idle", "Not connected", "Connection attempt cancelled")
-            self.transfer_widget.log_message("WARNING", "Connection attempt cancelled.")
+            s.gen += 1
+            s.connecting = False
+            s.site = None
+            s.remote_pane.set_connected_state(False)
+            s.transfer_widget.set_connected_state(False)
+            self._set_status("idle", "Not connected", "Connection attempt cancelled", s)
+            s.transfer_widget.log_message("WARNING", "Connection attempt cancelled.")
             return
-        if not self.conn.is_connected:
+        if not s.conn.is_connected:
             return
-        active = self.transfer_worker.active_count()
+        active = s.worker.active_count()
         if active and QMessageBox.question(
                 self, "Disconnect", f"{active} transfer(s) are still running or queued. Disconnect anyway?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return
-        self._user_disconnected = True
-        self._active_site = None
-        self.transfer_worker.cancel_all()
-        self.conn.close()
-        self._apply_disconnected_ui("Not connected", "")
-        self.transfer_widget.log_message("INFO", "Disconnected.")
+        s.user_disconnected = True
+        s.site = None
+        s.worker.cancel_all()
+        s.conn.close()
+        self._apply_disconnected_ui("Not connected", "", s=s)
+        s.transfer_widget.log_message("INFO", "Disconnected.")
 
-    def _apply_disconnected_ui(self, status: str, detail: str, state: str = "idle"):
-        self.remote_pane.set_connected_state(False)
-        self.local_pane.set_remote_connected(False)
-        self.transfer_widget.set_connected_state(False)
-        self.lbl_quota.setText("")
-        self.btn_quick_disconnect.setVisible(False)
-        self.act_disconnect.setEnabled(False)
-        self._set_status(state, status, detail)
+    def _apply_disconnected_ui(self, status: str, detail: str, state: str = "idle", s: Optional[Session] = None):
+        s = s or self.session
+        s.remote_pane.set_connected_state(False)
+        s.transfer_widget.set_connected_state(False)
+        s.quota_text = ""
+        s.local_pane.set_remote_connected(False)
+        if s is self.session:
+            self.lbl_quota.setText("")
+        self._set_status(state, status, detail, s)
 
     def _check_connection(self):
-        """Watchdog: detects dropped connections and reconnects automatically (a few attempts)."""
-        if self._connecting or self._user_disconnected or self._active_site is None:
-            return
-        if self.conn.check_alive():
-            return
-        self._reconnect_attempts += 1
-        if self._reconnect_attempts > 3:
-            self.transfer_widget.log_message("ERROR", "Connection lost and automatic reconnect failed.")
-            site = self._active_site
-            self._active_site = None
-            self._apply_disconnected_ui("Disconnected", f"Lost connection to {site.get('host')}", "error")
-            return
-        self.transfer_widget.log_message(
-            "WARNING", f"Connection lost — reconnecting (attempt {self._reconnect_attempts}/3)…")
-        self.connect_to_site(self._active_site, auto=True)
+        """Watchdog: detects dropped connections in every tab and reconnects automatically."""
+        for s in list(self.sessions):
+            if s.connecting or s.user_disconnected or s.site is None or s.closed:
+                continue
+            if s.conn.check_alive():
+                continue
+            s.reconnect_attempts += 1
+            if s.reconnect_attempts > 3:
+                s.transfer_widget.log_message("ERROR", "Connection lost and automatic reconnect failed.")
+                site = s.site
+                s.site = None
+                self._apply_disconnected_ui("Disconnected", f"Lost connection to {site.get('host')}", "error", s=s)
+                continue
+            s.transfer_widget.log_message(
+                "WARNING", f"Connection lost — reconnecting (attempt {s.reconnect_attempts}/3)…")
+            self.connect_to_site(s.site, auto=True, session=s)
 
     # ================================================================== transfers
-    def _handle_upload(self, local_paths: List[str], target_remote_dir: str):
-        if not self.conn.is_connected:
+    def _handle_upload(self, local_paths: List[str], target_remote_dir: str, s: Optional[Session] = None):
+        s = s or self.session
+        if not s.conn.is_connected:
             QMessageBox.warning(self, "Not connected", "Connect to a server before uploading files.")
             return
-        dest_dir = target_remote_dir or self.remote_pane.current_path
+        dest_dir = target_remote_dir or s.remote_pane.current_path
         for p in local_paths:
             if not os.path.exists(p):
-                self.transfer_widget.log_message("WARNING", f"Skipped missing file: {p}")
+                s.transfer_widget.log_message("WARNING", f"Skipped missing file: {p}")
                 continue
             is_dir = os.path.isdir(p)
             try:
                 size = 0 if is_dir else os.path.getsize(p)
             except OSError:
                 size = 0
-            self.transfer_worker.add_transfer("upload", p, dest_dir, is_dir=is_dir, size=size)
-        self.transfer_widget.tabs.setCurrentIndex(0)
+            s.worker.add_transfer("upload", p, dest_dir, is_dir=is_dir, size=size)
+        s.transfer_widget.tabs.setCurrentIndex(0)
 
-    def _handle_download(self, remote_entries: List[Dict[str, Any]], target_local_dir: str):
-        if not self.conn.is_connected:
+    def _handle_download(self, remote_entries: List[Dict[str, Any]], target_local_dir: str,
+                         s: Optional[Session] = None):
+        s = s or self.session
+        if not s.conn.is_connected:
             QMessageBox.warning(self, "Not connected", "Connect to a server before downloading files.")
             return
-        dest_dir = target_local_dir or self.local_pane.current_path
+        dest_dir = target_local_dir or s.local_pane.current_path
         if not os.access(dest_dir, os.W_OK):
             QMessageBox.warning(self, "Download", f"The local folder is not writable:\n{dest_dir}")
             return
         for entry in remote_entries:
-            self.transfer_worker.add_transfer("download", entry["path"], dest_dir,
-                                              is_dir=bool(entry.get("is_dir")), size=int(entry.get("size") or 0))
-        self.transfer_widget.tabs.setCurrentIndex(0)
+            s.worker.add_transfer("download", entry["path"], dest_dir,
+                                  is_dir=bool(entry.get("is_dir")), size=int(entry.get("size") or 0))
+        s.transfer_widget.tabs.setCurrentIndex(0)
 
-    @pyqtSlot(str)
-    def _on_transfer_task_completed(self, task_id: str):
-        task = self.transfer_worker.tasks.get(task_id)
+    def _on_transfer_task_completed(self, task_id: str, s: Session):
+        task = s.worker.tasks.get(task_id)
         if not task:
             return
         if task.type == "upload":
-            self._refresh_remote_timer.start()
+            s.refresh_remote_timer.start()
         else:
-            self._refresh_local_timer.start()
+            s.refresh_local_timer.start()
 
     # ================================================================== help
     def _show_guide(self):
@@ -817,10 +936,7 @@ class MainWindow(QMainWindow):
             geo = self.cfg.settings.get("window_geometry")
             if geo:
                 self.restoreGeometry(QByteArray.fromBase64(geo.encode("ascii")))
-            for key, splitter in (("h_splitter", self.h_splitter), ("v_splitter", self.v_splitter)):
-                val = self.cfg.settings.get(key)
-                if val:
-                    splitter.restoreState(QByteArray.fromBase64(val.encode("ascii")))
+            # Pane sizes are restored by each tab (Session) from the same settings
         except Exception:
             pass
 
@@ -834,7 +950,7 @@ class MainWindow(QMainWindow):
             pass
 
     def closeEvent(self, event):
-        active = self.transfer_worker.active_count()
+        active = sum(x.worker.active_count() for x in self.sessions)
         if active:
             reply = QMessageBox.question(
                 self, "Quit NodeHop",
@@ -845,7 +961,7 @@ class MainWindow(QMainWindow):
                 return
         self._watchdog.stop()
         self._save_window_state()
-        self.transfer_worker.stop()
-        self.conn.close()
+        for x in self.sessions:
+            x.shutdown()
         wait_for_all(1500)
         super().closeEvent(event)

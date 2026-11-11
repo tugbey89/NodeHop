@@ -494,6 +494,28 @@ QTabBar::tab:selected {{
 QTabBar::tab:hover:!selected {{
     color: {p['text']};
 }}
+/* Connection tabs above the remote pane */
+QTabWidget#sessionTabs QTabBar::close-button {{
+    image: url(__CLOSE_ICON__);
+    subcontrol-position: right;
+    border-radius: 4px;
+    padding: 2px;
+    margin-left: 4px;
+}}
+QTabWidget#sessionTabs QTabBar::close-button:hover {{
+    image: url(__CLOSE_ICON_HOVER__);
+    background-color: {p['danger_soft']};
+}}
+QToolButton#newTabBtn {{
+    border: none;
+    border-radius: 6px;
+    padding: 4px;
+    margin: 2px 4px;
+    background: transparent;
+}}
+QToolButton#newTabBtn:hover {{
+    background-color: {p['surface_hover']};
+}}
 
 /* ---------- Group boxes ---------- */
 QGroupBox {{
@@ -652,7 +674,10 @@ class ThemeManager(QObject):
         if app is not None:
             app.setPalette(build_palette(self.palette))
             check_path = icons.write_check_icon(self.palette["accent_text"])
-            app.setStyleSheet(build_qss(self.palette).replace("__CHECK_ICON__", check_path))
+            qss = build_qss(self.palette).replace("__CHECK_ICON__", check_path)
+            qss = qss.replace("__CLOSE_ICON_HOVER__", icons.write_icon_file("x", self.palette["danger"], 2.4))
+            qss = qss.replace("__CLOSE_ICON__", icons.write_icon_file("x", self.palette["text_faint"], 2.4))
+            app.setStyleSheet(qss)
         self.changed.emit(self.palette)
 
 
