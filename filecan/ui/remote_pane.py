@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 from PyQt6.QtCore import QMimeData, pyqtSignal
 from PyQt6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox
 
-from filecan.ui import theme
+from filecan.ui import icons, theme
 from filecan.ui.async_utils import run_async
 from filecan.ui.file_editor_dialog import FileEditorDialog
 from filecan.ui.quick_look_dialog import ImagePreviewDialog, DataTableDialog

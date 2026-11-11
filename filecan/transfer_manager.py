@@ -10,6 +10,8 @@ from typing import Dict, List, Optional, Tuple
 import paramiko
 from PyQt6.QtCore import QObject, pyqtSignal
 
+from filecan.utils.formatters import format_size
+
 LARGE_FILE_THRESHOLD = 100 * 1024 * 1024  # 100 MB
 MAX_CONCURRENT_SMALL = 4                 # Parallel transfers for small files (one SSH connection is shared)
 MAX_RETRIES = 2                          # Automatic retries on transient network errors
