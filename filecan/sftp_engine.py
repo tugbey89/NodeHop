@@ -71,7 +71,7 @@ class SftpConnection:
                 self.jump_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
                 
                 jump_pkey = None
-                if jump_auth == "key" or (jump_key and os.path.exists(jump_key)):
+                if jump_auth == "key" and jump_key and os.path.exists(jump_key):
                     jump_pkey = load_private_key(jump_key, jump_pass)
 
                 self.jump_client.connect(
@@ -100,7 +100,7 @@ class SftpConnection:
                 self.target_transport.start_client(timeout=15)
 
                 target_pkey = None
-                if target_auth == "key" or (target_key and os.path.exists(target_key)):
+                if target_auth == "key" and target_key and os.path.exists(target_key):
                     target_pkey = load_private_key(target_key, target_passphrase or target_pass)
 
                 if target_pkey:
@@ -124,9 +124,10 @@ class SftpConnection:
                 self.ssh_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
 
                 target_pkey = None
-                if target_auth == "key" or (target_key and os.path.exists(target_key)):
+                if target_auth == "key" and target_key and os.path.exists(target_key):
                     target_pkey = load_private_key(target_key, target_passphrase or target_pass)
 
+                use_keys = bool(target_pkey) or (target_auth == "key")
                 self.ssh_client.connect(
                     hostname=target_host,
                     port=target_port,
@@ -134,7 +135,8 @@ class SftpConnection:
                     password=target_pass if not target_pkey else None,
                     pkey=target_pkey,
                     timeout=15,
-                    look_for_keys=True if not target_pkey and not target_pass else False
+                    look_for_keys=use_keys,
+                    allow_agent=use_keys
                 )
                 self.sftp = self.ssh_client.open_sftp()
 

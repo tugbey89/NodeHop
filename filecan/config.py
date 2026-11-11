@@ -1,5 +1,7 @@
 import os
 import json
+import base64
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Dict, List, Optional, Any
 
@@ -9,52 +11,40 @@ SITES_FILE = CONFIG_DIR / "sites.json"
 
 DEFAULT_SITES = [
     {
-        "id": "truba_sample",
-        "name": "TRUBA / TRUNA (Doğrudan)",
-        "host": "172.16.0.1",
+        "id": "uhem_your_username",
+        "name": "UHeM (your_username)",
+        "host": "10.0.0.40",
         "port": 22,
-        "username": "kullanici_adi",
-        "auth_type": "key",
-        "key_path": str(Path.home() / ".ssh" / "id_ed25519"),
+        "username": "your_username",
+        "auth_type": "password",
+        "remote_dir": "/ari/users/your_username",
+        "local_dir": str(Path.home()),
+        "use_jump": False,
+        "notes": "UHeM Hesaplama Kümesi Doğrudan Erişim"
+    },
+    {
+        "id": "truba_your_username",
+        "name": "TRUBA (your_username)",
+        "host": "172.16.0.11",
+        "port": 22,
+        "username": "your_username",
+        "auth_type": "password",
         "remote_dir": "/truba/home/",
         "local_dir": str(Path.home()),
         "use_jump": False,
-        "jump_host": "",
-        "jump_port": 22,
-        "jump_user": "",
-        "jump_auth_type": "password",
-        "jump_key_path": "",
-        "notes": "TÜBİTAK ULAKBİM TRUBA kümesi doğrudan bağlantı şablonu"
-    },
-    {
-        "id": "uhem_sample",
-        "name": "UHeM (Doğrudan)",
-        "host": "login.uhem.itu.edu.tr",
-        "port": 22,
-        "username": "kullanici_adi",
-        "auth_type": "key",
-        "key_path": str(Path.home() / ".ssh" / "id_ed25519"),
-        "remote_dir": "/home/",
-        "local_dir": str(Path.home()),
-        "use_jump": False,
-        "jump_host": "",
-        "jump_port": 22,
-        "jump_user": "",
-        "jump_auth_type": "password",
-        "jump_key_path": "",
-        "notes": "UHeM İTÜ kümesi doğrudan bağlantı şablonu"
+        "notes": "TRUBA Kümesi Doğrudan Erişim"
     },
     {
         "id": "school_jump_sample",
-        "name": "Okul Cluster (Okul PC Üzerinden - Jump Host)",
-        "host": "10.0.0.100",  # Okul içi cluster IP'si
+        "name": "Okul Cluster (Jump Host Örneği)",
+        "host": "10.0.0.100",
         "port": 22,
         "username": "cluster_user",
         "auth_type": "password",
         "remote_dir": "/home/",
         "local_dir": str(Path.home()),
         "use_jump": True,
-        "jump_host": "192.168.1.50",  # veya Tailscale IP'si (ör. 100.x.x.x)
+        "jump_host": "192.168.1.50",
         "jump_port": 22,
         "jump_user": "okul_pc_user",
         "jump_auth_type": "password",
@@ -76,6 +66,52 @@ DEFAULT_SITES = [
     }
 ]
 
+def parse_filezilla_sites() -> List[Dict[str, Any]]:
+    """Imports saved sites from ~/.config/filezilla/sitemanager.xml if available."""
+    fz_file = Path.home() / ".config" / "filezilla" / "sitemanager.xml"
+    if not fz_file.exists():
+        return []
+
+    imported_sites = []
+    try:
+        tree = ET.parse(fz_file)
+        root = tree.getroot()
+        for idx, s in enumerate(root.iter("Server")):
+            name = s.findtext("Name", f"FileZilla Site {idx+1}")
+            host = s.findtext("Host", "")
+            port = int(s.findtext("Port", "22") or 22)
+            user = s.findtext("User", "")
+            pass_elem = s.find("Pass")
+            password = ""
+            if pass_elem is not None and pass_elem.text:
+                if pass_elem.attrib.get("encoding") == "base64":
+                    try:
+                        password = base64.b64decode(pass_elem.text).decode("utf-8")
+                    except Exception:
+                        password = pass_elem.text
+                else:
+                    password = pass_elem.text
+
+            site_id = f"fz_{abs(hash(name + host + user)) % 1000000}"
+            imported_sites.append({
+                "id": site_id,
+                "name": f"{name} (FileZilla)",
+                "host": host,
+                "port": port,
+                "username": user,
+                "auth_type": "password",
+                "password": password,
+                "key_path": "",
+                "remote_dir": "/ari/users/" + user if "uhem" in name.lower() or "10.0.0" in host else "/",
+                "local_dir": str(Path.home()),
+                "use_jump": False,
+                "notes": f"FileZilla sitemanager.xml üzerinden aktarıldı ({name})"
+            })
+    except Exception as e:
+        print(f"Error parsing FileZilla sites: {e}")
+
+    return imported_sites
+
 class ConfigManager:
     """Manages application settings, site bookmarks, and recent connections."""
     def __init__(self):
@@ -85,10 +121,10 @@ class ConfigManager:
 
     def _load_settings(self) -> Dict[str, Any]:
         default_settings = {
-            "theme": "dark",
+            "theme": "light",  # Default theme set to light
             "show_hidden_files": False,
             "max_concurrent_transfers": 2,
-            "buffer_size": 65536,  # 64 KB
+            "buffer_size": 65536,
             "keepalive_interval": 30,
             "last_local_dir": str(Path.home()),
             "recent_sites": []
@@ -110,15 +146,34 @@ class ConfigManager:
             print(f"Error saving settings: {e}")
 
     def _load_sites(self) -> List[Dict[str, Any]]:
+        # Check if sites.json already exists
+        loaded = []
         if SITES_FILE.exists():
             try:
                 with open(SITES_FILE, "r", encoding="utf-8") as f:
-                    return json.load(f)
+                    loaded = json.load(f)
             except Exception:
-                pass
-        # Write default sites if not present
-        self.save_sites(DEFAULT_SITES)
-        return list(DEFAULT_SITES)
+                loaded = []
+
+        # Auto-merge FileZilla sites and update passwords
+        fz_sites = parse_filezilla_sites()
+        for fz_s in fz_sites:
+            found = False
+            for s in loaded:
+                if s.get("host") == fz_s.get("host") and s.get("username") == fz_s.get("username"):
+                    if fz_s.get("password"):
+                        s["password"] = fz_s["password"]
+                        s["auth_type"] = "password"
+                    found = True
+                    break
+            if not found:
+                loaded.append(fz_s)
+
+        if not loaded:
+            loaded = list(DEFAULT_SITES)
+
+        self.save_sites(loaded)
+        return loaded
 
     def save_sites(self, sites: List[Dict[str, Any]]):
         self.sites = sites

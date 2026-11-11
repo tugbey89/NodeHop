@@ -76,6 +76,11 @@ class SiteManagerDialog(QDialog):
         btn_row1.addWidget(self.btn_delete)
         left_layout.addLayout(btn_row1)
 
+        self.btn_import_fz = QPushButton("📥 FileZilla'dan Aktar")
+        self.btn_import_fz.setToolTip("FileZilla'daki kayıtlı sunucuları ve şifreleri Filecan'a aktar")
+        self.btn_import_fz.clicked.connect(self._import_from_filezilla)
+        left_layout.addWidget(self.btn_import_fz)
+
         splitter.addWidget(left_widget)
 
         # Right Column: Details & Tabs
@@ -339,6 +344,23 @@ class SiteManagerDialog(QDialog):
         self.cfg.upsert_site(new_site)
         self._load_sites_list()
         self.site_list.setCurrentRow(self.site_list.count() - 1)
+
+    def _import_from_filezilla(self):
+        from filecan.config import parse_filezilla_sites
+        fz_sites = parse_filezilla_sites()
+        if not fz_sites:
+            QMessageBox.information(self, "Bilgi", "FileZilla sitemanager.xml dosyası bulunamadı.")
+            return
+
+        for s in fz_sites:
+            self.cfg.upsert_site(s)
+        self.cfg.save_sites(self.cfg.sites)
+        self._load_sites_list()
+        QMessageBox.information(
+            self, "İçe Aktarma Başarılı",
+            f"FileZilla'dan {len(fz_sites)} adet sunucu (UHeM, TRUBA vb.) başarıyla Filecan'a aktarıldı!\n"
+            "Şifreleriniz ve ayarlarınız hazır."
+        )
 
     def _delete_site(self):
         if not self.selected_site:

@@ -18,7 +18,7 @@ from filecan.ui.remote_pane import RemotePane
 from filecan.ui.transfer_widget import TransferWidget
 from filecan.ui.site_manager_dialog import SiteManagerDialog
 from filecan.ui.slurm_dialog import HpcToolsDialog
-from filecan.ui.theme import DARK_THEME_QSS
+from filecan.ui.theme import DARK_THEME_QSS, LIGHT_THEME_QSS
 
 class ConnectionWorker(QThread):
     finished_signal = pyqtSignal(bool, str, dict)
@@ -56,8 +56,9 @@ class MainWindow(QMainWindow):
         self._init_statusbar()
         self._connect_signals()
 
-        # Apply dark theme
-        self.setStyleSheet(DARK_THEME_QSS)
+        # Apply theme from settings (default light)
+        curr_theme = self.cfg.settings.get("theme", "light")
+        self.set_theme(curr_theme)
 
     def _init_menu(self):
         menubar = self.menuBar()
@@ -91,6 +92,15 @@ class MainWindow(QMainWindow):
         act_refresh_all.setShortcut(QKeySequence("F5"))
         act_refresh_all.triggered.connect(self._refresh_all)
         view_menu.addAction(act_refresh_all)
+
+        view_menu.addSeparator()
+        self.theme_menu = view_menu.addMenu("🎨 Tema Seçimi")
+        self.act_light_theme = QAction("Açık Tema (Light)", self, checkable=True)
+        self.act_dark_theme = QAction("Koyu Tema (Dark)", self, checkable=True)
+        self.act_light_theme.triggered.connect(lambda: self.set_theme("light"))
+        self.act_dark_theme.triggered.connect(lambda: self.set_theme("dark"))
+        self.theme_menu.addAction(self.act_light_theme)
+        self.theme_menu.addAction(self.act_dark_theme)
 
         # Araçlar Menüsü (HPC & SLURM)
         tools_menu = menubar.addMenu("🛠 Araçlar")
@@ -270,6 +280,20 @@ class MainWindow(QMainWindow):
         self.cfg.save_settings()
         self.local_pane.refresh()
         self.remote_pane.refresh()
+
+    def set_theme(self, theme_name: str):
+        self.cfg.settings["theme"] = theme_name
+        self.cfg.save_settings()
+        if theme_name == "light":
+            self.setStyleSheet(LIGHT_THEME_QSS)
+            if hasattr(self, "act_light_theme"):
+                self.act_light_theme.setChecked(True)
+                self.act_dark_theme.setChecked(False)
+        else:
+            self.setStyleSheet(DARK_THEME_QSS)
+            if hasattr(self, "act_light_theme"):
+                self.act_light_theme.setChecked(False)
+                self.act_dark_theme.setChecked(True)
 
     def _refresh_all(self):
         self.local_pane.refresh()
