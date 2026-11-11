@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Filecan
+Comment=HPC & SFTP Dosya Transfer İstemcisi
+Exec=@NODEHOP_DIR@/run.sh
+Icon=system-file-manager
+Terminal=false
+Categories=Network;FileTransfer;Development;
+StartupNotify=true

@@ -1,0 +1,5 @@
+.venv/
+__pycache__/
+*.pyc
+.test_server_key
+test_sftp_root/
