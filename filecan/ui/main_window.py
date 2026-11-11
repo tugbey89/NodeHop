@@ -131,6 +131,12 @@ class MainWindow(QMainWindow):
         self.act_hidden.toggled.connect(self._toggle_hidden_files)
         view_menu.addAction(self.act_hidden)
 
+        self.act_auto_refresh = QAction("Auto-refresh folders", self, checkable=True)
+        self.act_auto_refresh.setToolTip("Update both panes by themselves when files are added, removed or changed")
+        self.act_auto_refresh.setChecked(bool(self.cfg.settings.get("auto_refresh", True)))
+        self.act_auto_refresh.toggled.connect(self._toggle_auto_refresh)
+        view_menu.addAction(self.act_auto_refresh)
+
         act_refresh_all = QAction("Refresh both panes", self)
         act_refresh_all.setShortcut(QKeySequence("F5"))
         act_refresh_all.triggered.connect(self._refresh_all)
@@ -308,6 +314,9 @@ class MainWindow(QMainWindow):
         show_hidden = bool(self.cfg.settings.get("show_hidden_files", False))
         self.local_pane.show_hidden = show_hidden
         self.remote_pane.show_hidden = show_hidden
+        auto = bool(self.cfg.settings.get("auto_refresh", True))
+        self.local_pane.set_auto_refresh(auto)
+        self.remote_pane.set_auto_refresh(auto)
         if show_hidden:
             self.local_pane.refresh()
 
@@ -362,6 +371,9 @@ class MainWindow(QMainWindow):
         self.transfer_worker.task_completed.connect(self._on_transfer_task_completed)
         if self.transfer_widget.slurm_widget is not None:
             self.transfer_widget.slurm_widget.open_folder_requested.connect(self._open_job_folder)
+            self.transfer_widget.slurm_widget.open_terminal_requested.connect(self._open_job_in_terminal)
+            self.transfer_widget.slurm_widget.open_desktop_terminal_requested.connect(
+                self._open_job_in_desktop_terminal)
 
     # ================================================================== theme
     def set_theme(self, theme_name: str, save: bool = True):
@@ -419,6 +431,21 @@ class MainWindow(QMainWindow):
         self.remote_pane.navigate_to(path)
         self.transfer_widget.log_message("INFO", f"Opened job folder: {path}")
 
+    def _open_job_in_terminal(self, path: str):
+        """SLURM Jobs -> built-in SSH Terminal in the job's working directory."""
+        term = self.transfer_widget.terminal_widget
+        if term is None or not self.conn.is_connected:
+            return
+        term.open_in_folder(path)  # start/cd first, so switching tabs does not start a second shell
+        self.transfer_widget.tabs.setCurrentWidget(term)
+        self.transfer_widget.log_message("INFO", f"SSH Terminal: {path}")
+
+    def _open_job_in_desktop_terminal(self, path: str):
+        """SLURM Jobs -> desktop terminal with an SSH session in the job's working directory."""
+        if not self.conn.is_connected:
+            return
+        self.remote_pane.open_ssh_terminal_here(path)
+
     def _show_status_message(self, message: str):
         self.statusbar.showMessage(message, 6000)
         self.transfer_widget.log_message("INFO", message)
@@ -428,6 +455,12 @@ class MainWindow(QMainWindow):
         self.jump_bar_widget.setVisible(checked)
         if checked:
             self.qc_jump_host.setFocus()
+
+    def _toggle_auto_refresh(self, checked: bool):
+        self.local_pane.set_auto_refresh(checked)
+        self.remote_pane.set_auto_refresh(checked)
+        self.cfg.settings["auto_refresh"] = bool(checked)
+        self.cfg.save_settings()
 
     def _toggle_hidden_files(self, checked: bool):
         self.local_pane.show_hidden = checked

@@ -7,10 +7,10 @@ import json
 import os
 from typing import Any, Dict, List, Optional
 
-from PyQt6.QtCore import QMimeData, QSize, Qt, QUrl, pyqtSignal
+from PyQt6.QtCore import QItemSelectionModel, QMimeData, QSize, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QIcon, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+    QAbstractItemView, QApplication, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
     QMenu, QStackedWidget, QTableWidget, QTableWidgetItem, QToolButton,
     QVBoxLayout, QWidget
 )
@@ -211,6 +211,9 @@ class FileTable(QTableWidget):
         if getattr(self, "_in_update_geometries", False):
             return
         self._in_update_geometries = True
+        # QTableView first applies a range that is 30 px too short (see
+        # _sync_vertical_scroll_range) and clamps the scroll position to it; keep it.
+        prev_scroll = self.verticalScrollBar().value()
         try:
             super().updateGeometries()
             if hasattr(self, "pinned_parent_row") and getattr(self, "parent_entry", None):
@@ -225,8 +228,27 @@ class FileTable(QTableWidget):
                 self.pinned_parent_row.show()
             elif hasattr(self, "pinned_parent_row"):
                 self.pinned_parent_row.hide()
+            self._sync_vertical_scroll_range()
+            sb = self.verticalScrollBar()
+            if sb.value() < prev_scroll:
+                sb.setValue(min(prev_scroll, sb.maximum()))
         finally:
             self._in_update_geometries = False
+
+    def _sync_vertical_scroll_range(self):
+        """Recompute the scroll range for the current viewport height.
+
+        QTableView sizes the range before the extra 30 px margin for the pinned ".."
+        row is applied (the nested updateGeometries call is suppressed above), so the
+        last ~30 px, i.e. the bottom row, could not be reached with the mouse wheel.
+        """
+        if self.verticalScrollMode() != QAbstractItemView.ScrollMode.ScrollPerPixel:
+            return
+        sb = self.verticalScrollBar()
+        view_h = self.viewport().height()
+        content_h = self.verticalHeader().length()
+        sb.setPageStep(max(1, view_h))
+        sb.setRange(0, max(0, content_h - view_h))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -263,6 +285,8 @@ class FileTable(QTableWidget):
 
     def _repopulate(self):
         selected_names = {e["name"] for e in self.selected_entries()}
+        cur = self.entry_at_row(self.currentRow()) if self.currentRow() >= 0 else None
+        current_name = cur.get("name") if cur else None
         rows = self._sorted_entries()
         self.setUpdatesEnabled(False)
         self.setSortingEnabled(False)
@@ -274,8 +298,13 @@ class FileTable(QTableWidget):
                 if c == 0:
                     item.setData(ENTRY_ROLE, entry)
                 self.setItem(r, c, item)
+        sel_model = self.selectionModel()
+        flags = QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows
+        for r, entry in enumerate(rows):
             if entry["name"] in selected_names:
-                self.selectRow(r)
+                sel_model.select(self.model().index(r, 0), flags)
+            if current_name is not None and entry["name"] == current_name:
+                sel_model.setCurrentIndex(self.model().index(r, 0), QItemSelectionModel.SelectionFlag.NoUpdate)
         self.setUpdatesEnabled(True)
         self.updateGeometries()
 
@@ -363,6 +392,15 @@ class FileTable(QTableWidget):
         self.files_dropped.emit(md, target)
 
 
+AUTO_REFRESH_MS = 4000
+
+
+def listing_signature(entries: List[Dict[str, Any]]) -> frozenset:
+    """What a refresh would show: names, kinds, sizes and modification times."""
+    return frozenset((e.get("name"), bool(e.get("is_dir")), int(e.get("size") or 0), int(e.get("mtime") or 0))
+                     for e in entries if e.get("name") != "..")
+
+
 class BrowserPane(QFrame):
     """Card-styled pane: header, path bar, file table / empty state and a footer summary."""
     status_message_requested = pyqtSignal(str)
@@ -374,6 +412,13 @@ class BrowserPane(QFrame):
         super().__init__(parent)
         self.setObjectName("card")
         self.current_path = ""
+        self._populated_path: Optional[str] = None
+        self._reveal_name: Optional[str] = None  # select + scroll to this entry after the next refresh
+        # Auto-refresh: each pane checks its folder and redraws only when the listing changed
+        self.auto_refresh = False
+        self._auto_timer = QTimer(self)
+        self._auto_timer.setInterval(AUTO_REFRESH_MS)
+        self._auto_timer.timeout.connect(self._on_auto_refresh_timer)
         self.show_hidden = False
         self.bookmark_kind = "local"
         self._open_editors: List[QWidget] = []
@@ -651,12 +696,67 @@ class BrowserPane(QFrame):
         parent_entry = None
         if parent_path:
             parent_entry = {"name": "..", "path": parent_path, "is_dir": True, "size": 0, "mtime": 0}
+        same_folder = self._populated_path == self.current_path
+        old_scroll = self.table.verticalScrollBar().value()
         self.table.set_entries(entries, parent_entry, self.build_row)
         if self.filter_edit.text().strip():
             self._apply_filter(self.filter_edit.text())
-        self.table.scrollToTop()
+        self.table.updateGeometries()  # size the scroll range for the new rows before scrolling
+        reveal, self._reveal_name = self._reveal_name, None
+        if reveal and self.reveal_entry(reveal):
+            # Row heights are laid out lazily; scroll again once the view has settled
+            QTimer.singleShot(0, lambda name=reveal: self.reveal_entry(name))
+        elif same_folder:
+            # A refresh of the same folder keeps the scroll position instead of jumping to the top
+            self.table.verticalScrollBar().setValue(old_scroll)
+        else:
+            self.table.scrollToTop()
+        self._populated_path = self.current_path
         self.show_table()
         self._update_footer()
+
+    # ----------------------------------------------------------- auto-refresh
+    def set_auto_refresh(self, enabled: bool):
+        self.auto_refresh = bool(enabled)
+        if self.auto_refresh:
+            self._auto_timer.start()
+        else:
+            self._auto_timer.stop()
+
+    def _user_is_interacting(self) -> bool:
+        """Do not redraw under the user: mouse held (drag, rubber band), menu or editor open."""
+        if QApplication.mouseButtons() != Qt.MouseButton.NoButton:
+            return True
+        if QApplication.activePopupWidget() is not None:
+            return True
+        return self.path_edit.hasFocus()  # typing a path: do not overwrite it
+
+    def _on_auto_refresh_timer(self):
+        if not self.auto_refresh or not self.isVisible() or not self.current_path:
+            return
+        if self._user_is_interacting():
+            return
+        self.auto_refresh_tick()
+
+    def auto_refresh_tick(self):
+        """Re-read the folder and redraw it if something changed (implemented per pane)."""
+
+    def apply_listing_if_changed(self, entries: List[Dict[str, Any]], parent_path: Optional[str]) -> bool:
+        if listing_signature(entries) == listing_signature(self.table.entries):
+            return False
+        self.populate(entries, parent_path)
+        return True
+
+    def reveal_entry(self, name: str) -> bool:
+        """Select the entry called ``name`` and scroll it into view."""
+        for row in range(self.table.rowCount()):
+            e = self.table.entry_at_row(row)
+            if e and e.get("name") == name:
+                self.table.clearSelection()
+                self.table.selectRow(row)
+                self.table.scrollToItem(self.table.item(row, 0))
+                return True
+        return False
 
     def _on_path_entered(self):
         p = self.path_edit.text().strip()

@@ -50,6 +50,8 @@ class SlurmJobMonitorWidget(QWidget):
     """
     notification_requested = pyqtSignal(str, str)  # title, message
     open_folder_requested = pyqtSignal(str)  # remote path of a job's working directory
+    open_terminal_requested = pyqtSignal(str)  # open the built-in SSH Terminal in that folder
+    open_desktop_terminal_requested = pyqtSignal(str)  # open a desktop terminal in that folder
 
     COLS = ["Job ID", "Name", "Partition", "User", "State", "Time", "Nodes", "Reason / NodeList"]
 
@@ -94,6 +96,17 @@ class SlurmJobMonitorWidget(QWidget):
         self.btn_folder.setToolTip("Open the selected job's working directory in the remote pane")
         self.btn_folder.clicked.connect(self._open_selected_job_folder)
         ctrl_bar.addWidget(self.btn_folder)
+
+        self.btn_term = QPushButton("💻 SSH Terminal")
+        self.btn_term.setToolTip("Open the built-in SSH Terminal in the selected job's folder")
+        self.btn_term.clicked.connect(lambda: self._with_selected_workdir(self.open_terminal_requested.emit))
+        ctrl_bar.addWidget(self.btn_term)
+
+        self.btn_desktop_term = QPushButton("🖥️ Desktop Terminal")
+        self.btn_desktop_term.setToolTip("Open a desktop terminal (SSH) in the selected job's folder")
+        self.btn_desktop_term.clicked.connect(
+            lambda: self._with_selected_workdir(self.open_desktop_terminal_requested.emit))
+        ctrl_bar.addWidget(self.btn_desktop_term)
 
         self.btn_details = QPushButton("ℹ Details")
         self.btn_details.clicked.connect(self._show_selected_details)
@@ -259,6 +272,10 @@ class SlurmJobMonitorWidget(QWidget):
         self.table.selectRow(item.row())
         menu = QMenu(self)
         menu.addAction("📂 Go to Job Folder", self._open_selected_job_folder)
+        menu.addAction("💻 Open in SSH Terminal",
+                       lambda: self._with_selected_workdir(self.open_terminal_requested.emit))
+        menu.addAction("🖥️ Open in Desktop Terminal",
+                       lambda: self._with_selected_workdir(self.open_desktop_terminal_requested.emit))
         menu.addAction("ℹ Details", self._show_selected_details)
         menu.exec(self.table.viewport().mapToGlobal(pos))
 
@@ -268,6 +285,10 @@ class SlurmJobMonitorWidget(QWidget):
         return m.group(1).strip() if m else ""
 
     def _open_selected_job_folder(self):
+        self._with_selected_workdir(self.open_folder_requested.emit)
+
+    def _with_selected_workdir(self, callback):
+        """Resolve the selected job's working directory, then call ``callback(path)``."""
         row = self.table.currentRow()
         if row < 0:
             QMessageBox.information(self, "No selection", "Please select a SLURM job first.")
@@ -276,7 +297,7 @@ class SlurmJobMonitorWidget(QWidget):
         job_id = id_item.text()
         workdir = (id_item.data(Qt.ItemDataRole.UserRole) or "").strip()
         if workdir:
-            self.open_folder_requested.emit(workdir)
+            callback(workdir)
             return
 
         # squeue gave no %Z (old SLURM, or the list came from elsewhere): ask scontrol
@@ -289,7 +310,7 @@ class SlurmJobMonitorWidget(QWidget):
         def done(path):
             if path:
                 id_item.setData(Qt.ItemDataRole.UserRole, path)
-                self.open_folder_requested.emit(path)
+                callback(path)
             else:
                 QMessageBox.warning(self, "Job folder", f"Could not find the working directory of job {job_id}.")
 

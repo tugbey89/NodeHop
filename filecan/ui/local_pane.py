@@ -4,7 +4,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PyQt6.QtCore import QMimeData, pyqtSignal
+from PyQt6.QtCore import QFileSystemWatcher, QMimeData, QTimer, pyqtSignal
 from PyQt6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox
 
 from filecan.ui import theme
@@ -62,6 +62,15 @@ class LocalPane(BrowserPane):
         self._on_theme_changed(theme.current())
         self.set_remote_connected(False)
 
+        # Instant refresh when files appear/disappear (inotify); the shared timer in
+        # BrowserPane also polls, for mounts that send no change events (NFS, sshfs).
+        self._watcher = QFileSystemWatcher(self)
+        self._watcher.directoryChanged.connect(self._on_dir_changed)
+        self._watch_debounce = QTimer(self)
+        self._watch_debounce.setSingleShot(True)
+        self._watch_debounce.setInterval(300)
+        self._watch_debounce.timeout.connect(self._on_auto_refresh_timer)
+
         start = initial_path if initial_path and os.path.isdir(initial_path) else str(Path.home())
         self.navigate_to(start)
 
@@ -93,6 +102,8 @@ class LocalPane(BrowserPane):
         changed = path != self.current_path
         self.current_path = path
         self.path_edit.setText(path)
+        if changed:
+            self._watch(path)
         parent = os.path.dirname(path)
         self.populate(entries, parent if parent != path else None)
         if changed:
@@ -101,6 +112,33 @@ class LocalPane(BrowserPane):
     def refresh(self):
         if self.current_path:
             self.navigate_to(self.current_path, quiet=True)
+
+    # ----------------------------------------------------------- auto-refresh
+    def _watch(self, path: str):
+        if not hasattr(self, "_watcher"):
+            return  # first navigation runs before the watcher exists; set_auto_refresh adds it
+        old = self._watcher.directories()
+        if old:
+            self._watcher.removePaths(old)
+        if self.auto_refresh:
+            self._watcher.addPath(path)
+
+    def set_auto_refresh(self, enabled: bool):
+        super().set_auto_refresh(enabled)
+        self._watch(self.current_path)
+
+    def _on_dir_changed(self, path: str):
+        if path == self.current_path:
+            self._watch_debounce.start()  # a copy creates many events; refresh once
+
+    def auto_refresh_tick(self):
+        path = self.current_path
+        try:
+            entries = _scan_local_dir(path, self.show_hidden)
+        except OSError:
+            return  # folder vanished or is unreadable: leave it to the next manual action
+        parent = os.path.dirname(path)
+        self.apply_listing_if_changed(entries, parent if parent != path else None)
 
     def go_up(self):
         parent = os.path.dirname(self.current_path)

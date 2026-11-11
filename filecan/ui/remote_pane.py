@@ -3,6 +3,7 @@ import shutil
 import subprocess
 import posixpath
 import shlex
+import time
 from typing import Any, Dict, List, Optional
 
 from PyQt6.QtCore import QMimeData, pyqtSignal
@@ -14,6 +15,7 @@ from filecan.ui.file_editor_dialog import FileEditorDialog
 from filecan.ui.quick_look_dialog import ImagePreviewDialog, DataTableDialog
 from filecan.ui.live_log_dialog import LiveLogDialog
 from filecan.ui.file_table import (
+    AUTO_REFRESH_MS,
     MIME_LOCAL, MIME_REMOTE, BrowserPane, encode_entries, make_icon_button, urls_to_paths
 )
 
@@ -126,6 +128,34 @@ class RemotePane(BrowserPane):
     def refresh(self):
         if self.conn.is_connected:
             self.navigate_to(self.current_path, quiet=True)
+
+    def auto_refresh_tick(self):
+        """Quietly re-list the folder; redraw only if files were added, removed or changed."""
+        if not self.conn.is_connected or getattr(self, "_auto_in_flight", False) or self.busy_label.text():
+            return
+        path, req = self.current_path, self._request_id
+        self._auto_in_flight = True
+        started = time.monotonic()
+
+        def work():
+            return self.conn.list_dir(path, show_hidden=self.show_hidden)
+
+        def done(items):
+            self._auto_in_flight = False
+            # Slow links / huge folders: poll less often (at most ~25% of the time spent listing)
+            took_ms = int((time.monotonic() - started) * 1000)
+            self._auto_timer.setInterval(max(AUTO_REFRESH_MS, took_ms * 4))
+            if req != self._request_id or path != self.current_path or self.busy_label.text():
+                return  # the user navigated meanwhile
+            for e in items:
+                e["_col2"] = e.get("permissions", "")
+            parent = posixpath.dirname(path.rstrip("/")) or "/"
+            self.apply_listing_if_changed(items, parent if path != "/" else None)
+
+        def failed(_msg):
+            self._auto_in_flight = False  # connection problems are handled by the watchdog
+
+        run_async(work, on_result=done, on_error=failed, owner=self)
 
     def go_home(self):
         if not self.conn.is_connected:
@@ -299,7 +329,7 @@ class RemotePane(BrowserPane):
                 raise RuntimeError(err.strip() or out.strip() or f"Command exited with code {code}")
             return out.strip()
 
-        self._run_remote_op("Compressing archive...", work, "Compression error")
+        self._run_remote_op("Compressing archive...", work, "Compression error", reveal=archive_name)
 
     def _extract_remote_archive(self, entry: Dict[str, Any]):
         if not self.conn.is_connected:
@@ -329,7 +359,8 @@ class RemotePane(BrowserPane):
 
         self._run_remote_op("Extracting archive...", work, "Extraction error")
 
-    def open_ssh_terminal_here(self):
+    def open_ssh_terminal_here(self, path: Optional[str] = None):
+        """Open a desktop terminal with an SSH session in ``path`` (default: this pane's folder)."""
         if not self.conn.is_connected or not self.conn.current_site_info:
             self.status_message_requested.emit("Connect to a server first.")
             return
@@ -382,7 +413,8 @@ class RemotePane(BrowserPane):
             ssh_parts.append(proxy_clause)
 
         ssh_parts.append(target)
-        ssh_parts.append(f"\"cd {shlex.quote(self.current_path)} && exec bash -l\"")
+        start_dir = path or self.current_path
+        ssh_parts.append(shlex.quote(f"cd {shlex.quote(start_dir)} && exec bash -l"))
 
         ssh_full_line = " ".join(ssh_parts)
 
@@ -418,7 +450,7 @@ class RemotePane(BrowserPane):
             if shutil.which(term[0]) is not None:
                 try:
                     subprocess.Popen(term, start_new_session=True)
-                    self.status_message_requested.emit(f"Launched SSH terminal to {self.current_path}")
+                    self.status_message_requested.emit(f"Launched SSH terminal to {start_dir}")
                     return
                 except OSError:
                     continue
@@ -431,11 +463,14 @@ class RemotePane(BrowserPane):
         self._track_editor(editor)
         editor.show()
 
-    def _run_remote_op(self, busy_text: str, fn, error_title: str):
+    def _run_remote_op(self, busy_text: str, fn, error_title: str, reveal: Optional[str] = None):
         self.set_busy(busy_text)
+        folder = self.current_path
 
         def done(_):
             self.set_busy("")
+            if reveal and self.current_path == folder:
+                self._reveal_name = reveal  # show the new file once the list is refreshed
             self.refresh()
 
         def failed(msg):
@@ -456,7 +491,8 @@ class RemotePane(BrowserPane):
             QMessageBox.warning(self, "Invalid name", "Folder names cannot contain '/'.")
             return
         new_path = posixpath.join(self.current_path, name)
-        self._run_remote_op("Creating folder…", lambda: self.conn.mkdir(new_path), "Could not create folder")
+        self._run_remote_op("Creating folder…", lambda: self.conn.mkdir(new_path), "Could not create folder",
+                            reveal=name)
 
     def rename_entry(self, entry: Dict[str, Any]):
         old_path = entry["path"]
@@ -469,7 +505,8 @@ class RemotePane(BrowserPane):
             QMessageBox.warning(self, "Invalid name", "Names cannot contain '/'.")
             return
         new_path = posixpath.join(posixpath.dirname(old_path), new_name)
-        self._run_remote_op("Renaming…", lambda: self.conn.rename(old_path, new_path), "Could not rename")
+        self._run_remote_op("Renaming…", lambda: self.conn.rename(old_path, new_path), "Could not rename",
+                            reveal=new_name)
 
     def delete_entries(self, entries: List[Dict[str, Any]]):
         if not self.conn.is_connected:
