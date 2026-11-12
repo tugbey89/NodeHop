@@ -290,6 +290,22 @@ class TestNodeHopComprehensive(unittest.TestCase):
         monitor.table.selectRow(1)
         monitor._remove_selected_finished()
         self.assertEqual(monitor.table.rowCount(), 1)
+
+        # The pending job starts running -> announced (in the window and on the desktop)
+        started = []
+        monitor.job_started_notification.connect(lambda t, m, lvl: started.append((t, m, lvl)))
+        monitor._send_system_notification = lambda t, m: None
+        monitor._parse_and_display_jobs(
+            "JOBID|NAME|PARTITION|USER|STATE|TIME|NODES|NODELIST(REASON)\n"
+            "12346|vasp_opt|compute|your_username|RUNNING|00:00:05|2|node[01-02]\n")
+        self.assertEqual(len(started), 1)
+        self.assertIn("12346", started[0][0])
+        self.assertIn("node[01-02]", started[0][1])
+        # ...only once, not on every refresh while it keeps running
+        monitor._parse_and_display_jobs(
+            "JOBID|NAME|PARTITION|USER|STATE|TIME|NODES|NODELIST(REASON)\n"
+            "12346|vasp_opt|compute|your_username|RUNNING|00:00:35|2|node[01-02]\n")
+        self.assertEqual(len(started), 1)
         monitor.close()
 
     # -------------------------------------------------------------------------

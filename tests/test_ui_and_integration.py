@@ -16,7 +16,7 @@ try:
 except ImportError:
     pass
 
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QFrame, QPushButton, QWidget
 from PyQt6.QtCore import Qt
 
 app = QApplication.instance() or QApplication(sys.argv)
@@ -163,6 +163,50 @@ class TestUIAndIntegration(unittest.TestCase):
                 # rows are recolored in place, and auto-sized columns are back on
                 self.assertEqual(table.item(0, 1).foreground().color(), QColor(theme.current()["text_muted"]))
                 self.assertEqual(table._auto_hold, 0)
+        finally:
+            window.close()
+
+    def test_notification_history(self):
+        from filecan.ui.toast import NotificationHistoryPopup, ToastManager
+        window = MainWindow()
+        window.show()
+        try:
+            toasts = window.toasts
+            toasts.clear_history()
+            clicked = []
+            toasts.show("SLURM job 1 started", "Job 1 (amber) is now running", level="info",
+                        action_text="Show jobs", action=lambda: clicked.append(1))
+            toasts.show("SLURM job 1 finished: COMPLETED", "Job 1 (amber)", level="success")
+            self.assertEqual(toasts.unread_count, 2)
+            self.assertIn("2 new", window.btn_notifications.toolTip())
+
+            # Bell opens the list (newest first) and marks everything read
+            window.btn_notifications.click()
+            QApplication.processEvents()
+            popup = window.findChild(NotificationHistoryPopup)
+            self.assertIsNotNone(popup)
+            rows = popup.findChildren(QFrame, "notifRow")
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(toasts.unread_count, 0)
+            self.assertEqual(window.btn_notifications.toolTip(), "Notification history")
+            # the action button still works from the history
+            buttons = [b for b in popup.findChildren(QPushButton, "toastAction")]
+            self.assertEqual(len(buttons), 1)
+            buttons[0].click()
+            self.assertEqual(clicked, [1])
+            popup.close()
+
+            # Kept across restarts (actions are not)
+            host = QWidget()
+            again = ToastManager(host, history_file=toasts.history_file)
+            self.assertEqual([e["title"] for e in again.history],
+                             ["SLURM job 1 started", "SLURM job 1 finished: COMPLETED"])
+            self.assertIsNone(again.action_for(again.history[0]))
+            host.removeEventFilter(again)
+            host.deleteLater()
+
+            toasts.clear_history()
+            self.assertEqual(toasts.history, [])
         finally:
             window.close()
 

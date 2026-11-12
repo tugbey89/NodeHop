@@ -314,6 +314,49 @@ QPushButton#toastAction {{
 QPushButton#toastAction:hover {{
     background-color: {p['accent_hover']};
 }}
+QFrame#notifPopup {{
+    background-color: {p['surface']};
+    border: 1px solid {p['border_strong']};
+    border-radius: 10px;
+}}
+QLabel#notifHeader {{
+    color: {p['text']};
+    font-weight: 600;
+    font-size: 14px;
+}}
+QPushButton#notifClear {{
+    background: transparent;
+    color: {p['text_muted']};
+    border: none;
+    padding: 3px 8px;
+    border-radius: 6px;
+}}
+QPushButton#notifClear:hover {{
+    background-color: {p['surface_hover']};
+    color: {p['text']};
+}}
+QPushButton#notifClear:disabled {{
+    color: {p['text_faint']};
+}}
+QScrollArea#notifScroll, QWidget#notifBody {{
+    background: transparent;
+}}
+QFrame#notifRow {{
+    background-color: {p['surface_alt']};
+    border: 1px solid {p['border']};
+    border-radius: 8px;
+}}
+QFrame#notifRow[unread="true"] {{
+    background-color: {p['accent_soft']};
+    border-color: {p['accent']};
+}}
+QLabel#notifTime {{
+    color: {p['text_faint']};
+    font-size: 11px;
+}}
+QLabel#notifEmpty {{
+    color: {p['text_faint']};
+}}
 QFrame#crumbBar {{
     background-color: {p['surface_alt']};
     border: 1px solid {p['border']};

@@ -91,6 +91,8 @@ class SlurmJobMonitorWidget(QWidget):
     away_report_requested = pyqtSignal(str, str, str)
     # One job finished while connected: title, message, level
     job_finished_notification = pyqtSignal(str, str, str)
+    # A pending job started running while connected: title, message, level
+    job_started_notification = pyqtSignal(str, str, str)
     open_folder_requested = pyqtSignal(str)  # remote path of a job's working directory
     open_terminal_requested = pyqtSignal(str)  # open the built-in SSH Terminal in that folder
     open_desktop_terminal_requested = pyqtSignal(str)  # open a desktop terminal in that folder
@@ -246,6 +248,22 @@ class SlurmJobMonitorWidget(QWidget):
         if notify:
             self._remember_notified(jid)
         self._lookup_final_state(jid, notify)
+
+    def _announce_started(self, job: Dict[str, str]):
+        """A job we saw waiting in the queue has started running."""
+        jid = job["id"]
+        name = job.get("name") or jid
+        title = f"SLURM job {jid} started"
+        msg = f"Job {jid} ({name}) is now running"
+        if job.get("partition"):
+            msg += f" on partition {job['partition']}"
+        if job.get("reason"):  # for a running job squeue's %R is the node list
+            msg += f"  ·  {job['reason']}"
+        if job.get("workdir"):
+            msg += f"\n{job['workdir']}"
+        self.job_started_notification.emit(title, msg, "info")
+        self.notification_requested.emit(title, msg)
+        self._send_system_notification(title, msg)
 
     def _lookup_final_state(self, jid: str, notify: bool = False):
         """squeue forgets a job once it ends; sacct (if accounting is enabled) knows how it ended."""
@@ -511,8 +529,7 @@ class SlurmJobMonitorWidget(QWidget):
                 curr_state = current_jobs[jid]["state"]
                 prev_state = prev_info.get("state", "")
                 if prev_state in ("PENDING", "CONFIGURING") and curr_state == "RUNNING":
-                    msg = f"Job {jid} ({current_jobs[jid]['name']}) is now RUNNING on partition {current_jobs[jid]['partition']}."
-                    self.notification_requested.emit("SLURM Job Running", msg)
+                    self._announce_started(current_jobs[jid])
 
         first, self._first_refresh = self._first_refresh, False
         self._prev_jobs = current_jobs

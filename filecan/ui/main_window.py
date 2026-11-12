@@ -2,7 +2,7 @@ import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PyQt6.QtCore import QByteArray, Qt, QTimer
+from PyQt6.QtCore import QByteArray, QRectF, Qt, QTimer
 from PyQt6.QtGui import QAction, QActionGroup, QColor, QIcon, QKeySequence, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QApplication, QDialog, QFrame, QHBoxLayout, QSizePolicy, QLabel, QLineEdit, QMainWindow, QMessageBox,
@@ -16,7 +16,7 @@ from filecan.ui.async_utils import run_async, wait_for_all
 from filecan.ui.file_table import make_icon_button, retint_buttons
 from filecan.ui.widgets import PortEdit
 from filecan.ui.session import Session
-from filecan.ui.toast import ToastManager
+from filecan.ui.toast import NotificationHistoryPopup, ToastManager
 from filecan.ui.site_manager_dialog import SiteManagerDialog
 from filecan.ui.slurm_dialog import HpcToolsDialog
 
@@ -77,6 +77,8 @@ class MainWindow(QMainWindow):
         self._init_statusbar()
         self._connect_signals()
         self.toasts = ToastManager(self)
+        self.toasts.history_changed.connect(self._update_bell)
+        self._update_bell()
 
 
         # Connection watchdog
@@ -155,6 +157,8 @@ class MainWindow(QMainWindow):
             tw.slurm_widget.away_report_requested.connect(
                 lambda t, m, lvl, s=s: self._on_slurm_notification(t, m, lvl, s, sticky=True))
             tw.slurm_widget.job_finished_notification.connect(
+                lambda t, m, lvl, s=s: self._on_slurm_notification(t, m, lvl, s))
+            tw.slurm_widget.job_started_notification.connect(
                 lambda t, m, lvl, s=s: self._on_slurm_notification(t, m, lvl, s))
         self.sessions.append(s)
         idx = self.session_tabs.addTab(s.workspace, s.tab_title())
@@ -415,6 +419,9 @@ class MainWindow(QMainWindow):
         row.addWidget(self.btn_diff)
         self.btn_hpc = make_icon_button("cpu", "HPC & SLURM console (Ctrl+T)", self.open_hpc_dialog)
         row.addWidget(self.btn_hpc)
+        self.btn_notifications = make_icon_button("bell", "Notification history", self.show_notification_history)
+        self.btn_notifications.setProperty("iconName", "")  # tinted (with unread badge) by _update_bell
+        row.addWidget(self.btn_notifications)
         self.btn_theme = make_icon_button("moon", "Toggle light / dark theme", self._toggle_theme)
         row.addWidget(self.btn_theme)
         outer.addLayout(row)
@@ -543,6 +550,8 @@ class MainWindow(QMainWindow):
         self._update_brand(pal)
         self.btn_theme.setProperty("iconName", "sun" if pal["name"] == "dark" else "moon")
         retint_buttons(self.header)
+        if hasattr(self, "toasts"):
+            self._update_bell()
         self.jump_icon.setPixmap(icons.pixmap("route", pal["text_muted"], 16))
         sep = self.header.findChild(QFrame, "vsep")
         if sep:
@@ -619,6 +628,36 @@ class MainWindow(QMainWindow):
 
         self.toasts.show(title, message, level=level, action_text="Show jobs", action=show_jobs,
                          timeout_ms=0 if sticky else 12000)
+
+    # ================================================================== notification history
+    def _update_bell(self):
+        """Bell icon in the header; an accent dot marks unread notifications (count in the tooltip)."""
+        pal = theme.current()
+        n = self.toasts.unread_count
+        size = 17
+        if not n:
+            self.btn_notifications.setIcon(icons.icon("bell", pal["text_muted"]))
+            self.btn_notifications.setToolTip("Notification history")
+            return
+        dpr = self.devicePixelRatioF() if self.isVisible() else 2.0
+        pm = QPixmap(int(size * dpr), int(size * dpr))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.drawPixmap(0, 0, icons.pixmap("bell", pal["text"], size))
+        d = 7
+        p.setPen(QColor(pal["surface"]))
+        p.setBrush(QColor(pal["accent"]))
+        p.drawEllipse(QRectF(size - d - 0.5, 0.5, d, d))
+        p.end()
+        self.btn_notifications.setIcon(QIcon(pm))
+        self.btn_notifications.setToolTip(f"Notification history — {n} new")
+
+    def show_notification_history(self):
+        popup = NotificationHistoryPopup(self.toasts, self)
+        popup.popup_below(self.btn_notifications)
+        self.toasts.mark_all_read()  # rows were drawn highlighted; the badge goes away
 
     def _show_status_message(self, message: str, s: Optional[Session] = None):
         s = s or self.session
