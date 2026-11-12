@@ -1,3 +1,4 @@
+import codecs
 import os
 import shlex
 import threading
@@ -59,6 +60,8 @@ class TailWorker(QThread):
             buf = []
             size = 0
             last_flush = time.monotonic()
+            # keeps a UTF-8 character that is split across two packets intact
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
             while not self._stop.is_set():
                 if self.is_paused:
                     # Not reading lets the SSH window fill up, so the server pauses too
@@ -82,7 +85,10 @@ class TailWorker(QThread):
                     buf, size = [], 0
                     if len(raw) > MAX_CHUNK:
                         raw = raw[-MAX_CHUNK:]
-                    self.chunk_received.emit(raw.decode("utf-8", errors="replace"))
+                        decoder.reset()  # the cut may fall inside a character
+                    text = decoder.decode(raw)
+                    if text:
+                        self.chunk_received.emit(text)
                     last_flush = now
             if not self._stop.is_set():
                 err = b""

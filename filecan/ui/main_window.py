@@ -81,6 +81,11 @@ class MainWindow(QMainWindow):
         self._update_bell()
 
 
+        # Folder changes are saved once browsing pauses, not on every click (each save is
+        # an fsync'ed write of the settings file)
+        self._settings_save_timer = QTimer(self, singleShot=True, interval=1500)
+        self._settings_save_timer.timeout.connect(self.cfg.save_settings)
+
         # Connection watchdog
         self._watchdog = QTimer(self, interval=4000)
         self._watchdog.timeout.connect(self._check_connection)
@@ -697,7 +702,10 @@ class MainWindow(QMainWindow):
 
     def _on_local_path_changed(self, new_path: str):
         self.cfg.settings["last_local_dir"] = new_path
-        self.cfg.save_settings()
+        if hasattr(self, "_settings_save_timer"):
+            self._settings_save_timer.start()
+        else:  # first navigation while the window is being built
+            self.cfg.save_settings()
 
     # ================================================================== dialogs
     def open_site_manager(self):
@@ -1103,7 +1111,8 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
         self._watchdog.stop()
-        self._save_window_state()
+        self._settings_save_timer.stop()
+        self._save_window_state()  # also writes any pending settings
         for x in self.sessions:
             x.shutdown()
         # Stream threads (Live Log, SSH terminal) notice a stop within ~0.2 s; let them end

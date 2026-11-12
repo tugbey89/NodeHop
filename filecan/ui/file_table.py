@@ -7,11 +7,14 @@ import json
 import os
 from typing import Any, Dict, List, Optional
 
-from PyQt6.QtCore import QItemSelectionModel, QMimeData, QSize, Qt, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QColor, QIcon, QKeySequence, QShortcut
+from PyQt6.QtCore import (
+    QAbstractTableModel, QItemSelection, QItemSelectionModel, QMimeData, QModelIndex, QSize, Qt, QTimer,
+    QUrl, pyqtSignal
+)
+from PyQt6.QtGui import QColor, QDrag, QFont, QIcon, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-    QMenu, QStackedWidget, QTableWidget, QTableWidgetItem, QToolButton,
+    QMenu, QStackedWidget, QTableView, QToolButton,
     QVBoxLayout, QWidget
 )
 from PyQt6.QtCore import QMimeDatabase
@@ -177,12 +180,65 @@ class _PinnedRowHeader(QHeaderView):
         super().paintSection(painter, rect, logical_index)
 
 
-class FileTable(QTableWidget):
+class FileTableModel(QAbstractTableModel):
+    """Rows of a FileTable. Cell texts, icons and colors are produced when a row is painted,
+    so a folder with tens of thousands of files no longer creates an item object per cell."""
+
+    def __init__(self, columns: List[str], parent=None):
+        super().__init__(parent)
+        self.columns = columns
+        self.rows: List[Dict[str, Any]] = []
+        self.cell_fn = None  # callable(entry, column, role) -> value, set by the pane
+        self.muted = QColor(theme.current()["text_muted"])
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.columns)
+
+    def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
+        if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
+            return self.columns[section].upper()
+        return None
+
+    def flags(self, index):
+        if not index.isValid():
+            return Qt.ItemFlag.NoItemFlags
+        return Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsDragEnabled
+
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        if not index.isValid() or index.row() >= len(self.rows):
+            return None
+        entry = self.rows[index.row()]
+        if role == ENTRY_ROLE:
+            return entry
+        col = index.column()
+        if role == Qt.ItemDataRole.ForegroundRole:
+            return self.muted if col > 0 else None
+        if self.cell_fn is None:
+            return entry.get("name") if (role == Qt.ItemDataRole.DisplayRole and col == 0) else None
+        return self.cell_fn(entry, col, role)
+
+    def set_rows(self, rows: List[Dict[str, Any]]):
+        self.beginResetModel()
+        self.rows = rows
+        self.endResetModel()
+
+    def restyle(self, muted: QColor):
+        """Theme changed: repaint with the new colors and icons (no rows are rebuilt)."""
+        self.muted = muted
+        if self.rows:
+            self.dataChanged.emit(self.index(0, 0), self.index(len(self.rows) - 1, len(self.columns) - 1))
+
+
+class FileTable(QTableView):
     """File list with folders-first sorting, '..' pinned on top and drag & drop."""
     activated_entry = pyqtSignal(dict)  # double-click / Enter
     copy_requested = pyqtSignal()  # Ctrl+C
     paste_requested = pyqtSignal()  # Ctrl+V
     files_dropped = pyqtSignal(object, str)  # QMimeData, target dir ('' = current dir)
+    itemSelectionChanged = pyqtSignal()
 
     def __init__(self, columns: List[str], accept_formats: List[str], own_format: str, parent=None):
         super().__init__(parent)
@@ -193,11 +249,14 @@ class FileTable(QTableWidget):
         self._sort_col = 0
         self._sort_desc = False
         self.drag_payload_fn = None  # callable(entries) -> QMimeData
+        self._hidden_rows: set = set()
+
+        self._model = FileTableModel(columns, self)
+        self.setModel(self._model)
+        self.selectionModel().selectionChanged.connect(lambda *_: self.itemSelectionChanged.emit())
 
         self._pin_header = _PinnedRowHeader(self)
         self.setHorizontalHeader(self._pin_header)
-        self.setColumnCount(len(columns))
-        self.setHorizontalHeaderLabels([c.upper() for c in columns])
         hdr = self.horizontalHeader()
         hdr.setSectionsClickable(True)
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
@@ -205,6 +264,8 @@ class FileTable(QTableWidget):
         self._auto_hold = 0
         for c in self._auto_cols:
             hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
+        # Auto-sized columns measure a sample of rows (plus the visible ones), not all of them
+        hdr.setResizeContentsPrecision(200)
         hdr.setSortIndicatorShown(True)
         hdr.setSortIndicator(0, Qt.SortOrder.AscendingOrder)
         hdr.setHighlightSections(False)
@@ -235,12 +296,26 @@ class FileTable(QTableWidget):
         self.setDefaultDropAction(Qt.DropAction.CopyAction)
         self.setDropIndicatorShown(True)
 
-        self.cellDoubleClicked.connect(self._on_double_clicked)
+        self.doubleClicked.connect(lambda idx: self._on_double_clicked(idx.row(), idx.column()))
 
         # Permanent pinned parent row in the bottom strip of the (taller) header
         self.pinned_parent_row = PinnedParentRow(self)
         self.pinned_parent_row.activated.connect(self._on_pinned_activated)
         self.pinned_parent_row.files_dropped.connect(self.files_dropped)
+
+    # QTableWidget-style helpers the panes and tests use
+    def rowCount(self) -> int:
+        return self._model.rowCount()
+
+    def columnCount(self) -> int:
+        return self._model.columnCount()
+
+    def currentRow(self) -> int:
+        idx = self.currentIndex()
+        return idx.row() if idx.isValid() else -1
+
+    def set_cell_fn(self, fn):
+        self._model.cell_fn = fn
 
     def _on_pinned_activated(self):
         if self.parent_entry:
@@ -268,10 +343,10 @@ class FileTable(QTableWidget):
             self.updateGeometries()
 
     # ----------------------------------------------------------- column sizing
-    # ResizeToContents columns re-measure every row on each geometry update. While rows are
-    # added, or while a new application stylesheet re-polishes every widget (theme / accent
-    # change), that happens hundreds of times: 800 rows froze the window for 45 s. Hold the
-    # columns at their current width meanwhile and measure once at the end.
+    # ResizeToContents columns re-measure rows on each geometry update. While rows are
+    # replaced, or while a new application stylesheet re-polishes every widget (theme /
+    # accent change), that can happen many times: hold the columns at their current width
+    # meanwhile and measure once at the end.
     def hold_auto_resize(self):
         self._auto_hold += 1
         if self._auto_hold == 1:
@@ -290,26 +365,31 @@ class FileTable(QTableWidget):
 
     # ----------------------------------------------------------- population
     def set_entries(self, entries: List[Dict[str, Any]], parent_entry: Optional[Dict[str, Any]],
-                    row_builder):
+                    row_builder=None):
+        """``row_builder`` is accepted for compatibility; cells come from ``set_cell_fn``."""
         self.entries = list(entries)
         self.parent_entry = parent_entry
-        self._row_builder = row_builder
         self._set_pinned_row_visible(parent_entry is not None)
         self._repopulate()
 
     def _sorted_entries(self) -> List[Dict[str, Any]]:
         col = self._sort_col
+        last = self.columnCount() - 1
 
-        def key(e):
-            if col == 1:
-                k = e.get("size", 0) if not e["is_dir"] else -1
-            elif col == self.columnCount() - 1:
-                k = e.get("mtime", 0) or 0
-            elif col == 0:
-                k = e["name"].lower()
-            else:
-                k = str(e.get("_col%d" % col, "")).lower()
-            return k
+        if col == 1:
+            def key(e):
+                return e.get("size", 0) or 0
+        elif col == last:
+            def key(e):
+                return e.get("mtime", 0) or 0
+        elif col == 0:
+            def key(e):
+                return e["name"].lower()
+        else:
+            ck = "_col%d" % col
+
+            def key(e):
+                return str(e.get(ck, "")).lower()
 
         dirs = sorted([e for e in self.entries if e["is_dir"]], key=key, reverse=self._sort_desc)
         files = sorted([e for e in self.entries if not e["is_dir"]], key=key, reverse=self._sort_desc)
@@ -317,48 +397,48 @@ class FileTable(QTableWidget):
 
     def _repopulate(self):
         selected_names = {e["name"] for e in self.selected_entries()}
-        cur = self.entry_at_row(self.currentRow()) if self.currentRow() >= 0 else None
+        cur = self.entry_at_row(self.currentRow())
         current_name = cur.get("name") if cur else None
         rows = self._sorted_entries()
-        self.setUpdatesEnabled(False)
-        self.setSortingEnabled(False)
-        self.hold_auto_resize()
-        self.clearContents()
-        self.setRowCount(len(rows))
-        for r, entry in enumerate(rows):
-            cells = self._row_builder(entry)
-            for c, item in enumerate(cells):
-                if c == 0:
-                    item.setData(ENTRY_ROLE, entry)
-                self.setItem(r, c, item)
-        sel_model = self.selectionModel()
-        flags = QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows
-        for r, entry in enumerate(rows):
-            if entry["name"] in selected_names:
-                sel_model.select(self.model().index(r, 0), flags)
-            if current_name is not None and entry["name"] == current_name:
-                sel_model.setCurrentIndex(self.model().index(r, 0), QItemSelectionModel.SelectionFlag.NoUpdate)
-        self.release_auto_resize()
-        self.setUpdatesEnabled(True)
-        self.updateGeometries()
-
-    def retint_rows(self, icon_fn, muted: QColor):
-        """Re-apply theme-dependent icons and the muted text color to the rows in place."""
-        self.setUpdatesEnabled(False)
         self.hold_auto_resize()
         try:
-            for r in range(self.rowCount()):
-                name_item = self.item(r, 0)
-                entry = name_item.data(ENTRY_ROLE) if name_item else None
-                if entry:
-                    name_item.setIcon(icon_fn(entry))
-                for c in range(1, self.columnCount()):
-                    it = self.item(r, c)
-                    if it is not None:
-                        it.setForeground(muted)
+            self._clear_hidden_rows()
+            self._model.set_rows(rows)
+            if selected_names or current_name is not None:
+                # One range per run of consecutive selected rows: selecting row by row is
+                # quadratic in Qt (a refresh with 20 000 selected files took 12 s)
+                sel = QItemSelection()
+                last_col = self.columnCount() - 1
+                current_row = -1
+                run_start = -1
+                for r, entry in enumerate(rows):
+                    name = entry["name"]
+                    if name in selected_names:
+                        if run_start < 0:
+                            run_start = r
+                    elif run_start >= 0:
+                        sel.select(self._model.index(run_start, 0), self._model.index(r - 1, last_col))
+                        run_start = -1
+                    if name == current_name:
+                        current_row = r
+                if run_start >= 0:
+                    sel.select(self._model.index(run_start, 0), self._model.index(len(rows) - 1, last_col))
+                sm = self.selectionModel()
+                if current_row >= 0:
+                    sm.setCurrentIndex(self._model.index(current_row, 0), QItemSelectionModel.SelectionFlag.NoUpdate)
+                if not sel.isEmpty():
+                    sm.select(sel, QItemSelectionModel.SelectionFlag.Select)
         finally:
             self.release_auto_resize()
-            self.setUpdatesEnabled(True)
+        self.updateGeometries()
+
+    def retint_rows(self, icon_fn=None, muted: Optional[QColor] = None):
+        """Re-apply theme-dependent icons and the muted text color (repaint only)."""
+        self.hold_auto_resize()
+        try:
+            self._model.restyle(muted if muted is not None else QColor(theme.current()["text_muted"]))
+        finally:
+            self.release_auto_resize()
 
     def _on_header_clicked(self, col: int):
         if self._sort_col == col:
@@ -369,14 +449,44 @@ class FileTable(QTableWidget):
         self.horizontalHeader().setSortIndicator(
             col, Qt.SortOrder.DescendingOrder if self._sort_desc else Qt.SortOrder.AscendingOrder)
         self._repopulate()
+        self.rows_resorted()
+
+    def rows_resorted(self):
+        """Hook: rows moved (sorting); the pane re-applies its filter."""
+
+    # ----------------------------------------------------------- filtering (row hiding)
+    def set_row_hidden_fast(self, row: int, hidden: bool):
+        """Hide/show a row, touching the view only when the state really changes."""
+        if hidden == (row in self._hidden_rows):
+            return
+        if hidden:
+            self._hidden_rows.add(row)
+        else:
+            self._hidden_rows.discard(row)
+        self.setRowHidden(row, hidden)
+
+    def _clear_hidden_rows(self):
+        for r in self._hidden_rows:
+            if r < self.rowCount():
+                self.setRowHidden(r, False)
+        self._hidden_rows.clear()
+
+    def visible_row_count(self) -> int:
+        return self.rowCount() - len(self._hidden_rows)
 
     # ----------------------------------------------------------- selection
     def entry_at_row(self, row: int) -> Optional[Dict[str, Any]]:
-        item = self.item(row, 0)
-        return item.data(ENTRY_ROLE) if item else None
+        if 0 <= row < len(self._model.rows):
+            return self._model.rows[row]
+        return None
 
     def selected_entries(self) -> List[Dict[str, Any]]:
-        rows = sorted({idx.row() for idx in self.selectedIndexes()})
+        # Walk the selection ranges (rows are always selected whole): selectedRows() checks
+        # every cell of every row, which is slow with thousands of selected files
+        rows = set()
+        for rng in self.selectionModel().selection():
+            rows.update(range(rng.top(), rng.bottom() + 1))
+        rows = sorted(rows)
         out = []
         for r in rows:
             e = self.entry_at_row(r)
@@ -390,8 +500,7 @@ class FileTable(QTableWidget):
             self.activated_entry.emit(e)
 
     def keyPressEvent(self, event):
-        # Handled here rather than with QShortcut: QAbstractItemView claims Ctrl+C itself
-        # (it would copy the cell text).
+        # QAbstractItemView claims Ctrl+C itself (it would copy the cell text).
         if event.matches(QKeySequence.StandardKey.Copy):
             self.copy_requested.emit()
             return
@@ -406,17 +515,18 @@ class FileTable(QTableWidget):
         super().keyPressEvent(event)
 
     # ----------------------------------------------------------- drag & drop
-    def mimeTypes(self):
-        return self.accept_formats
-
-    def mimeData(self, items):
+    def startDrag(self, supported_actions):
         entries = self.selected_entries()
         if not entries or not self.drag_payload_fn:
-            return QMimeData()
-        return self.drag_payload_fn(entries)
-
-    def supportedDropActions(self):
-        return Qt.DropAction.CopyAction
+            return
+        drag = QDrag(self)
+        drag.setMimeData(self.drag_payload_fn(entries))
+        idx = self.currentIndex()
+        icon = self._model.data(self._model.index(idx.row(), 0), Qt.ItemDataRole.DecorationRole) \
+            if idx.isValid() else None
+        if isinstance(icon, QIcon) and not icon.isNull():
+            drag.setPixmap(icon.pixmap(24, 24))
+        drag.exec(Qt.DropAction.CopyAction)
 
     def _accepts(self, md: QMimeData) -> bool:
         if md.hasFormat(self.own_format):
@@ -561,6 +671,10 @@ class BrowserPane(QFrame):
         self.table.itemSelectionChanged.connect(self._update_footer)
         self.table.files_dropped.connect(self._on_files_dropped)
         self.table.drag_payload_fn = self._make_drag_payload
+        self.table.set_cell_fn(self.cell_data)
+        self.table.rows_resorted = lambda: self._apply_filter(self.filter_edit.text())
+        self._italic_font = QFont()
+        self._italic_font.setItalic(True)
         self.table.copy_requested.connect(self.copy_selected)
         self.table.paste_requested.connect(self.paste_clipboard)
 
@@ -633,12 +747,18 @@ class BrowserPane(QFrame):
 
     def _apply_filter(self, text: str):
         query = text.strip().lower()
-        for r in range(self.table.rowCount()):
-            entry = self.table.entry_at_row(r)
+        table = self.table
+        for r in range(table.rowCount()):
+            entry = table.entry_at_row(r)
             if not entry:
                 continue
-            match = not query or (query in entry["name"].lower())
-            self.table.setRowHidden(r, not match)
+            if query:
+                lname = entry.get("_lname")
+                if lname is None:
+                    lname = entry["_lname"] = entry["name"].lower()
+                table.set_row_hidden_fast(r, query not in lname)
+            else:
+                table.set_row_hidden_fast(r, False)
         self._update_footer()
 
     def _show_bookmarks_menu(self):
@@ -648,7 +768,7 @@ class BrowserPane(QFrame):
         menu.addSeparator()
 
         from filecan.config import ConfigManager
-        cfg = ConfigManager()
+        cfg = ConfigManager.shared()
         bookmarks = cfg.get_bookmarks(self.bookmark_kind)
         if bookmarks:
             for b in bookmarks:
@@ -658,6 +778,12 @@ class BrowserPane(QFrame):
                 act.setToolTip(path)
                 act.triggered.connect(lambda _, p=path: self.navigate_to(p))
             menu.addSeparator()
+            remove_menu = menu.addMenu(icons.icon("trash", theme.current()["text_muted"]), "Remove bookmark")
+            for b in bookmarks:
+                path = b.get("path", "")
+                act = remove_menu.addAction(b.get("name", path))
+                act.setToolTip(path)
+                act.triggered.connect(lambda _, p=path: self._remove_bookmark(p))
             act_clear = menu.addAction("Clear all bookmarks")
             act_clear.triggered.connect(self._clear_all_bookmarks)
         else:
@@ -674,13 +800,23 @@ class BrowserPane(QFrame):
         name, ok = QInputDialog.getText(self, "Add Bookmark", "Bookmark Name:", text=default_name)
         if ok and name.strip():
             from filecan.config import ConfigManager
-            cfg = ConfigManager()
+            cfg = ConfigManager.shared()
             cfg.add_bookmark(self.bookmark_kind, self.current_path, name.strip())
             self.status_message_requested.emit(f"Bookmarked: {name.strip()} ({self.current_path})")
 
-    def _clear_all_bookmarks(self):
+    def _remove_bookmark(self, path: str):
         from filecan.config import ConfigManager
-        cfg = ConfigManager()
+        ConfigManager.shared().remove_bookmark(self.bookmark_kind, path)
+        self.status_message_requested.emit(f"Bookmark removed: {path}")
+
+    def _clear_all_bookmarks(self):
+        from PyQt6.QtWidgets import QMessageBox
+        if QMessageBox.question(self, "Bookmarks", "Remove all bookmarks of this pane?",
+                                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        from filecan.config import ConfigManager
+        cfg = ConfigManager.shared()
         cfg.settings[f"{self.bookmark_kind}_bookmarks"] = []
         cfg.save_settings()
         self.status_message_requested.emit("Bookmarks cleared.")
@@ -717,7 +853,7 @@ class BrowserPane(QFrame):
         entries = self.table.entries
         n_dirs = sum(1 for e in entries if e["is_dir"])
         n_files = len(entries) - n_dirs
-        total = sum(e.get("size", 0) for e in entries if not e["is_dir"])
+        total = sum(e.get("size", 0) or 0 for e in entries if not e["is_dir"])
         sel = self.table.selected_entries()
         if sel:
             sel_size = sum(e.get("size", 0) for e in sel if not e["is_dir"])
@@ -731,31 +867,47 @@ class BrowserPane(QFrame):
 
         filter_q = self.filter_edit.text().strip()
         if filter_q:
-            vis_count = sum(1 for r in range(self.table.rowCount()) if not self.table.isRowHidden(r))
+            vis_count = self.table.visible_row_count()
             text += f"  (filter: {vis_count}/{len(entries)} visible)"
 
         self.footer_label.setText(text)
 
-    def build_row(self, entry: Dict[str, Any]) -> List[QTableWidgetItem]:
-        is_dir = entry["is_dir"]
-        name_item = QTableWidgetItem(entry["name"])
-        name_item.setIcon(self.row_icon(entry))
-        if entry.get("is_link"):
-            name_item.setToolTip(f"{entry['path']} (symbolic link)")
-            f = name_item.font()
-            f.setItalic(True)
-            name_item.setFont(f)
-        else:
-            name_item.setToolTip(entry.get("path", ""))
+    def cell_data(self, entry: Dict[str, Any], col: int, role):
+        """What the table shows for ``entry`` in column ``col`` (asked only for painted rows)."""
+        R = Qt.ItemDataRole
+        if role == R.DisplayRole:
+            if col == 0:
+                return entry["name"]
+            if col == 1:
+                if entry["is_dir"]:
+                    return ""
+                txt = entry.get("_size_s")
+                if txt is None:
+                    txt = entry["_size_s"] = format_size(entry.get("size", 0))
+                return txt
+            if col == len(self.COLUMNS) - 1:
+                if entry["name"] == "..":
+                    return ""
+                txt = entry.get("_mtime_s")
+                if txt is None:
+                    txt = entry["_mtime_s"] = format_time(entry.get("mtime", 0))
+                return txt
+            return entry.get("_col%d" % col, "")
+        if col == 0:
+            if role == R.DecorationRole:
+                return self.row_icon(entry)
+            if role == R.ToolTipRole:
+                path = entry.get("path", "")
+                return f"{path} (symbolic link)" if entry.get("is_link") else path
+            if role == R.FontRole and entry.get("is_link"):
+                return self._italic_font
+        elif col == 1 and role == R.TextAlignmentRole:
+            return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        return None
 
-        size_item = QTableWidgetItem("" if is_dir else format_size(entry.get("size", 0)))
-        size_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        type_item = QTableWidgetItem(entry.get("_col2", ""))
-        mtime_item = QTableWidgetItem(format_time(entry.get("mtime", 0)) if entry["name"] != ".." else "")
-        muted = QColor(theme.current()["text_muted"])
-        for it in (size_item, type_item, mtime_item):
-            it.setForeground(muted)
-        return [name_item, size_item, type_item, mtime_item]
+    def build_row(self, entry: Dict[str, Any]):
+        """Kept for callers of the old item-based API; the table no longer needs it."""
+        return None
 
     @staticmethod
     def row_icon(entry: Dict[str, Any]) -> QIcon:
@@ -769,7 +921,7 @@ class BrowserPane(QFrame):
             parent_entry = {"name": "..", "path": parent_path, "is_dir": True, "size": 0, "mtime": 0}
         same_folder = self._populated_path == self.current_path
         old_scroll = self.table.verticalScrollBar().value()
-        self.table.set_entries(entries, parent_entry, self.build_row)
+        self.table.set_entries(entries, parent_entry)
         if self.filter_edit.text().strip():
             self._apply_filter(self.filter_edit.text())
         self.table.updateGeometries()  # size the scroll range for the new rows before scrolling
@@ -825,7 +977,7 @@ class BrowserPane(QFrame):
             if e and e.get("name") == name:
                 self.table.clearSelection()
                 self.table.selectRow(row)
-                self.table.scrollToItem(self.table.item(row, 0))
+                self.table.scrollTo(self.table.model().index(row, 0))
                 return True
         return False
 

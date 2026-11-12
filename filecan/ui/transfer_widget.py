@@ -43,12 +43,23 @@ class TransferModel(QAbstractTableModel):
         return None
 
     def add_task(self, task_id: str):
-        if task_id in self.row_of:
+        self.add_tasks([task_id])
+
+    def add_tasks(self, task_ids: List[str]):
+        """Appends rows in one insert (queueing a folder adds thousands of tasks at once)."""
+        new = []
+        seen = set()
+        for tid in task_ids:
+            if tid not in self.row_of and tid not in seen and tid in self.worker.tasks:
+                new.append(tid)
+                seen.add(tid)
+        if not new:
             return
-        row = len(self.ids)
-        self.beginInsertRows(QModelIndex(), row, row)
-        self.ids.append(task_id)
-        self.row_of[task_id] = row
+        first = len(self.ids)
+        self.beginInsertRows(QModelIndex(), first, first + len(new) - 1)
+        for i, tid in enumerate(new):
+            self.ids.append(tid)
+            self.row_of[tid] = first + i
         self.endInsertRows()
 
     def rebuild(self):
@@ -172,6 +183,13 @@ class TransferWidget(QFrame):
         self.model = TransferModel(transfer_worker, self)
         self._init_ui()
         self._connect_signals()
+
+        self._added: List[str] = []  # tasks waiting to be shown (added in batches)
+        self._add_timer = QTimer(self)
+        self._add_timer.setSingleShot(True)
+        self._add_timer.setInterval(60)
+        self._add_timer.timeout.connect(self._flush_added)
+        self._seen_version = -1
 
         self._timer = QTimer(self)
         self._timer.setInterval(400)
@@ -308,18 +326,34 @@ class TransferWidget(QFrame):
 
     @pyqtSlot(object)
     def _on_task_added(self, task):
-        at_bottom = self.queue_table.verticalScrollBar().value() >= self.queue_table.verticalScrollBar().maximum() - 2
-        self.model.add_task(task.id)
-        if at_bottom and self.worker.tasks.get(task.id) is not None:
+        self._added.append(task.id)
+        if not self._add_timer.isActive():
+            self._add_timer.start()
+
+    def _flush_added(self):
+        ids, self._added = self._added, []
+        if not ids:
+            return
+        sb = self.queue_table.verticalScrollBar()
+        at_bottom = sb.value() >= sb.maximum() - 2
+        before = len(self.model.ids)
+        self.model.add_tasks(ids)
+        if at_bottom and len(self.model.ids) > before:
             self.queue_table.scrollToBottom()
+        self._update_summary()
 
     @pyqtSlot()
     def _on_queue_cleared(self):
+        self._added = []
         self.model.rebuild()
         self._update_summary()
 
     def _tick(self):
-        if self.model.ids:
+        running = self.worker._active  # read-only peek: a dict of the running tasks
+        if not running and self.worker.version == self._seen_version:
+            return  # idle and nothing changed: no repaint, no summary scan over all tasks
+        self._seen_version = self.worker.version
+        if self.model.ids and self.isVisible():
             # Only repaint what is visible
             top = self.queue_table.rowAt(0)
             bottom = self.queue_table.rowAt(self.queue_table.viewport().height() - 1)

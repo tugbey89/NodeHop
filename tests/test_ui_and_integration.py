@@ -110,7 +110,7 @@ class TestUIAndIntegration(unittest.TestCase):
                 self.assertIn("-p 2222", content)
                 self.assertIn("bastion.edu", content)
                 self.assertIn("researcher@cluster.edu", content)
-                self.assertIn("cd /scratch/researcher/sim1 && exec bash -l", content)
+                self.assertIn("cd /scratch/researcher/sim1 && exec $SHELL -l", content)
                 try:
                     os.remove(script_file)
                 except OSError:
@@ -161,7 +161,8 @@ class TestUIAndIntegration(unittest.TestCase):
                 window.set_theme(mode, save=False)
                 self.assertLess(time.perf_counter() - t, 5.0)
                 # rows are recolored in place, and auto-sized columns are back on
-                self.assertEqual(table.item(0, 1).foreground().color(), QColor(theme.current()["text_muted"]))
+                fg = table.model().index(0, 1).data(Qt.ItemDataRole.ForegroundRole)
+                self.assertEqual(fg, QColor(theme.current()["text_muted"]))
                 self.assertEqual(table._auto_hold, 0)
         finally:
             window.close()

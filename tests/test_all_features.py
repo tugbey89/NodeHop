@@ -406,7 +406,7 @@ class TestNodeHopComprehensive(unittest.TestCase):
                 self.assertIn("SecretPassword123!", content)
                 self.assertIn("sshpass -e ssh -t -o StrictHostKeyChecking=accept-new", content)
                 self.assertIn("your_username@uhem.itu.edu.tr", content)
-                self.assertIn("cd /home/your_username/work && exec bash -l", content)
+                self.assertIn("cd /home/your_username/work && exec $SHELL -l", content)
                 try:
                     os.remove(script_path)
                 except OSError:

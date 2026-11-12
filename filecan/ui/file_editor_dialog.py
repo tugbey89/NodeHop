@@ -1,4 +1,5 @@
 import os
+import stat
 import time
 from typing import Optional
 
@@ -7,7 +8,7 @@ from PyQt6.QtWidgets import (
     QPlainTextEdit, QTextEdit, QLineEdit, QCheckBox, QMessageBox,
     QApplication, QFrame
 )
-from PyQt6.QtCore import Qt, QRect, QSize, pyqtSignal
+from PyQt6.QtCore import Qt, QRect, QSize, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QColor, QPainter, QTextFormat, QFont, QFontDatabase,
     QTextCursor, QTextDocument, QKeySequence, QShortcut
@@ -196,9 +197,34 @@ def _remote_write(conn, path: str, data: bytes):
 
 
 def _write_to(sftp, path: str, data: bytes):
-    with sftp.open(path, "wb") as f:
-        f.set_pipelined(True)
-        f.write(data)
+    """Writes next to the file and swaps it in when complete: a dropped connection while
+    saving used to leave the remote file truncated (its old content lost)."""
+    from filecan.sftp_engine import replace_remote_file
+    mode = None
+    try:
+        mode = stat.S_IMODE(sftp.stat(path).st_mode)
+    except IOError:
+        pass
+    tmp = path + ".nodehop-tmp"
+    try:
+        with sftp.open(tmp, "wb") as f:
+            f.set_pipelined(True)
+            f.write(data)
+        got = sftp.stat(tmp).st_size
+        if got != len(data):
+            raise IOError(f"incomplete write ({got} of {len(data)} bytes)")
+        if mode is not None:
+            try:
+                sftp.chmod(tmp, mode)
+            except IOError:
+                pass
+        replace_remote_file(sftp, tmp, path)
+    except BaseException:
+        try:
+            sftp.remove(tmp)
+        except Exception:
+            pass
+        raise
 
 
 class FileEditorDialog(QDialog):
@@ -222,6 +248,13 @@ class FileEditorDialog(QDialog):
         prefix = "[Remote]" if is_remote else "[Local]"
         self.setWindowTitle(f"{prefix} {self.filename} - NodeHop Editor")
         self.resize(850, 600)
+
+        # The size label is updated once typing pauses: encoding the whole document on every
+        # key press made editing large files sluggish
+        self._size_timer = QTimer(self)
+        self._size_timer.setSingleShot(True)
+        self._size_timer.setInterval(400)
+        self._size_timer.timeout.connect(self._update_file_size_display)
 
         self._init_ui()
         self._load_file()
@@ -387,7 +420,7 @@ class FileEditorDialog(QDialog):
             self.setWindowTitle(f"*{prefix} {self.filename} - NodeHop Editor")
             self.lbl_status.setText("● Modified")
             self._status_color("warning")
-        self._update_file_size_display()
+        self._size_timer.start()
 
     def _update_cursor_pos(self):
         cursor = self.editor.textCursor()

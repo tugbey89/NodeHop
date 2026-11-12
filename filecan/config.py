@@ -159,12 +159,40 @@ def list_backups() -> List[Dict[str, Any]]:
     return out
 
 
+def _newest_backup() -> Optional[Dict[str, Any]]:
+    """The newest readable backup (reads one file, not all of them)."""
+    if not BACKUP_DIR.is_dir():
+        return None
+    for p in sorted(BACKUP_DIR.glob("sites-*.json"), reverse=True):
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data.get("sites"), list):
+                return {"sites": data["sites"], "site_groups": data.get("site_groups") or []}
+        except Exception:
+            continue
+    return None
+
+
 class ConfigManager:
     """Manages application settings, site bookmarks, and recent connections."""
+    _shared: Optional["ConfigManager"] = None
+
     def __init__(self):
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        self._last_backup_key: Optional[str] = None
         self.settings = self._load_settings()
         self.sites = self._load_sites()
+        ConfigManager._shared = self  # the newest instance is the one the window works with
+
+    @classmethod
+    def shared(cls) -> "ConfigManager":
+        """The settings the running window uses. Everything that changes settings must go
+        through this one object: a second ConfigManager keeps its own copy, and whichever
+        saves last silently drops the other's changes (bookmarks used to vanish that way)."""
+        if cls._shared is None:
+            cls()
+        return cls._shared
 
     def _load_settings(self) -> Dict[str, Any]:
         default_settings = {
@@ -222,9 +250,10 @@ class ConfigManager:
             found = False
             for s in loaded:
                 if s.get("host") == fz_s.get("host") and s.get("username") == fz_s.get("username"):
-                    if fz_s.get("password"):
+                    # Refresh the password of password sites only: a site the user switched
+                    # to key authentication must not be switched back on every start.
+                    if fz_s.get("password") and s.get("auth_type", "password") == "password":
                         s["password"] = fz_s["password"]
-                        s["auth_type"] = "password"
                     found = True
                     break
             if not found:
@@ -252,8 +281,11 @@ class ConfigManager:
             sites = self.sites
             groups = self.settings.get("site_groups") or []
             key = _snapshot_key(sites, groups)
-            existing = list_backups()
-            if existing and _snapshot_key(existing[0]["sites"], existing[0]["site_groups"]) == key:
+            if key == self._last_backup_key:
+                return None  # nothing changed since the last check (most settings saves)
+            newest = _newest_backup()
+            if newest and _snapshot_key(newest["sites"], newest["site_groups"]) == key:
+                self._last_backup_key = key
                 return None  # nothing changed
             BACKUP_DIR.mkdir(parents=True, exist_ok=True)
             try:
@@ -274,6 +306,7 @@ class ConfigManager:
                     old.unlink()
                 except OSError:
                     pass
+            self._last_backup_key = key
             return str(path)
         except Exception as e:
             print(f"Error backing up sites: {e}")

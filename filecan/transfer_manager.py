@@ -10,6 +10,7 @@ from typing import Dict, List, Optional, Tuple
 import paramiko
 from PyQt6.QtCore import QObject, pyqtSignal
 
+from filecan.sftp_engine import replace_remote_file
 from filecan.utils.formatters import format_size
 
 LARGE_FILE_THRESHOLD = 100 * 1024 * 1024  # 100 MB
@@ -69,7 +70,7 @@ def _is_transient(exc: BaseException) -> bool:
         msg = str(exc).lower()
         if "permission" in msg or "no such file" in msg:
             return False
-        return "socket" in msg or "closed" in msg or "reset" in msg or "timed out" in msg
+        return any(k in msg for k in ("socket", "closed", "reset", "timed out", "size mismatch"))
     return False
 
 
@@ -101,6 +102,7 @@ class TransferWorker(QObject):
         self._lock = threading.RLock()
         self._wake = threading.Event()
         self.is_running = True
+        self.version = 0  # bumped on every status change (the UI skips refreshes while unchanged)
 
         self._dispatcher_thread = threading.Thread(target=self._dispatcher_loop, name="nodehop-dispatcher", daemon=True)
         self._dispatcher_thread.start()
@@ -120,6 +122,7 @@ class TransferWorker(QObject):
             if not task or task.status in FINISHED_STATES:
                 return
             task.cancel_requested = True
+            self.version += 1
             if task.status == QUEUED:
                 task.status = CANCELLED
                 if task in self._pending:
@@ -150,6 +153,7 @@ class TransferWorker(QObject):
             task.speed = task.eta = 0.0
             task.attempts = 0
             self._pending.append(task)
+            self.version += 1
         self.task_requeued.emit(task.id)
         self._wake.set()
 
@@ -165,6 +169,7 @@ class TransferWorker(QObject):
         with self._lock:
             for tid in [tid for tid, t in self.tasks.items() if t.status in FINISHED_STATES]:
                 del self.tasks[tid]
+            self.version += 1
         self.queue_cleared.emit()
 
     def active_count(self) -> int:
@@ -204,6 +209,7 @@ class TransferWorker(QObject):
         with self._lock:
             self.tasks[task.id] = task
             self._pending.append(task)
+            self.version += 1
         self.task_added.emit(task)
         self._wake.set()
 
@@ -236,6 +242,7 @@ class TransferWorker(QObject):
     def _start_task(self, task: TransferTask):
         task.status = RUNNING
         self._active[task.id] = task
+        self.version += 1
         threading.Thread(target=self._run_task, args=(task,), name=f"nodehop-xfer-{task.id}", daemon=True).start()
 
     def _on_task_finished(self, task: TransferTask):
@@ -244,6 +251,7 @@ class TransferWorker(QObject):
             self._active.pop(task.id, None)
             if task.is_large:
                 self._large_running = False
+            self.version += 1
         self._wake.set()
 
     def _run_task(self, task: TransferTask):
@@ -332,25 +340,36 @@ class TransferWorker(QObject):
         else:
             self._exec_download(task, sftp)
 
+    RESUME_CHUNK = 256 * 1024
+
     def _exec_upload(self, task: TransferTask, sftp: paramiko.SFTPClient):
         local_path = task.src_path
         remote_path = task.dst_path
-        task.total_size = os.path.getsize(local_path)
+        lst = os.stat(local_path)
+        task.total_size = lst.st_size
 
+        existing_mode = None
         try:
-            if stat.S_ISDIR(sftp.stat(remote_path).st_mode):
+            rst = sftp.stat(remote_path)
+            if stat.S_ISDIR(rst.st_mode):
                 remote_path = remote_path.rstrip("/") + "/" + os.path.basename(local_path)
+                rst = sftp.stat(remote_path)  # IOError: the file does not exist there yet
+            if not stat.S_ISDIR(rst.st_mode):
+                existing_mode = stat.S_IMODE(rst.st_mode)
         except IOError:
             pass
 
         cb = self._make_callback(task)
+        # Written to "<name>.nodehop-part" and renamed when complete: an interrupted upload
+        # never leaves a truncated file under the real name, and an existing (older, shorter)
+        # file is never mistaken for a partial upload and "resumed" into a corrupt mix.
+        part_path = remote_path + PART_SUFFIX
 
-        # Check if remote file exists with partial size for resume
         resume_offset = 0
         try:
-            rem_stat = sftp.stat(remote_path)
-            if 0 < rem_stat.st_size < task.total_size:
-                resume_offset = rem_stat.st_size
+            part_size = sftp.stat(part_path).st_size or 0
+            if 0 < part_size < task.total_size:
+                resume_offset = part_size
         except IOError:
             pass
 
@@ -358,25 +377,37 @@ class TransferWorker(QObject):
             self.log_event.emit("INFO", f"Resuming upload of '{task.filename}' from {format_size(resume_offset)}...")
             with open(local_path, "rb") as lf:
                 lf.seek(resume_offset)
-                with sftp.open(remote_path, "r+b") as rf:
+                with sftp.open(part_path, "r+b") as rf:
                     rf.seek(resume_offset)
+                    rf.set_pipelined(True)  # do not wait for an ACK per chunk
                     transferred = resume_offset
                     cb(transferred, task.total_size)
-                    buf_size = 65536
                     while transferred < task.total_size:
                         if task.cancel_requested or not self.is_running:
                             raise TransferCancelled()
-                        chunk = lf.read(buf_size)
+                        chunk = lf.read(self.RESUME_CHUNK)
                         if not chunk:
                             break
                         rf.write(chunk)
                         transferred += len(chunk)
                         cb(transferred, task.total_size)
+            got = sftp.stat(part_path).st_size
+            if got != task.total_size:
+                raise IOError(f"size mismatch after resume ({got} of {task.total_size} bytes) - socket closed?")
         else:
-            try:
-                sftp.put(local_path, remote_path, callback=cb, confirm=True)
-            except TransferCancelled:
-                raise
+            sftp.put(local_path, part_path, callback=cb, confirm=True)
+
+        try:
+            # keep the modification time, so the folder comparison and make-like tools see
+            # the same file on both sides
+            sftp.utime(part_path, (lst.st_atime, lst.st_mtime))
+            # an overwritten file keeps its permissions; a new one gets the local ones
+            # (scripts stay executable), never group/world-writable
+            mode = existing_mode if existing_mode is not None else (stat.S_IMODE(lst.st_mode) & ~0o022)
+            sftp.chmod(part_path, mode)
+        except IOError:
+            pass
+        replace_remote_file(sftp, part_path, remote_path)
 
     def _exec_download(self, task: TransferTask, sftp: paramiko.SFTPClient):
         remote_path = task.src_path
@@ -384,10 +415,12 @@ class TransferWorker(QObject):
         if os.path.isdir(local_path):
             local_path = os.path.join(local_path, os.path.basename(remote_path.rstrip("/")))
 
+        remote_mtime = None
         try:
-            st_size = getattr(sftp.stat(remote_path), "st_size", 0)
-            if isinstance(st_size, (int, float)):
-                task.total_size = int(st_size)
+            rst = sftp.stat(remote_path)
+            if isinstance(rst.st_size, (int, float)):
+                task.total_size = int(rst.st_size)
+            remote_mtime = rst.st_mtime
         except Exception:
             pass
 
@@ -406,24 +439,27 @@ class TransferWorker(QObject):
             self.log_event.emit("INFO", f"Resuming download of '{task.filename}' from {format_size(resume_offset)}...")
             with sftp.open(remote_path, "rb") as rf:
                 rf.seek(resume_offset)
+                # read-ahead of the rest of the file: one request per 64 KB used to wait for
+                # a full network round trip each (very slow over a jump host)
+                rf.prefetch(task.total_size)
                 with open(part_path, "ab") as lf:
                     transferred = resume_offset
                     cb(transferred, task.total_size)
-                    buf_size = 65536
                     while transferred < task.total_size:
                         if task.cancel_requested or not self.is_running:
                             raise TransferCancelled()
-                        chunk = rf.read(buf_size)
+                        chunk = rf.read(min(self.RESUME_CHUNK, task.total_size - transferred))
                         if not chunk:
                             break
                         lf.write(chunk)
                         transferred += len(chunk)
                         cb(transferred, task.total_size)
-            os.replace(part_path, local_path)
+            got = os.path.getsize(part_path)
+            if got != task.total_size:
+                raise IOError(f"size mismatch after resume ({got} of {task.total_size} bytes) - socket closed?")
         else:
             try:
                 sftp.get(remote_path, part_path, callback=cb)
-                os.replace(part_path, local_path)
             except BaseException:
                 if task.cancel_requested:
                     try:
@@ -432,6 +468,12 @@ class TransferWorker(QObject):
                     except OSError:
                         pass
                 raise
+        if remote_mtime:
+            try:
+                os.utime(part_path, (time.time(), remote_mtime))
+            except OSError:
+                pass
+        os.replace(part_path, local_path)
 
     def _expand_directory_safe(self, task_type: str, src: str, dst: str):
         try:
@@ -511,5 +553,4 @@ class TransferWorker(QObject):
 
 
 def _fmt_size(n: int) -> str:
-    from filecan.utils.formatters import format_size
     return format_size(n)

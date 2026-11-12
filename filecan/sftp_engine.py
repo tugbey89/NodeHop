@@ -3,12 +3,34 @@ import stat
 import time
 import socket
 import threading
+import shlex
 import subprocess
 from typing import List, Dict, Optional, Callable, Tuple, Any
 from pathlib import Path
 
 import paramiko
 from filecan.utils.formatters import format_permissions
+
+def replace_remote_file(sftp: paramiko.SFTPClient, src: str, dst: str):
+    """Moves ``src`` over ``dst`` on the server, replacing it atomically when possible.
+
+    SFTP v3 rename fails if the target exists; OpenSSH's posix-rename extension does not."""
+    try:
+        sftp.posix_rename(src, dst)
+        return
+    except IOError:
+        pass
+    try:
+        sftp.rename(src, dst)
+        return
+    except IOError:
+        pass
+    try:
+        sftp.remove(dst)
+    except IOError:
+        pass
+    sftp.rename(src, dst)
+
 
 def load_private_key(key_path: str, password: Optional[str] = None) -> Optional[paramiko.PKey]:
     """Attempts to load a private key using supported key types (Ed25519, RSA, ECDSA)."""
@@ -119,7 +141,11 @@ class SftpConnection:
                 if target_auth == "key" and target_key and os.path.exists(target_key):
                     target_pkey = load_private_key(target_key, target_passphrase or target_pass)
 
-                if target_pkey:
+                if not target_pkey and target_auth == "key":
+                    target_pkey = self._agent_auth(self.target_transport, target_user)
+                if target_pkey is True:
+                    pass  # authenticated with an SSH agent key
+                elif target_pkey:
                     self.target_transport.auth_publickey(target_user, target_pkey)
                 elif target_pass:
                     self.target_transport.auth_password(target_user, target_pass)
@@ -145,7 +171,9 @@ class SftpConnection:
                 if target_auth == "key" and target_key and os.path.exists(target_key):
                     target_pkey = load_private_key(target_key, target_passphrase or target_pass)
 
-                use_keys = bool(target_pkey) and (target_auth == "key")
+                # Key auth without a loadable key file: let paramiko try the SSH agent and
+                # ~/.ssh/id_* (before, nothing was tried and the login always failed).
+                use_keys = target_auth == "key" and not target_pkey
                 self.ssh_client.connect(
                     hostname=target_host,
                     port=target_port,
@@ -198,6 +226,24 @@ class SftpConnection:
         except Exception as e:
             self.close()
             return False, f"Connection error: {str(e) or e.__class__.__name__}"
+
+    @staticmethod
+    def _agent_auth(transport: paramiko.Transport, user: str):
+        """Tries the keys of a running SSH agent. Returns True when one was accepted."""
+        try:
+            keys = paramiko.Agent().get_keys()
+        except Exception:
+            return None
+        for key in keys:
+            try:
+                transport.auth_publickey(user, key)
+                if transport.is_authenticated():
+                    return True
+            except paramiko.AuthenticationException:
+                continue
+            except Exception:
+                break
+        return None
 
     def _detach(self) -> list:
         """Marks the connection closed and hands back everything that still has to be closed."""
@@ -322,6 +368,10 @@ class SftpConnection:
         Lists files and directories in remote_path.
         Returns list of dicts with file metadata.
         """
+        return self.list_dir_resolved(remote_path, show_hidden)[1]
+
+    def list_dir_resolved(self, remote_path: str, show_hidden: bool = False) -> Tuple[str, List[Dict[str, Any]]]:
+        """Like list_dir(), but also returns the normalized (absolute, resolved) folder path."""
         with self._lock:
             sftp = self.sftp  # close() may clear the attribute meanwhile
             if not self.is_connected or not sftp:
@@ -373,7 +423,7 @@ class SftpConnection:
             # Sort alphabetically (folders first)
             folders.sort(key=lambda x: x["name"].lower())
             files.sort(key=lambda x: x["name"].lower())
-            return folders + files
+            return normalized, folders + files
 
     def mkdir(self, remote_path: str):
         """Creates remote directory."""
@@ -402,6 +452,56 @@ class SftpConnection:
                 else:
                     self.sftp.remove(child_path)
             self.sftp.rmdir(remote_path)
+
+    def remove_tree(self, remote_path: str):
+        """Deletes a remote folder with everything in it.
+
+        One ``rm -rf`` on the server instead of one SFTP request per file (thousands of round
+        trips over a jump host). Servers without a shell (SFTP-only) fall back to deleting
+        over SFTP on a separate session, so browsing is not blocked while it runs."""
+        path = remote_path.rstrip("/")
+        if not path or path in ("/", "/.", "/.."):
+            raise RuntimeError(f"Refusing to delete '{remote_path}'.")
+        try:
+            code, _out, err = self.exec_command(f"rm -rf -- {shlex.quote(path)}", timeout=3600)
+        except TimeoutError:
+            raise
+        except Exception:
+            code, err = None, ""
+        if code == 0:
+            try:
+                with self._lock:
+                    if self.sftp is not None:
+                        self.sftp.lstat(path)
+                # still there (a restricted shell that ignores commands): delete over SFTP
+            except IOError:
+                return  # gone, as expected
+            except Exception:
+                return
+        sftp = self.acquire_sftp()
+        if sftp is None:
+            if code is not None and err.strip():
+                raise RuntimeError(err.strip())
+            self.remove_dir_recursive(path)
+            return
+        broken = False
+        try:
+            self._remove_tree_sftp(sftp, path)
+        except Exception:
+            broken = not self.check_alive()
+            raise
+        finally:
+            self.release_sftp(sftp, broken=broken)
+
+    @classmethod
+    def _remove_tree_sftp(cls, sftp: paramiko.SFTPClient, path: str):
+        for item in sftp.listdir_attr(path):
+            child = path.rstrip("/") + "/" + item.filename
+            if stat.S_ISDIR(item.st_mode) and not stat.S_ISLNK(item.st_mode):
+                cls._remove_tree_sftp(sftp, child)
+            else:
+                sftp.remove(child)
+        sftp.rmdir(path)
 
     def rename(self, old_path: str, new_path: str):
         """Renames remote file or folder."""

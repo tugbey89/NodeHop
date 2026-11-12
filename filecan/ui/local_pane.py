@@ -4,7 +4,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PyQt6.QtCore import QFileSystemWatcher, QMimeData, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QFile, QFileSystemWatcher, QMimeData, QTimer, QUrl, pyqtSignal
 from PyQt6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox
 
 from filecan.ui import theme
@@ -466,22 +466,29 @@ class LocalPane(BrowserPane):
 
     def delete_entries(self, entries: List[Dict[str, Any]]):
         names = ", ".join(e["name"] for e in entries[:3]) + ("…" if len(entries) > 3 else "")
-        reply = QMessageBox.question(
-            self, "Delete",
-            f"Permanently delete {len(entries)} item(s) from this computer?\n\n{names}",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if reply != QMessageBox.StandardButton.Yes:
+        box = QMessageBox(QMessageBox.Icon.Question, "Delete",
+                          f"Delete {len(entries)} item(s) from this computer?\n\n{names}", parent=self)
+        btn_trash = box.addButton("Move to Trash", QMessageBox.ButtonRole.AcceptRole)
+        btn_perm = box.addButton("Delete permanently", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(btn_trash)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked not in (btn_trash, btn_perm):
             return
+        to_trash = clicked is btn_trash
         paths = [e["path"] for e in entries]
-        self.set_busy(f"Deleting {len(paths)} item(s)…")
+        self.set_busy(f"{'Moving' if to_trash else 'Deleting'} {len(paths)} item(s)…")
 
         def work():
             errors = []
             for p in paths:
                 try:
-                    if os.path.isdir(p) and not os.path.islink(p):
+                    if to_trash:
+                        ok, _where = QFile.moveToTrash(p)
+                        if not ok:
+                            raise OSError("could not move it to the Trash (try 'Delete permanently')")
+                    elif os.path.isdir(p) and not os.path.islink(p):
                         shutil.rmtree(p)
                     else:
                         os.remove(p)

@@ -74,7 +74,7 @@ class RemotePane(BrowserPane):
             self._request_id += 1  # drop any in-flight listing
             self.subtitle_label.setText("not connected")
             self.path_edit.setText("")
-            self.table.set_entries([], None, self.build_row)
+            self.table.set_entries([], None)
             self.footer_label.setText("")
             self.set_busy("")
             self.show_empty("Not connected\n\nOpen Sites (Ctrl+S) or use the quick connect bar above.")
@@ -97,9 +97,8 @@ class RemotePane(BrowserPane):
 
         def work():
             home = self.conn.get_home_dir() if need_home else None
-            with self.conn._lock:
-                real = self.conn.sftp.normalize(path) if self.conn.sftp else path
-            return real, self.conn.list_dir(real, show_hidden=self.show_hidden), home
+            real, items = self.conn.list_dir_resolved(path, show_hidden=self.show_hidden)
+            return real, items, home
 
         def done(res):
             if req != self._request_id:
@@ -376,7 +375,15 @@ class RemotePane(BrowserPane):
         if not selected or not self.conn.is_connected:
             return
         default_name = selected[0]["name"] if len(selected) == 1 else "archive"
-        default_name = os.path.splitext(default_name)[0]
+        if not (len(selected) == 1 and selected[0].get("is_dir")):
+            # 'data.tar.gz' -> 'data', 'run.log' -> 'run' (a folder name is kept as it is)
+            lower = default_name.lower()
+            for arc_ext in (".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".tbz2", ".txz", ".tar", ".zip"):
+                if lower.endswith(arc_ext):
+                    default_name = default_name[:-len(arc_ext)]
+                    break
+            else:
+                default_name = os.path.splitext(default_name)[0] or default_name
 
         if fmt == "tar.gz":
             ext = ".tar.gz"
@@ -409,10 +416,11 @@ class RemotePane(BrowserPane):
         if tar_flag:
             cmd = f"cd {shlex.quote(self.current_path)} && tar {tar_flag} {shlex.quote(archive_name)} {item_names}"
         else:
-            cmd = f"cd {shlex.quote(self.current_path)} && zip -r {shlex.quote(archive_name)} {item_names}"
+            cmd = f"cd {shlex.quote(self.current_path)} && zip -qr {shlex.quote(archive_name)} {item_names}"
 
         def work():
-            code, out, err = self.conn.exec_command(cmd, timeout=300)
+            # big result folders on a cluster take a while: 5 minutes used to abort them
+            code, out, err = self.conn.exec_command(cmd, timeout=6 * 3600)
             if code != 0:
                 raise RuntimeError(err.strip() or out.strip() or f"Command exited with code {code}")
             return out.strip()
@@ -435,12 +443,12 @@ class RemotePane(BrowserPane):
 
         lower = name.lower()
         if lower.endswith(".zip"):
-            cmd = f"cd {shlex.quote(self.current_path)} && unzip -o {shlex.quote(archive_path)}"
+            cmd = f"cd {shlex.quote(self.current_path)} && unzip -oq {shlex.quote(archive_path)}"
         else:
             cmd = f"cd {shlex.quote(self.current_path)} && tar -xf {shlex.quote(archive_path)}"
 
         def work():
-            code, out, err = self.conn.exec_command(cmd, timeout=300)
+            code, out, err = self.conn.exec_command(cmd, timeout=6 * 3600)
             if code != 0:
                 raise RuntimeError(err.strip() or out.strip() or f"Command exited with code {code}")
             return out.strip()
@@ -479,14 +487,20 @@ class RemotePane(BrowserPane):
         script_lines = [
             "#!/bin/bash",
             "# NodeHop SSH Terminal Launcher",
-            "trap 'rm -f \"$0\"' EXIT",
         ]
+        cleanup = ['"$0"']
 
         proxy_clause = ""
         if use_jump and jump_host:
             jump_target = f"{jump_user}@{jump_host}" if jump_user else jump_host
             if jump_pass and has_sshpass and jump_auth_type == "password":
-                proxy_cmd = f"sshpass -p {shlex.quote(jump_pass)} ssh -W %h:%p -p {jump_port} -o StrictHostKeyChecking=accept-new {jump_target}"
+                # Read from a private temp file: "sshpass -p" would show the password in `ps`
+                pfd, pass_file = tempfile.mkstemp(prefix="nodehop_jp_")
+                with os.fdopen(pfd, "w") as pf:
+                    pf.write(jump_pass)
+                cleanup.append(shlex.quote(pass_file))
+                proxy_cmd = (f"sshpass -f {shlex.quote(pass_file)} ssh -W %h:%p -p {jump_port} "
+                             f"-o StrictHostKeyChecking=accept-new {jump_target}")
             else:
                 key_arg = f"-i {shlex.quote(jump_key_path)}" if jump_key_path else ""
                 proxy_cmd = f"ssh -W %h:%p -p {jump_port} {key_arg} -o StrictHostKeyChecking=accept-new {jump_target}"
@@ -502,7 +516,9 @@ class RemotePane(BrowserPane):
 
         ssh_parts.append(target)
         start_dir = path or self.current_path
-        ssh_parts.append(shlex.quote(f"cd {shlex.quote(start_dir)} && exec bash -l"))
+        # the user's own login shell on the server (zsh / tcsh users too); sshd always sets
+        # $SHELL, and plain "$SHELL" (no ${:-}) also parses in csh-family shells
+        ssh_parts.append(shlex.quote(f"cd {shlex.quote(start_dir)} && exec $SHELL -l"))
 
         ssh_full_line = " ".join(ssh_parts)
 
@@ -518,6 +534,7 @@ class RemotePane(BrowserPane):
         script_lines.append("    read -p 'Press Enter to exit...' _")
         script_lines.append("fi")
 
+        script_lines.insert(2, f"trap 'rm -f {' '.join(cleanup)}' EXIT")
         script_content = "\n".join(script_lines) + "\n"
 
         fd, script_path = tempfile.mkstemp(prefix="nodehop_ssh_", suffix=".sh")
@@ -615,7 +632,7 @@ class RemotePane(BrowserPane):
             for e in items:
                 try:
                     if e["is_dir"] and not e.get("is_link"):
-                        self.conn.remove_dir_recursive(e["path"])
+                        self.conn.remove_tree(e["path"])
                     else:
                         self.conn.remove_file(e["path"])  # symlinks are unlinked, never followed
                 except Exception as ex:  # noqa: BLE001
