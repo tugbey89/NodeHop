@@ -4,7 +4,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PyQt6.QtCore import QFileSystemWatcher, QMimeData, QTimer, pyqtSignal
+from PyQt6.QtCore import QFileSystemWatcher, QMimeData, QTimer, QUrl, pyqtSignal
 from PyQt6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox
 
 from filecan.ui import theme
@@ -12,7 +12,8 @@ from filecan.ui.async_utils import run_async
 from filecan.ui.file_editor_dialog import FileEditorDialog
 from filecan.ui.quick_look_dialog import ImagePreviewDialog, DataTableDialog
 from filecan.ui.file_table import (
-    MIME_LOCAL, MIME_REMOTE, BrowserPane, decode_entries, make_icon_button, paths_to_urls
+    MIME_GNOME_COPIED, MIME_LOCAL, MIME_REMOTE, MIME_REMOTE_ORIGIN, BrowserPane, decode_entries,
+    make_icon_button, paths_to_urls, urls_to_paths
 )
 from filecan.utils.formatters import get_open_file_manager_dirs
 
@@ -43,6 +44,46 @@ def _scan_local_dir(path: str, show_hidden: bool) -> List[Dict[str, Any]]:
     return entries
 
 
+def unique_copy_name(name: str, taken) -> str:
+    """'report.pdf' -> 'report (copy).pdf', then 'report (copy 2).pdf', ... until not in ``taken``."""
+    if name not in taken:
+        return name
+    stem, ext = os.path.splitext(name)
+    if stem.startswith(".") and not ext:  # dotfiles such as '.bashrc'
+        stem, ext = name, ""
+    n = 1
+    while True:
+        cand = f"{stem} (copy){ext}" if n == 1 else f"{stem} (copy {n}){ext}"
+        if cand not in taken:
+            return cand
+        n += 1
+
+
+def _copy_local_items(paths: List[str], dest_dir: str) -> List[str]:
+    """Copy files/folders into ``dest_dir``; returns error lines. Never overwrites."""
+    errors = []
+    dest_real = os.path.realpath(dest_dir)
+    for src in paths:
+        name = os.path.basename(src.rstrip("/")) or src
+        try:
+            is_dir = os.path.isdir(src) and not os.path.islink(src)
+            if is_dir:
+                src_real = os.path.realpath(src)
+                if dest_real == src_real or dest_real.startswith(src_real + os.sep):
+                    errors.append(f"{name}: cannot copy a folder into itself")
+                    continue
+            target = os.path.join(dest_dir, unique_copy_name(name, set(os.listdir(dest_dir))))
+            if is_dir:
+                shutil.copytree(src, target, symlinks=True)
+            elif os.path.islink(src):
+                os.symlink(os.readlink(src), target)
+            else:
+                shutil.copy2(src, target)
+        except (OSError, shutil.Error) as e:
+            errors.append(f"{name}: {e}")
+    return errors
+
+
 class LocalPane(BrowserPane):
     """Local filesystem browser with in-place editing and desktop folder syncing."""
     upload_requested = pyqtSignal(list, str)  # list of local paths, target remote dir
@@ -52,12 +93,15 @@ class LocalPane(BrowserPane):
         super().__init__("This computer", "laptop", accept_formats=[MIME_REMOTE], own_format=MIME_LOCAL,
                          parent=parent)
         self.remote_connected = False
+        self.remote_pane = None  # this tab's RemotePane (set by Session); used for pasting remote files
+        self.btn_open_fm = make_icon_button("external", "Open this folder in your file manager",
+                                            lambda: self.open_in_file_manager())
         self.btn_sync = make_icon_button("compass", "Jump to folder open in your file manager (Ctrl+L)",
                                          self.sync_with_open_folder)
         self.btn_new_folder = make_icon_button("folder-plus", "New folder (Ctrl+Shift+N)", self.create_folder)
         self.btn_upload = make_icon_button("upload", "Upload selected to the remote folder", self._upload_selected)
         self.btn_upload.setProperty("iconColor", "accent")
-        for b in (self.btn_upload, self.btn_new_folder, self.btn_sync):
+        for b in (self.btn_upload, self.btn_new_folder, self.btn_open_fm, self.btn_sync):
             self.actions_layout.addWidget(b)
         self._on_theme_changed(theme.current())
         self.set_remote_connected(False)
@@ -159,6 +203,9 @@ class LocalPane(BrowserPane):
     def go_home(self):
         self.navigate_to(str(Path.home()))
 
+    def home_path(self) -> Optional[str]:
+        return str(Path.home())
+
     def on_file_activated(self, entry: Dict[str, Any]):
         if self.remote_connected:
             self.upload_requested.emit([entry["path"]], "")
@@ -171,6 +218,70 @@ class LocalPane(BrowserPane):
         md.setUrls(paths_to_urls([e["path"] for e in entries]))
         md.setData(MIME_LOCAL, b"1")
         return md
+
+    # ----------------------------------------------------------- clipboard
+    def make_clipboard_payload(self, entries: List[Dict[str, Any]]) -> QMimeData:
+        paths = [e["path"] for e in entries]
+        md = QMimeData()
+        urls = paths_to_urls(paths)
+        md.setUrls(urls)  # text/uri-list: Dolphin, Thunar, the Remote pane
+        md.setData(MIME_GNOME_COPIED, ("copy\n" + "\n".join(u.toString(QUrl.ComponentFormattingOption.FullyEncoded)
+                                                             for u in urls)).encode("utf-8"))
+        md.setText("\n".join(paths))
+        md.setData(MIME_LOCAL, b"1")
+        return md
+
+    def can_paste(self, md: Optional[QMimeData]) -> bool:
+        if md is None:
+            return False
+        return md.hasFormat(MIME_REMOTE) or bool(urls_to_paths(md))
+
+    def paste_clipboard(self):
+        md = QApplication.clipboard().mimeData()
+        if md is None:
+            return
+        dest = self.current_path
+        if md.hasFormat(MIME_REMOTE):
+            entries = decode_entries(md.data(MIME_REMOTE))
+            rp = self.remote_pane
+            if not entries:
+                return
+            if rp is None or not rp.conn.is_connected:
+                self.status_message_requested.emit("Connect to the server the files were copied from to paste them.")
+                return
+            origin = bytes(md.data(MIME_REMOTE_ORIGIN)).decode("utf-8", "replace")
+            if origin and origin != rp.origin_id():
+                self.status_message_requested.emit(
+                    "Those files were copied on another server. Paste them in that server's tab.")
+                return
+            self.download_drop_requested.emit(entries, dest)
+            return
+        paths = urls_to_paths(md)
+        if not paths:
+            self.status_message_requested.emit("Nothing to paste: copy files or folders first (Ctrl+C).")
+            return
+        if not os.access(dest, os.W_OK):
+            QMessageBox.warning(self, "Paste", f"This folder is not writable:\n{dest}")
+            return
+        self.set_busy(f"Copying {len(paths)} item(s)…")
+        first = os.path.basename(paths[0].rstrip("/"))
+
+        def done(errors):
+            self.set_busy("")
+            if self.current_path == dest and os.path.dirname(paths[0].rstrip("/")) != dest:
+                self._reveal_name = first
+            self.refresh()
+            if errors:
+                QMessageBox.warning(self, "Paste", "Some items could not be copied:\n\n" + "\n".join(errors[:10]))
+            else:
+                self.status_message_requested.emit(f"Pasted {len(paths)} item(s) into {dest}")
+
+        def failed(msg):
+            self.set_busy("")
+            self.refresh()
+            QMessageBox.warning(self, "Paste", msg)
+
+        run_async(_copy_local_items, paths, dest, on_result=done, on_error=failed, owner=self)
 
     def _on_files_dropped(self, md: QMimeData, target: str):
         entries = decode_entries(md.data(MIME_REMOTE))
@@ -190,13 +301,25 @@ class LocalPane(BrowserPane):
                     self.add_menu_action(menu, "Edit", "edit", lambda: self.open_file_editor(e["path"]), "F4")
                 self.add_menu_action(menu, "Open with default app", "external", lambda: self._open_file(e["path"]))
                 self.add_menu_action(menu, "Rename", "rename", lambda: self.rename_entry(e), "F2")
+            if len(selected) == 1 and selected[0]["is_dir"]:
+                d = selected[0]["path"]
+                self.add_menu_action(menu, "Open in file manager", "external", lambda: self.open_in_file_manager(d))
+            else:
+                self.add_menu_action(menu, "Show in file manager", "external",
+                                     lambda: self.open_in_file_manager(select=[x["path"] for x in selected]))
+            menu.addSeparator()
+            self.add_clipboard_actions(menu, selected)
             self.add_menu_action(menu, "Copy path", "copy",
                                  lambda: QApplication.clipboard().setText("\n".join(x["path"] for x in selected)))
             menu.addSeparator()
             self.add_menu_action(menu, "Delete", "trash", lambda: self.delete_entries(selected), "Delete",
                                  danger=True)
             menu.addSeparator()
+        if not selected:
+            self.add_clipboard_actions(menu, selected)
+            menu.addSeparator()
         self.add_menu_action(menu, "New folder", "folder-plus", self.create_folder, "Ctrl+Shift+N")
+        self.add_menu_action(menu, "Open this folder in file manager", "external", lambda: self.open_in_file_manager())
         self.add_menu_action(menu, "Open terminal here", "terminal", self._open_terminal_here)
         self.add_menu_action(menu, "Jump to file manager folder", "compass", self.sync_with_open_folder, "Ctrl+L")
         self.add_menu_action(menu, "Refresh", "refresh", self.refresh, "F5")
@@ -249,6 +372,39 @@ class LocalPane(BrowserPane):
 
         run_async(get_open_file_manager_dirs, on_result=done,
                   on_error=lambda m: (self.set_busy(""), self.status_message_requested.emit(m)), owner=self)
+
+    def open_in_file_manager(self, folder: Optional[str] = None, select: Optional[List[str]] = None):
+        """Open ``folder`` (default: the current one) in the desktop file manager. With ``select``,
+        open their folder with those items highlighted (FileManager1 D-Bus API; Nautilus, Nemo,
+        Dolphin, Caja, Thunar...), falling back to just opening the folder."""
+        if select:
+            fallback = os.path.dirname(select[0].rstrip("/")) or self.current_path
+        else:
+            fallback = folder or self.current_path
+
+        def xdg_open():
+            subprocess.Popen(["xdg-open", fallback], start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def work():
+            if select and shutil.which("gdbus"):
+                uris = ", ".join('"%s"' % QUrl.fromLocalFile(p).toString(QUrl.ComponentFormattingOption.FullyEncoded)
+                                 for p in select)
+                try:
+                    r = subprocess.run(
+                        ["gdbus", "call", "--session", "--dest", "org.freedesktop.FileManager1",
+                         "--object-path", "/org/freedesktop/FileManager1",
+                         "--method", "org.freedesktop.FileManager1.ShowItems", f"[{uris}]", ""],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
+                    if r.returncode == 0:
+                        return
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            xdg_open()
+
+        run_async(work, on_error=lambda m: self.status_message_requested.emit(f"Could not open the file manager: {m}"),
+                  owner=self)
+        self.status_message_requested.emit(f"Opening in file manager: {fallback}")
 
     def _open_terminal_here(self):
         for term_cmd in (

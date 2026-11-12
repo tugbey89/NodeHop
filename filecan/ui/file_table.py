@@ -17,10 +17,13 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import QMimeDatabase
 
 from filecan.ui import icons, theme
+from filecan.ui.path_bar import PathBar
 from filecan.utils.formatters import format_size, format_time
 
 MIME_REMOTE = "application/x-nodehop-remote"
 MIME_LOCAL = "application/x-nodehop-local"
+MIME_REMOTE_ORIGIN = "application/x-nodehop-remote-origin"  # which server copied remote entries
+MIME_GNOME_COPIED = "x-special/gnome-copied-files"  # what Nautilus, Nemo and Caja paste from
 
 ENTRY_ROLE = Qt.ItemDataRole.UserRole
 
@@ -177,6 +180,8 @@ class _PinnedRowHeader(QHeaderView):
 class FileTable(QTableWidget):
     """File list with folders-first sorting, '..' pinned on top and drag & drop."""
     activated_entry = pyqtSignal(dict)  # double-click / Enter
+    copy_requested = pyqtSignal()  # Ctrl+C
+    paste_requested = pyqtSignal()  # Ctrl+V
     files_dropped = pyqtSignal(object, str)  # QMimeData, target dir ('' = current dir)
 
     def __init__(self, columns: List[str], accept_formats: List[str], own_format: str, parent=None):
@@ -385,6 +390,14 @@ class FileTable(QTableWidget):
             self.activated_entry.emit(e)
 
     def keyPressEvent(self, event):
+        # Handled here rather than with QShortcut: QAbstractItemView claims Ctrl+C itself
+        # (it would copy the cell text).
+        if event.matches(QKeySequence.StandardKey.Copy):
+            self.copy_requested.emit()
+            return
+        if event.matches(QKeySequence.StandardKey.Paste):
+            self.paste_requested.emit()
+            return
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             e = self.entry_at_row(self.currentRow())
             if e:
@@ -454,6 +467,7 @@ class BrowserPane(QFrame):
     path_changed = pyqtSignal(str)
 
     COLUMNS = ["Name", "Size", "Type", "Modified"]
+    POSIX_PATHS = False  # remote panes always use '/' paths
 
     def __init__(self, title: str, icon_name: str, accept_formats: List[str], own_format: str, parent=None):
         super().__init__(parent)
@@ -512,7 +526,11 @@ class BrowserPane(QFrame):
         self.btn_refresh = make_icon_button("refresh", "Refresh (F5)", self.refresh)
         pathrow.addWidget(self.btn_up)
         pathrow.addWidget(self.btn_home)
-        pathrow.addWidget(self.path_edit, 1)
+        self.path_bar = PathBar(self.path_edit, posix=self.POSIX_PATHS, home_fn=self.home_path,
+                                accepts_drop=lambda md: self.table._accepts(md))
+        self.path_bar.navigate_requested.connect(self._on_crumb_clicked)
+        self.path_bar.files_dropped.connect(lambda md, folder: self._on_files_dropped(md, folder))
+        pathrow.addWidget(self.path_bar, 1)
         pathrow.addWidget(self.btn_bookmark)
         pathrow.addWidget(self.btn_refresh)
         self.path_row = pathrow
@@ -543,6 +561,8 @@ class BrowserPane(QFrame):
         self.table.itemSelectionChanged.connect(self._update_footer)
         self.table.files_dropped.connect(self._on_files_dropped)
         self.table.drag_payload_fn = self._make_drag_payload
+        self.table.copy_requested.connect(self.copy_selected)
+        self.table.paste_requested.connect(self.paste_clipboard)
 
         self.empty_widget = QWidget()
         el = QVBoxLayout(self.empty_widget)
@@ -584,6 +604,7 @@ class BrowserPane(QFrame):
         self._shortcut("Space", self._on_space_pressed, self.table)
         self._shortcut("Ctrl+B", self._show_bookmarks_menu)
         self._shortcut("Ctrl+F", self._toggle_filter_bar)
+        self._shortcut("Ctrl+Shift+L", self.path_bar.start_edit)
         self._shortcut("Escape", self._hide_filter_bar, self.filter_edit)
 
         theme.manager.changed.connect(self._on_theme_changed)
@@ -808,6 +829,16 @@ class BrowserPane(QFrame):
                 return True
         return False
 
+    def home_path(self) -> Optional[str]:
+        """Folder shown as "Home" in the breadcrumb bar (None: show the path from the root)."""
+        return None
+
+    def _on_crumb_clicked(self, path: str):
+        if path != self.current_path:
+            self.navigate_to(path)
+        else:
+            self.refresh()
+
     def _on_path_entered(self):
         p = self.path_edit.text().strip()
         if p:
@@ -836,6 +867,31 @@ class BrowserPane(QFrame):
             act.setShortcutVisibleInContextMenu(True)
         act.triggered.connect(fn)
         return act
+
+    # ----------------------------------------------------------- clipboard
+    def copy_selected(self):
+        sel = self.table.selected_entries()
+        if not sel:
+            self.status_message_requested.emit("Select files or folders to copy.")
+            return
+        QApplication.clipboard().setMimeData(self.make_clipboard_payload(sel))
+        what = sel[0]["name"] if len(sel) == 1 else f"{len(sel)} items"
+        self.status_message_requested.emit(f"Copied {what}. Press Ctrl+V in a folder to paste.")
+
+    def add_clipboard_actions(self, menu: QMenu, selected: List[Dict[str, Any]]):
+        if selected:
+            self.add_menu_action(menu, "Copy", "copy", self.copy_selected, "Ctrl+C")
+        act = self.add_menu_action(menu, "Paste", "import", self.paste_clipboard, "Ctrl+V")
+        act.setEnabled(self.can_paste(QApplication.clipboard().mimeData()))
+
+    def make_clipboard_payload(self, entries: List[Dict[str, Any]]) -> QMimeData:
+        return self._make_drag_payload(entries)
+
+    def can_paste(self, md: Optional[QMimeData]) -> bool:
+        return False
+
+    def paste_clipboard(self):
+        pass
 
     def _delete_selected(self):
         sel = self.table.selected_entries()
@@ -909,7 +965,12 @@ def decode_entries(data: bytes) -> List[Dict[str, Any]]:
 
 
 def urls_to_paths(md: QMimeData) -> List[str]:
-    return [u.toLocalFile() for u in md.urls() if u.isLocalFile() and u.toLocalFile()]
+    paths = [u.toLocalFile() for u in md.urls() if u.isLocalFile() and u.toLocalFile()]
+    if not paths and md.hasFormat(MIME_GNOME_COPIED):
+        # "copy\nfile:///a\nfile:///b" (some file managers put no text/uri-list next to it)
+        lines = bytes(md.data(MIME_GNOME_COPIED)).decode("utf-8", "replace").splitlines()[1:]
+        paths = [QUrl(l).toLocalFile() for l in lines if l.startswith("file://")]
+    return [p for p in paths if p]
 
 
 def paths_to_urls(paths: List[str]) -> List[QUrl]:

@@ -34,6 +34,7 @@ class Session:
         self.remote_pane = RemotePane(self.conn)
         self.remote_pane.show_hidden = show_hidden
         self.remote_pane.set_auto_refresh(auto_refresh)
+        self.local_pane.remote_pane = self.remote_pane  # Ctrl+V of copied remote files downloads them
         self.transfer_widget = TransferWidget(self.worker, self.conn)
         if self.transfer_widget.terminal_widget is not None:
             # the terminal follows this tab's Remote pane, not whichever tab is on screen

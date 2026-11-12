@@ -16,8 +16,10 @@ from filecan.ui.quick_look_dialog import ImagePreviewDialog, DataTableDialog
 from filecan.ui.live_log_dialog import LiveLogDialog
 from filecan.ui.file_table import (
     AUTO_REFRESH_MS,
-    MIME_LOCAL, MIME_REMOTE, BrowserPane, encode_entries, make_icon_button, urls_to_paths
+    MIME_LOCAL, MIME_REMOTE, MIME_REMOTE_ORIGIN, BrowserPane, decode_entries, encode_entries,
+    make_icon_button, urls_to_paths
 )
+from filecan.ui.local_pane import unique_copy_name
 
 
 def _is_archive(filename: str) -> bool:
@@ -35,6 +37,7 @@ class RemotePane(BrowserPane):
     connection_problem = pyqtSignal(str)
 
     COLUMNS = ["Name", "Size", "Permissions", "Modified"]
+    POSIX_PATHS = True
 
     def __init__(self, sftp_connection, parent=None):
         super().__init__("Remote", "server", accept_formats=[MIME_LOCAL, "text/uri-list"], own_format=MIME_REMOTE,
@@ -44,6 +47,7 @@ class RemotePane(BrowserPane):
         self.bookmark_kind = "remote"
         self._request_id = 0
         self._sync_busy = False
+        self._remote_home: Optional[str] = None  # shown as "Home" in the breadcrumb bar
 
         self.btn_terminal_sync = make_icon_button("compass", "Jump to your SSH terminal's folder (Ctrl+G)",
                                                   self.sync_with_terminal_path)
@@ -66,6 +70,7 @@ class RemotePane(BrowserPane):
         if is_connected:
             self.subtitle_label.setText(host_label)
         else:
+            self._remote_home = None
             self._request_id += 1  # drop any in-flight listing
             self.subtitle_label.setText("not connected")
             self.path_edit.setText("")
@@ -88,15 +93,20 @@ class RemotePane(BrowserPane):
         self.set_busy("Loading…")
         self.path_edit.setEnabled(False)
 
+        need_home = self._remote_home is None
+
         def work():
+            home = self.conn.get_home_dir() if need_home else None
             with self.conn._lock:
                 real = self.conn.sftp.normalize(path) if self.conn.sftp else path
-            return real, self.conn.list_dir(real, show_hidden=self.show_hidden)
+            return real, self.conn.list_dir(real, show_hidden=self.show_hidden), home
 
         def done(res):
             if req != self._request_id:
                 return  # a newer navigation superseded this one
-            real, items = res
+            real, items, home = res
+            if home and self._remote_home is None:
+                self._remote_home = home
             self.set_busy("")
             self.path_edit.setEnabled(True)
             changed = real != self.current_path
@@ -162,6 +172,9 @@ class RemotePane(BrowserPane):
             return
         run_async(self.conn.get_home_dir, on_result=self.navigate_to, owner=self)
 
+    def home_path(self) -> Optional[str]:
+        return self._remote_home
+
     def go_up(self):
         if not self.conn.is_connected or self.current_path in ("/", ""):
             return
@@ -220,6 +233,77 @@ class RemotePane(BrowserPane):
         md.setData(MIME_REMOTE, encode_entries(entries))
         return md
 
+    # ----------------------------------------------------------- clipboard
+    def origin_id(self) -> str:
+        """Identifies the server, so remote files copied in one tab are not pasted via another."""
+        site = self.conn.current_site_info or {}
+        return f"{site.get('username', '')}@{site.get('host', '')}:{site.get('port', 22) or 22}"
+
+    def make_clipboard_payload(self, entries: List[Dict[str, Any]]) -> QMimeData:
+        md = QMimeData()
+        md.setData(MIME_REMOTE, encode_entries(entries))
+        md.setData(MIME_REMOTE_ORIGIN, self.origin_id().encode("utf-8"))
+        md.setText("\n".join(e["path"] for e in entries))  # pasting into a text editor gives the paths
+        return md
+
+    def can_paste(self, md: Optional[QMimeData]) -> bool:
+        if md is None or not self.conn.is_connected:
+            return False
+        return md.hasFormat(MIME_REMOTE) or bool(urls_to_paths(md))
+
+    def paste_clipboard(self):
+        if not self.conn.is_connected:
+            self.status_message_requested.emit("Connect to a server before pasting.")
+            return
+        md = QApplication.clipboard().mimeData()
+        if md is None:
+            return
+        dest = self.current_path
+        if md.hasFormat(MIME_REMOTE):
+            entries = decode_entries(md.data(MIME_REMOTE))
+            if not entries:
+                return
+            origin = bytes(md.data(MIME_REMOTE_ORIGIN)).decode("utf-8", "replace")
+            if origin and origin != self.origin_id():
+                self.status_message_requested.emit(
+                    "Those files were copied on another server. Download them first, then paste here.")
+                return
+            self._paste_remote_copy(entries, dest)
+            return
+        paths = urls_to_paths(md)
+        if paths:
+            self.upload_drop_requested.emit(paths, dest)
+        else:
+            self.status_message_requested.emit("Nothing to paste: copy files or folders first (Ctrl+C).")
+
+    def _paste_remote_copy(self, entries: List[Dict[str, Any]], dest: str):
+        """Copy on the server itself (cp -a): nothing goes through this computer."""
+        dest_norm = dest.rstrip("/") or "/"
+        taken = {e["name"] for e in self.table.entries}
+        jobs = []
+        for e in entries:
+            src = e["path"].rstrip("/") or "/"
+            if e.get("is_dir") and not e.get("is_link") and (dest_norm == src or dest_norm.startswith(src + "/")):
+                QMessageBox.warning(self, "Paste", f"Cannot copy the folder '{e['name']}' into itself.")
+                return
+            name = unique_copy_name(e["name"], taken)
+            taken.add(name)
+            jobs.append((src, posixpath.join(dest_norm, name), name))
+
+        def work():
+            errors = []
+            for src, target, name in jobs:
+                # -n: never overwrite, in case the name was taken since the last listing
+                cmd = f"cp -a -n -- {shlex.quote(src)} {shlex.quote(target)}"
+                code, out, err = self.conn.exec_command(cmd, timeout=3600)
+                if code != 0:
+                    errors.append(f"{name}: {err.strip() or out.strip() or f'exit code {code}'}")
+            if errors:
+                raise RuntimeError("Some items could not be copied:\n\n" + "\n".join(errors[:10]))
+
+        reveal = jobs[0][2] if len(jobs) == 1 else None
+        self._run_remote_op(f"Copying {len(jobs)} item(s) on the server…", work, "Paste", reveal=reveal)
+
     def _on_files_dropped(self, md: QMimeData, target: str):
         if not self.conn.is_connected:
             self.status_message_requested.emit("Connect to a server before uploading.")
@@ -251,11 +335,15 @@ class RemotePane(BrowserPane):
             self.add_menu_action(compress_menu, ".tar.bz2", "archive", lambda: self._compress_selected_remote("tar.bz2"))
             self.add_menu_action(compress_menu, ".tar.xz", "archive", lambda: self._compress_selected_remote("tar.xz"))
 
+            self.add_clipboard_actions(menu, selected)
             self.add_menu_action(menu, "Copy remote path", "copy",
                                  lambda: QApplication.clipboard().setText("\n".join(x["path"] for x in selected)))
             menu.addSeparator()
             self.add_menu_action(menu, "Delete", "trash", lambda: self.delete_entries(selected), "Delete",
                                  danger=True)
+            menu.addSeparator()
+        else:
+            self.add_clipboard_actions(menu, selected)
             menu.addSeparator()
         self.add_menu_action(menu, "New folder", "folder-plus", self.create_folder, "Ctrl+Shift+N")
         self.add_menu_action(menu, "Open SSH terminal here", "terminal", self.open_ssh_terminal_here)

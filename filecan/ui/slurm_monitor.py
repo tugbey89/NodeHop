@@ -1,5 +1,7 @@
+import json
 import os
 import re
+import time
 import shlex
 import shutil
 import subprocess
@@ -11,10 +13,46 @@ from PyQt6.QtWidgets import (
     QMessageBox, QAbstractItemView, QDialog, QTextEdit, QMenu
 )
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor
+from PyQt6.QtGui import QColor, QKeySequence, QShortcut
 
+from filecan.config import CONFIG_DIR, _atomic_write_json
 from filecan.ui import icons, theme
 from filecan.ui.async_utils import run_async
+
+# Jobs that left squeue stay listed until the user removes them (kept per server, across restarts)
+FINISHED_JOBS_FILE = CONFIG_DIR / "slurm_finished_jobs.json"
+# Last squeue seen per server (+ when), so jobs that ended while NodeHop was closed or
+# disconnected can be reported on the next connection
+ACTIVE_JOBS_FILE = CONFIG_DIR / "slurm_active_jobs.json"
+MAX_NOTIFIED_IDS = 1000
+# sacct states of a job that is not over yet
+UNFINISHED_STATES = {"PENDING", "RUNNING", "REQUEUED", "RESIZING", "SUSPENDED", "CONFIGURING",
+                     "COMPLETING", "STAGE_OUT", "SIGNALING", "REQUEUE_HOLD", "REQUEUE_FED", "STOPPED"}
+FINISHED_ROLE = Qt.ItemDataRole.UserRole + 1
+MAX_FINISHED_PER_SERVER = 500
+
+
+def _load_json_dict(path) -> Dict[str, Any]:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _load_finished_store() -> Dict[str, List[Dict[str, Any]]]:
+    return _load_json_dict(FINISHED_JOBS_FILE)
+
+
+def _state_level(state: str) -> str:
+    st = (state or "").upper()
+    if st in ("COMPLETED", "CD"):
+        return "success"
+    if st in ("FAILED", "F", "CANCELLED", "CA", "TIMEOUT", "TO", "OUT_OF_MEMORY", "OOM", "NODE_FAIL", "NF",
+              "BOOT_FAIL", "DEADLINE", "PREEMPTED"):
+        return "error"
+    return "info"
 
 class JobDetailsDialog(QDialog):
     """Shows raw scontrol show job output for a selected SLURM job."""
@@ -49,6 +87,10 @@ class SlurmJobMonitorWidget(QWidget):
     deliberately not cancellable from here (use scancel in the terminal).
     """
     notification_requested = pyqtSignal(str, str)  # title, message
+    # Jobs that ended while we were not connected: title, message, level ("success"/"error"/"info")
+    away_report_requested = pyqtSignal(str, str, str)
+    # One job finished while connected: title, message, level
+    job_finished_notification = pyqtSignal(str, str, str)
     open_folder_requested = pyqtSignal(str)  # remote path of a job's working directory
     open_terminal_requested = pyqtSignal(str)  # open the built-in SSH Terminal in that folder
     open_desktop_terminal_requested = pyqtSignal(str)  # open a desktop terminal in that folder
@@ -59,6 +101,12 @@ class SlurmJobMonitorWidget(QWidget):
         super().__init__(parent)
         self.conn = sftp_connection
         self._prev_jobs: Dict[str, Dict[str, str]] = {}
+        self._active: List[Dict[str, str]] = []
+        self._finished: Dict[str, Dict[str, Any]] = {}  # job id -> job, oldest first
+        self._origin = ""  # user@host:port of the cluster the finished list belongs to
+        self._baseline: Optional[Dict[str, Any]] = None  # last squeue saved for this server
+        self._first_refresh = False
+        self._notified: List[str] = []  # job ids already announced (never announce twice)
         self._is_refreshing = False
 
         self._init_ui()
@@ -112,6 +160,11 @@ class SlurmJobMonitorWidget(QWidget):
         self.btn_details.clicked.connect(self._show_selected_details)
         ctrl_bar.addWidget(self.btn_details)
 
+        self.btn_clear_finished = QPushButton("🧹 Clear Finished")
+        self.btn_clear_finished.setToolTip("Remove all finished jobs from this list")
+        self.btn_clear_finished.clicked.connect(self._clear_finished)
+        ctrl_bar.addWidget(self.btn_clear_finished)
+
 
         layout.addLayout(ctrl_bar)
 
@@ -131,9 +184,233 @@ class SlurmJobMonitorWidget(QWidget):
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._show_context_menu)
         layout.addWidget(self.table)
+        sc = QShortcut(QKeySequence("Delete"), self.table)
+        sc.setContext(Qt.ShortcutContext.WidgetShortcut)
+        sc.activated.connect(self._remove_selected_finished)
+        self._update_clear_button()
+
+    # ----------------------------------------------------------- finished jobs
+    def _site_origin(self) -> str:
+        site = getattr(self.conn, "current_site_info", None) or {}
+        return f"{site.get('username', '')}@{site.get('host', '')}:{site.get('port', 22) or 22}"
+
+    def _load_finished(self):
+        self._origin = self._site_origin()
+        jobs = _load_finished_store().get(self._origin, [])
+        self._finished = {str(j.get("id")): j for j in jobs if isinstance(j, dict) and j.get("id")}
+        base = _load_json_dict(ACTIVE_JOBS_FILE).get(self._origin)
+        self._baseline = base if isinstance(base, dict) else None
+        self._notified = [str(x) for x in (self._baseline or {}).get("notified", [])][-MAX_NOTIFIED_IDS:]
+        self._first_refresh = True
+
+    def _save_active(self, current_jobs: Dict[str, Dict[str, str]]):
+        """Remember what squeue showed just now (and when) for the next connection."""
+        if not self._origin:
+            return
+        store = _load_json_dict(ACTIVE_JOBS_FILE)
+        store[self._origin] = {
+            "seen_at": time.time(),
+            "jobs": current_jobs,
+            "notified": self._notified[-MAX_NOTIFIED_IDS:],
+        }
+        try:
+            _atomic_write_json(ACTIVE_JOBS_FILE, store)
+        except Exception:
+            pass
+
+    def _remember_notified(self, jid: str):
+        if jid not in self._notified:
+            self._notified.append(jid)
+
+    def _save_finished(self):
+        if not self._origin:
+            return
+        store = _load_finished_store()
+        jobs = list(self._finished.values())[-MAX_FINISHED_PER_SERVER:]
+        if jobs:
+            store[self._origin] = jobs
+        else:
+            store.pop(self._origin, None)
+        try:
+            _atomic_write_json(FINISHED_JOBS_FILE, store)
+        except Exception:
+            pass
+
+    def _mark_finished(self, job: Dict[str, str], notify: bool = False):
+        jid = job["id"]
+        done = dict(job)
+        done["state"] = "FINISHED"
+        done["finished_at"] = time.time()
+        self._finished.pop(jid, None)
+        self._finished[jid] = done
+        if notify:
+            self._remember_notified(jid)
+        self._lookup_final_state(jid, notify)
+
+    def _lookup_final_state(self, jid: str, notify: bool = False):
+        """squeue forgets a job once it ends; sacct (if accounting is enabled) knows how it ended."""
+        cmd = f"sacct -j {shlex.quote(jid)} -X -n -P -o State,Elapsed 2>/dev/null"
+
+        def announce():
+            job = self._finished.get(jid)
+            if not notify or job is None:
+                return
+            state = job.get("state", "FINISHED")
+            name = job.get("name") or jid
+            title = f"SLURM job {jid} finished" + ("" if state == "FINISHED" else f": {state}")
+            msg = f"Job {jid} ({name})" + (f"  ·  {job['time']}" if job.get("time") else "")
+            if job.get("workdir"):
+                msg += f"\n{job['workdir']}"
+            self.job_finished_notification.emit(title, msg, _state_level(state))
+            self.notification_requested.emit(title, msg)
+            self._send_system_notification(title, msg)
+
+        def work():
+            _code, out, _err = self.conn.exec_command(cmd, timeout=10)
+            return out
+
+        def done(out):
+            line = next((l for l in out.splitlines() if l.strip()), "")
+            parts = line.split("|")
+            job = self._finished.get(jid)
+            if job and parts[0].strip():
+                job["state"] = parts[0].strip().split()[0]  # "CANCELLED by 123" -> "CANCELLED"
+                if len(parts) > 1 and parts[1].strip():
+                    job["time"] = parts[1].strip()
+                self._save_finished()
+                self._render()
+            announce()
+
+        run_async(work, on_result=done, on_error=lambda _m: announce(), owner=self)
+
+    # ----------------------------------------------------------- finished while away
+    def _report_jobs_finished_while_away(self, current_jobs: Dict[str, Dict[str, str]]):
+        """On the first listing after connecting: which jobs ended since we last looked?
+        Jobs we saw running last time and that are gone now, plus (if SLURM accounting is
+        on) every job of ours that ended since then, even ones submitted from a terminal."""
+        base = self._baseline or {}
+        seen_at = base.get("seen_at")
+        if not seen_at:
+            self._save_active(current_jobs)
+            return  # first connection to this server: nothing to compare with
+        skip = set(current_jobs) | set(self._finished) | set(self._notified)
+        gone = {jid: dict(j) for jid, j in (base.get("jobs") or {}).items()
+                if isinstance(j, dict) and jid not in skip}
+        since_epoch = int(float(seen_at)) - 120  # a little overlap for clock differences
+        # Format the start time in the cluster's own clock/time zone, then ask sacct
+        cmd = (f"S=$(date -d @{since_epoch} +%Y-%m-%dT%H:%M:%S 2>/dev/null) || exit 3; echo \"SINCE=$S\"; "
+               f"sacct -u \"$USER\" -X -n -P -S \"$S\" -o JobID,JobName%200,State,Elapsed,End,WorkDir 2>/dev/null "
+               f"|| sacct -u \"$USER\" -X -n -P -S \"$S\" -o JobID,JobName%200,State,Elapsed,End 2>/dev/null")
+
+        def work():
+            _code, out, _err = self.conn.exec_command(cmd, timeout=20)
+            return out
+
+        def done(out):
+            since = ""
+            for line in out.splitlines():
+                line = line.strip()
+                if line.startswith("SINCE="):
+                    since = line[6:]
+                    continue
+                parts = line.split("|")
+                if len(parts) < 5:
+                    continue
+                jid, name, state, elapsed, end = (p.strip() for p in parts[:5])
+                workdir = parts[5].strip() if len(parts) > 5 else ""
+                state = state.split()[0] if state else ""
+                if not jid or jid in skip or state.upper() in UNFINISHED_STATES:
+                    continue
+                if since and end and end[:1].isdigit() and end < since:
+                    continue  # ended before we last looked
+                job = gone.get(jid, {"id": jid, "name": name, "partition": "", "user": "", "nodes": "",
+                                     "reason": "", "workdir": workdir})
+                job.update({"state": state or "FINISHED", "time": elapsed or job.get("time", "")})
+                if workdir and not job.get("workdir"):
+                    job["workdir"] = workdir
+                job["_end"] = end
+                gone[jid] = job
+            finish(gone)
+
+        def finish(jobs: Dict[str, Dict[str, Any]]):
+            if not self.conn.is_connected:
+                return
+            if not jobs:
+                self._save_active(self._prev_jobs)
+                return
+            items = []
+            for jid, job in jobs.items():
+                job = dict(job)
+                end = job.pop("_end", "")
+                job.setdefault("state", "FINISHED")
+                if job["state"] in ("RUNNING", "PENDING", "CONFIGURING", "COMPLETING"):
+                    job["state"] = "FINISHED"  # squeue state from last time; how it ended is unknown
+                try:
+                    job["finished_at"] = time.mktime(time.strptime(end, "%Y-%m-%dT%H:%M:%S"))
+                except (TypeError, ValueError):
+                    job["finished_at"] = time.time()
+                job["away"] = True
+                items.append(job)
+            items.sort(key=lambda j: j["finished_at"])
+            for job in items:
+                self._finished.pop(job["id"], None)
+                self._finished[job["id"]] = job
+                self._remember_notified(job["id"])
+            self._save_finished()
+            self._save_active(self._prev_jobs)
+            self._render()
+
+            n = len(items)
+            counts: Dict[str, int] = {}
+            for j in items:
+                counts[j["state"]] = counts.get(j["state"], 0) + 1
+            summary = ", ".join(f"{c} {st.lower()}" for st, c in sorted(counts.items(), key=lambda x: -x[1]))
+            lines = []
+            for j in items[-8:][::-1]:
+                t = f"  ·  {j['time']}" if j.get("time") else ""
+                lines.append(f"{j['id']}  {j.get('name') or ''}  —  {j['state']}{t}")
+            if n > 8:
+                lines.append(f"…and {n - 8} more")
+            title = f"{n} SLURM job{'s' if n != 1 else ''} finished while you were away"
+            msg = f"{summary}\n\n" + "\n".join(lines)
+            levels = {_state_level(j["state"]) for j in items}
+            level = "error" if "error" in levels else ("success" if levels == {"success"} else "info")
+            self.away_report_requested.emit(title, msg, level)
+            self.notification_requested.emit(title, msg)
+            self._send_system_notification(title, msg)
+
+        # Without accounting (sacct missing/disabled) the jobs seen last time are still reported
+        run_async(work, on_result=done, on_error=lambda _m: finish(gone), owner=self)
+
+    def _remove_selected_finished(self):
+        row = self.table.currentRow()
+        item = self.table.item(row, 0) if row >= 0 else None
+        if item is None or not item.data(FINISHED_ROLE):
+            return
+        self._finished.pop(item.text(), None)
+        self._save_finished()
+        self._render()
+
+    def _clear_finished(self):
+        if not self._finished:
+            return
+        reply = QMessageBox.question(
+            self, "Clear finished jobs", f"Remove {len(self._finished)} finished job(s) from this list?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self._finished.clear()
+        self._save_finished()
+        self._render()
+
+    def _update_clear_button(self):
+        self.btn_clear_finished.setEnabled(bool(self._finished))
 
     def set_connected_state(self, connected: bool):
         if connected:
+            self._load_finished()
+            self._active = []
+            self._render()
             self.lbl_status.setText("SLURM Jobs: Ready")
             if self.chk_auto.isChecked():
                 self._timer.start()
@@ -143,6 +420,10 @@ class SlurmJobMonitorWidget(QWidget):
             self.lbl_status.setText("SLURM Jobs: Not connected")
             self.table.setRowCount(0)
             self._prev_jobs.clear()
+            self._active = []
+            self._finished = {}
+            self._origin = ""
+            self._update_clear_button()
 
     def _toggle_auto_refresh(self, checked: bool):
         if checked and self.conn.is_connected:
@@ -184,13 +465,16 @@ class SlurmJobMonitorWidget(QWidget):
         lines = [line.strip() for line in raw_output.splitlines() if line.strip()]
         current_jobs: Dict[str, Dict[str, str]] = {}
 
-        if not lines or "command not found" in raw_output.lower() or "slurm_load_jobs" in raw_output.lower() and "error" in raw_output.lower():
-            if "command not found" in raw_output.lower():
-                self.lbl_status.setText("SLURM is not installed on this remote host.")
-            else:
-                self.lbl_status.setText("No active SLURM jobs found.")
-            self.table.setRowCount(0)
+        low = raw_output.lower()
+        if "command not found" in low:
+            self.lbl_status.setText("SLURM is not installed on this remote host.")
+            self._active = []
             self._prev_jobs.clear()
+            self._render(status=False)
+            return
+        if "slurm_load_jobs" in low and "error" in low:
+            # The controller did not answer: keep the list as it was, do not mark jobs finished
+            self.lbl_status.setText("SLURM Jobs: the cluster did not answer (will retry)")
             return
 
         # Skip header if present (starts with JOBID or %i)
@@ -218,14 +502,11 @@ class SlurmJobMonitorWidget(QWidget):
                 data_lines.append(current_jobs[job_id])
 
         # Check for completed or state-changed jobs
+        newly_finished = [jid for jid in self._prev_jobs if jid not in current_jobs]
         for jid, prev_info in self._prev_jobs.items():
             if jid not in current_jobs:
                 # Job has left the squeue (finished/completed)
-                prev_state = prev_info.get("state", "")
-                jname = prev_info.get("name", jid)
-                msg = f"Job {jid} ({jname}) has completed on the cluster."
-                self.notification_requested.emit("SLURM Job Completed", msg)
-                self._send_system_notification("SLURM Job Completed", msg)
+                self._mark_finished(prev_info, notify=jid not in self._notified)
             else:
                 curr_state = current_jobs[jid]["state"]
                 prev_state = prev_info.get("state", "")
@@ -233,12 +514,31 @@ class SlurmJobMonitorWidget(QWidget):
                     msg = f"Job {jid} ({current_jobs[jid]['name']}) is now RUNNING on partition {current_jobs[jid]['partition']}."
                     self.notification_requested.emit("SLURM Job Running", msg)
 
+        first, self._first_refresh = self._first_refresh, False
         self._prev_jobs = current_jobs
+        self._active = data_lines
+        before = list(self._finished)
+        for jid in current_jobs:  # a requeued job is active again
+            self._finished.pop(jid, None)
+        if list(self._finished) != before or newly_finished:
+            self._save_finished()
+        if not first:
+            self._save_active(current_jobs)  # on the first listing the away report saves it
+        self._render()
+        if first:
+            self._report_jobs_finished_while_away(current_jobs)
 
-        # Update table
-        self.table.setRowCount(len(data_lines))
-        for row, job in enumerate(data_lines):
+    def _render(self, status: bool = True):
+        active_ids = {j["id"] for j in self._active}
+        finished = [j for jid, j in reversed(list(self._finished.items())) if jid not in active_ids]
+        rows = [(j, False) for j in self._active] + [(j, True) for j in finished]
+        muted = QColor(theme.current()["text_muted"])
+        cur = self.table.currentRow()
+        cur_id = self.table.item(cur, 0).text() if cur >= 0 and self.table.item(cur, 0) else None
+        self.table.setRowCount(len(rows))
+        for row, (job, is_finished) in enumerate(rows):
             id_item = QTableWidgetItem(job["id"])
+            id_item.setData(FINISHED_ROLE, is_finished)
             id_item.setData(Qt.ItemDataRole.UserRole, job.get("workdir", ""))
             if job.get("workdir"):
                 id_item.setToolTip(job["workdir"])
@@ -255,15 +555,32 @@ class SlurmJobMonitorWidget(QWidget):
                 state_item.setForeground(QColor("#f57c00"))
             elif state in ("COMPLETED", "CD"):
                 state_item.setForeground(QColor("#1976d2"))
-            elif state in ("FAILED", "F", "CANCELLED", "CA", "TIMEOUT", "TO"):
+            elif state in ("FAILED", "F", "CANCELLED", "CA", "TIMEOUT", "TO", "OUT_OF_MEMORY", "NODE_FAIL"):
                 state_item.setForeground(QColor("#d32f2f"))
+            elif is_finished:
+                state_item.setForeground(muted)
             self.table.setItem(row, 4, state_item)
 
-            self.table.setItem(row, 5, QTableWidgetItem(job["time"]))
-            self.table.setItem(row, 6, QTableWidgetItem(job["nodes"]))
-            self.table.setItem(row, 7, QTableWidgetItem(job["reason"]))
+            self.table.setItem(row, 5, QTableWidgetItem(job.get("time", "")))
+            self.table.setItem(row, 6, QTableWidgetItem(job.get("nodes", "")))
+            if is_finished:
+                when = time.strftime("%d.%m %H:%M", time.localtime(job.get("finished_at") or 0))
+                self.table.setItem(row, 7, QTableWidgetItem(f"Finished {when}"))
+                for c in (0, 1, 2, 3, 5, 6, 7):
+                    it = self.table.item(row, c)
+                    it.setForeground(muted)
+                    it.setToolTip(it.toolTip() or "Finished job: kept until you remove it (Delete key)")
+            else:
+                self.table.setItem(row, 7, QTableWidgetItem(job.get("reason", "")))
+            if job["id"] == cur_id:
+                self.table.selectRow(row)
 
-        self.lbl_status.setText(f"SLURM Jobs: {len(data_lines)} active job(s)")
+        self._update_clear_button()
+        if status:
+            text = f"SLURM Jobs: {len(self._active)} active job(s)"
+            if finished:
+                text += f" · {len(finished)} finished"
+            self.lbl_status.setText(text)
 
     def _show_context_menu(self, pos):
         item = self.table.itemAt(pos)
@@ -277,6 +594,11 @@ class SlurmJobMonitorWidget(QWidget):
         menu.addAction("🖥️ Open in Desktop Terminal",
                        lambda: self._with_selected_workdir(self.open_desktop_terminal_requested.emit))
         menu.addAction("ℹ Details", self._show_selected_details)
+        if item.row() >= 0 and self.table.item(item.row(), 0).data(FINISHED_ROLE):
+            menu.addSeparator()
+            menu.addAction("🗑 Remove from list", self._remove_selected_finished)
+        if self._finished:
+            menu.addAction("🧹 Clear all finished", self._clear_finished)
         menu.exec(self.table.viewport().mapToGlobal(pos))
 
     @staticmethod

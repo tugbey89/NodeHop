@@ -16,6 +16,7 @@ from filecan.ui.async_utils import run_async, wait_for_all
 from filecan.ui.file_table import make_icon_button, retint_buttons
 from filecan.ui.widgets import PortEdit
 from filecan.ui.session import Session
+from filecan.ui.toast import ToastManager
 from filecan.ui.site_manager_dialog import SiteManagerDialog
 from filecan.ui.slurm_dialog import HpcToolsDialog
 
@@ -75,6 +76,7 @@ class MainWindow(QMainWindow):
         self._init_central_ui()
         self._init_statusbar()
         self._connect_signals()
+        self.toasts = ToastManager(self)
 
 
         # Connection watchdog
@@ -150,6 +152,10 @@ class MainWindow(QMainWindow):
             tw.slurm_widget.open_terminal_requested.connect(lambda p, s=s: self._open_job_in_terminal(p, s))
             tw.slurm_widget.open_desktop_terminal_requested.connect(
                 lambda p, s=s: self._open_job_in_desktop_terminal(p, s))
+            tw.slurm_widget.away_report_requested.connect(
+                lambda t, m, lvl, s=s: self._on_slurm_notification(t, m, lvl, s, sticky=True))
+            tw.slurm_widget.job_finished_notification.connect(
+                lambda t, m, lvl, s=s: self._on_slurm_notification(t, m, lvl, s))
         self.sessions.append(s)
         idx = self.session_tabs.addTab(s.workspace, s.tab_title())
         self._update_tab(s)
@@ -593,6 +599,26 @@ class MainWindow(QMainWindow):
         if not s.conn.is_connected:
             return
         s.remote_pane.open_ssh_terminal_here(path)
+
+    def _on_slurm_notification(self, title: str, message: str, level: str, s: Session, sticky: bool = False):
+        """SLURM job news, shown inside the window (and in that tab's Activity log)."""
+        if s.closed:
+            return
+        if len(self.sessions) > 1:
+            title = f"{s.tab_title()}: {title}"
+        log_level = {"success": "SUCCESS", "error": "WARNING"}.get(level, "INFO")
+        s.transfer_widget.log_message(log_level, f"{title} — {message.replace(chr(10), ' | ')}")
+
+        def show_jobs(s=s):
+            if s.closed or s not in self.sessions:
+                return
+            self.session_tabs.setCurrentWidget(s.workspace)
+            tw = s.transfer_widget
+            if tw.slurm_widget is not None:
+                tw.tabs.setCurrentWidget(tw.slurm_widget)
+
+        self.toasts.show(title, message, level=level, action_text="Show jobs", action=show_jobs,
+                         timeout_ms=0 if sticky else 12000)
 
     def _show_status_message(self, message: str, s: Optional[Session] = None):
         s = s or self.session

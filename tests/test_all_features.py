@@ -280,8 +280,16 @@ class TestNodeHopComprehensive(unittest.TestCase):
         )
         monitor._parse_and_display_jobs(raw_squeue_finished)
 
+        # The finished job stays listed (below the active ones) until the user removes it
+        self.assertEqual(monitor.table.rowCount(), 2)
+        self.assertEqual(monitor.table.item(0, 0).text(), "12346")
+        self.assertEqual(monitor.table.item(1, 0).text(), "12345")
+        self.assertTrue(monitor.table.item(1, 0).data(Qt.ItemDataRole.UserRole + 1))
+        # announced once the final state was looked up (sacct, in the background)
+        self.assertTrue(wait_until(lambda: any("12345" in msg for title, msg in notifs)))
+        monitor.table.selectRow(1)
+        monitor._remove_selected_finished()
         self.assertEqual(monitor.table.rowCount(), 1)
-        self.assertTrue(any("12345" in msg for title, msg in notifs))
         monitor.close()
 
     # -------------------------------------------------------------------------

@@ -285,6 +285,73 @@ QLineEdit#pathEdit:focus {{
     background-color: {p['surface']};
     border-color: {p['accent']};
 }}
+QFrame#toast {{
+    background-color: {p['surface']};
+    border: 1px solid {p['border_strong']};
+    border-left: 3px solid {p['accent']};
+    border-radius: 10px;
+}}
+QFrame#toast[level="success"] {{ border-left-color: {p['success']}; }}
+QFrame#toast[level="warning"] {{ border-left-color: {p['warning']}; }}
+QFrame#toast[level="error"] {{ border-left-color: {p['danger']}; }}
+QLabel#toastTitle {{
+    color: {p['text']};
+    font-weight: 600;
+    font-size: 13px;
+}}
+QLabel#toastBody {{
+    color: {p['text_muted']};
+    font-size: 12px;
+}}
+QPushButton#toastAction {{
+    background-color: {p['accent']};
+    color: {p['accent_text']};
+    border: none;
+    border-radius: 6px;
+    padding: 4px 12px;
+    font-weight: 600;
+}}
+QPushButton#toastAction:hover {{
+    background-color: {p['accent_hover']};
+}}
+QFrame#crumbBar {{
+    background-color: {p['surface_alt']};
+    border: 1px solid {p['border']};
+    border-radius: 8px;
+}}
+QFrame#crumbBar:hover {{
+    border-color: {p['text_faint']};
+}}
+QScrollArea#crumbScroll, QWidget#crumbInner {{
+    background: transparent;
+}}
+QToolButton#crumbBtn {{
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 2px 6px;
+    color: {p['text_muted']};
+    font-size: 12px;
+}}
+QToolButton#crumbBtn[trail="true"] {{
+    color: {p['text_faint']};
+}}
+QToolButton#crumbBtn[current="true"] {{
+    color: {p['text']};
+    font-weight: 600;
+}}
+QToolButton#crumbBtn:hover {{
+    background-color: {p['surface_hover']};
+    border-color: {p['border']};
+    color: {p['text']};
+}}
+QToolButton#crumbBtn:pressed {{
+    background-color: {p['border']};
+}}
+QLabel#crumbSep {{
+    color: {p['text_faint']};
+    padding: 0px 1px;
+}}
 QSpinBox::up-button, QSpinBox::down-button {{
     width: 0px;
     border: none;
