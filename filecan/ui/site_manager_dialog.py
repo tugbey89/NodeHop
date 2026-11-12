@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Dict, Any, List, Optional
 
 from PyQt6.QtWidgets import (
+    QListWidget, QListWidgetItem, QDialogButtonBox, QPlainTextEdit,
     QDialog, QVBoxLayout, QHBoxLayout, QSplitter, QTreeWidget,
     QTreeWidgetItem, QWidget, QFormLayout, QLineEdit, QSpinBox,
     QComboBox, QCheckBox, QPushButton, QLabel, QGroupBox,
@@ -352,6 +353,12 @@ class SiteManagerDialog(QDialog):
         self.btn_import_fz.setToolTip("Import saved sites and credentials from FileZilla")
         self.btn_import_fz.clicked.connect(self._import_from_filezilla)
         left_layout.addWidget(self.btn_import_fz)
+
+        self.btn_restore = QPushButton("Restore from backup…")
+        self.btn_restore.setIcon(icons.icon("retry"))
+        self.btn_restore.setToolTip("Sites and groups are backed up automatically on every change")
+        self.btn_restore.clicked.connect(self._restore_from_backup)
+        left_layout.addWidget(self.btn_restore)
 
         splitter.addWidget(left_widget)
 
@@ -1108,6 +1115,34 @@ class SiteManagerDialog(QDialog):
                     self.cfg.save_settings()
                 self._load_sites_list()
 
+    def _restore_from_backup(self):
+        from filecan.config import list_backups
+        backups = list_backups()
+        if not backups:
+            QMessageBox.information(self, "No backups",
+                                    "No backups yet. They are made automatically whenever sites or groups change.")
+            return
+        dlg = RestoreBackupDialog(backups, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted or dlg.selected is None:
+            return
+        b = dlg.selected
+        if QMessageBox.question(
+                self, "Restore backup",
+                f"Replace your current sites and groups with the backup from {b['saved_at']} "
+                f"({len(b['sites'])} sites, {len(b['site_groups'])} groups)?\n\n"
+                "The current state is kept as a backup too, so this can be undone.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.cfg.restore_backup(b["path"])
+        except Exception as e:
+            QMessageBox.critical(self, "Restore failed", str(e))
+            return
+        self._ensure_groups()
+        self._update_folder_combobox()
+        self._load_sites_list()
+        QMessageBox.information(self, "Restored", f"Sites and groups restored from {b['saved_at']}.")
+
     def _import_from_filezilla(self):
         from filecan.config import parse_filezilla_sites
         fz_sites = parse_filezilla_sites()
@@ -1164,3 +1199,60 @@ class SiteManagerDialog(QDialog):
         self.target_site_to_connect = self._get_form_site_data()
         self.connect_requested = True
         self.accept()
+
+
+class RestoreBackupDialog(QDialog):
+    """Lists the automatic backups of sites + groups; shows what each one contains."""
+
+    def __init__(self, backups: List[Dict[str, Any]], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Restore sites from backup")
+        self.resize(640, 420)
+        self.backups = backups
+        self.selected: Optional[Dict[str, Any]] = None
+
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel("Backups are made automatically whenever sites or groups change (newest first)."))
+        row = QHBoxLayout()
+        self.list = QListWidget()
+        for b in backups:
+            item = QListWidgetItem(f"{b['saved_at']}   ·   {len(b['sites'])} sites, {len(b['site_groups'])} groups")
+            self.list.addItem(item)
+        row.addWidget(self.list, 1)
+        self.preview = QPlainTextEdit()
+        self.preview.setReadOnly(True)
+        row.addWidget(self.preview, 1)
+        lay.addLayout(row, 1)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        self.btn_ok = buttons.addButton("Restore", QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.accepted.connect(self._accept)
+        buttons.rejected.connect(self.reject)
+        lay.addWidget(buttons)
+
+        self.list.currentRowChanged.connect(self._show)
+        self.list.itemDoubleClicked.connect(lambda *_: self._accept())
+        self.list.setCurrentRow(0)
+
+    def _show(self, row: int):
+        if row < 0:
+            self.preview.clear()
+            return
+        b = self.backups[row]
+        by_group: Dict[str, List[str]] = {}
+        for s in b["sites"]:
+            folder = s.get("folder") if isinstance(s.get("folder"), str) else ""
+            by_group.setdefault(folder or "(no group)", []).append(s.get("name") or s.get("host") or "?")
+        for g in b["site_groups"]:
+            by_group.setdefault(g, [])
+        lines = []
+        for g in sorted(by_group, key=lambda x: (x == "(no group)", x.lower())):
+            lines.append(f"{g}/")
+            lines.extend(f"    {n}" for n in by_group[g])
+        self.preview.setPlainText("\n".join(lines))
+
+    def _accept(self):
+        row = self.list.currentRow()
+        if row >= 0:
+            self.selected = self.backups[row]
+            self.accept()

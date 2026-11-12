@@ -1,4 +1,8 @@
 import os
+# Never touch the user's real ~/.config/filecan (sites, groups, settings)
+import tempfile as _tempfile
+os.environ["NODEHOP_CONFIG_DIR"] = _tempfile.mkdtemp(prefix="nodehop_cfg_")
+
 import sys
 import tempfile
 import shutil

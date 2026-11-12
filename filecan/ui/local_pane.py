@@ -132,13 +132,24 @@ class LocalPane(BrowserPane):
             self._watch_debounce.start()  # a copy creates many events; refresh once
 
     def auto_refresh_tick(self):
+        """Scan on a worker thread: a slow disk or network mount (NFS, sshfs) must not
+        freeze the window every few seconds."""
+        if getattr(self, "_auto_in_flight", False):
+            return
         path = self.current_path
-        try:
-            entries = _scan_local_dir(path, self.show_hidden)
-        except OSError:
-            return  # folder vanished or is unreadable: leave it to the next manual action
-        parent = os.path.dirname(path)
-        self.apply_listing_if_changed(entries, parent if parent != path else None)
+        self._auto_in_flight = True
+
+        def done(entries):
+            self._auto_in_flight = False
+            if path != self.current_path:
+                return  # navigated meanwhile
+            parent = os.path.dirname(path)
+            self.apply_listing_if_changed(entries, parent if parent != path else None)
+
+        def failed(_msg):
+            self._auto_in_flight = False  # folder vanished or unreadable: next manual action
+
+        run_async(_scan_local_dir, path, self.show_hidden, on_result=done, on_error=failed, owner=self)
 
     def go_up(self):
         parent = os.path.dirname(self.current_path)

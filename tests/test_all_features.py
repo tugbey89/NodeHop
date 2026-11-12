@@ -1,4 +1,8 @@
 import os
+# Never touch the user's real ~/.config/filecan (sites, groups, settings)
+import tempfile as _tempfile
+os.environ["NODEHOP_CONFIG_DIR"] = _tempfile.mkdtemp(prefix="nodehop_cfg_")
+
 import sys
 import time
 import tempfile
@@ -18,6 +22,15 @@ from PyQt6.QtWidgets import QApplication, QPlainTextEdit, QTableWidget
 from PyQt6.QtCore import Qt, QPoint
 
 app = QApplication.instance() or QApplication(sys.argv)
+
+
+def wait_until(cond, timeout=5.0):
+    """Processes events until ``cond()`` is true (dialogs load files on worker threads)."""
+    end = time.monotonic() + timeout
+    while not cond() and time.monotonic() < end:
+        app.processEvents()
+        time.sleep(0.01)
+    return cond()
 
 from filecan.config import ConfigManager
 from filecan.sftp_engine import SftpConnection
@@ -89,6 +102,45 @@ class TestNodeHopComprehensive(unittest.TestCase):
         editor_sh.close()
 
     # -------------------------------------------------------------------------
+    # Automatic backups of sites + groups
+    # -------------------------------------------------------------------------
+    def test_sites_backup_and_restore(self):
+        import filecan.config as C
+        cfg = ConfigManager()
+        cfg.settings["site_groups"] = ["GroupA"]
+        cfg.save_sites([{"id": "a", "name": "Keep me", "host": "a.example", "folder": "GroupA"}])
+        n_before = len(C.list_backups())
+        cfg.save_sites(cfg.sites)  # unchanged: no new backup
+        self.assertEqual(len(C.list_backups()), n_before)
+
+        good = C.list_backups()[0]
+        self.assertEqual(good["sites"][0]["name"], "Keep me")
+        self.assertEqual(good["site_groups"], ["GroupA"])
+        self.assertEqual(oct(os.stat(good["path"]).st_mode & 0o777), "0o600")
+
+        # Simulate losing everything, then restore
+        cfg.settings["site_groups"] = []
+        cfg.save_sites([])
+        self.assertEqual(C.list_backups()[0]["sites"], [])
+        cfg.restore_backup(good["path"])
+        fresh = ConfigManager()
+        self.assertTrue(any(s.get("name") == "Keep me" and s.get("folder") == "GroupA" for s in fresh.sites))
+        self.assertIn("GroupA", fresh.settings["site_groups"])
+
+        # Rotation keeps the newest MAX_BACKUPS
+        for i in range(C.MAX_BACKUPS + 5):
+            cfg.save_sites([{"id": str(i), "name": f"s{i}", "host": "h"}])
+        self.assertEqual(len(C.list_backups()), C.MAX_BACKUPS)
+        self.assertEqual(C.list_backups()[0]["sites"][0]["name"], f"s{C.MAX_BACKUPS + 4}")
+
+        # Restore dialog lists and previews them
+        from filecan.ui.site_manager_dialog import RestoreBackupDialog
+        dlg = RestoreBackupDialog(C.list_backups())
+        self.assertEqual(dlg.list.count(), C.MAX_BACKUPS)
+        self.assertIn("s%d" % (C.MAX_BACKUPS + 4), dlg.preview.toPlainText())
+        dlg.close()
+
+    # -------------------------------------------------------------------------
     # 3. Quick Look: Images & Data Tables
     # -------------------------------------------------------------------------
     def test_quick_look_data_table(self):
@@ -97,6 +149,7 @@ class TestNodeHopComprehensive(unittest.TestCase):
             f.write("ID,Name,Score\n1,Alice,95.5\n2,Bob,88.0\n3,Charlie,92.3\n")
 
         dt_dlg = DataTableDialog(csv_file, is_remote=False)
+        wait_until(lambda: dt_dlg.table.rowCount() > 0)
         self.assertEqual(dt_dlg.table.rowCount(), 3)
         self.assertEqual(dt_dlg.table.columnCount(), 3)
         # Check cell values
@@ -176,6 +229,7 @@ class TestNodeHopComprehensive(unittest.TestCase):
 
         mock_worker = MagicMock()
         diff_dlg = DirectoryDiffDialog(loc_dir, "/remote", mock_conn, mock_worker)
+        wait_until(lambda: len(diff_dlg.diff_entries) > 0)
         # Verify comparison results
         diff_names = [e["name"] for e in diff_dlg.diff_entries]
         self.assertIn("file_local_only.txt", diff_names)

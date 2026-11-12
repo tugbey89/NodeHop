@@ -79,12 +79,14 @@ def start(log_fn, parent) -> QTimer:
                         others.append(f"--- thread {tid}\n" + "".join(traceback.format_stack(fr)[-6:]))
                 text = (f"GUI froze for {age:.1f}s+ (Not responding). GUI thread was in:\n{stack}\n"
                         f"Other Python threads:\n" + "\n".join(others))
+                # Write the Python stacks first: if the app is killed while gdb runs
+                # (the user closes the "Not responding" window), they are not lost
+                log_fn(text)
                 if native_dumps < MAX_NATIVE_DUMPS:
                     native_dumps += 1
-                    native = _native_stacks()
+                    native = _native_stacks(timeout=12.0)
                     if native:
-                        text += "\nNative stacks (gdb):\n" + native
-                log_fn(text)
+                        log_fn("Native stacks (gdb) of the freeze above:\n" + native)
             elif age < 1.0:
                 reported = False
 

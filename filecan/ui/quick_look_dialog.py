@@ -10,7 +10,34 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, QSize
 from PyQt6.QtGui import QPixmap, QImage, QKeySequence, QShortcut
 
+from filecan.ui.async_utils import run_async
 from filecan.utils.formatters import format_size
+
+MAX_PREVIEW_BYTES = 64 * 1024 * 1024  # images larger than this are not previewed
+
+
+def _read_remote(conn, path: str, limit: int) -> bytes:
+    """Reads up to ``limit`` bytes on a dedicated SFTP session (worker thread only)."""
+    if not conn or not conn.is_connected:
+        raise RuntimeError("Remote server is not connected.")
+    sftp = conn.acquire_sftp()
+    if sftp is None:
+        raise RuntimeError("Could not open an SFTP session.")
+    broken = False
+    try:
+        with sftp.open(path, "rb") as f:
+            f.prefetch()
+            return f.read(limit)
+    except Exception:
+        broken = True
+        raise
+    finally:
+        conn.release_sftp(sftp, broken=broken)
+
+
+def _read_local(path: str, limit: int) -> bytes:
+    with open(path, "rb") as f:
+        return f.read(limit)
 
 class ImagePreviewDialog(QDialog):
     """
@@ -78,31 +105,27 @@ class ImagePreviewDialog(QDialog):
         QShortcut(QKeySequence("Escape"), self, activated=self.accept)
 
     def _load_image(self):
-        try:
-            if self.is_remote:
-                if not self.conn or not self.conn.is_connected:
-                    raise RuntimeError("Remote server is not connected.")
-                with self.conn._lock:
-                    with self.conn.sftp.open(self.file_path, "rb") as f:
-                        raw_data = f.read()
-                image = QImage.fromData(raw_data)
-                self.original_pixmap = QPixmap.fromImage(image)
-                file_size = len(raw_data)
-            else:
-                self.original_pixmap = QPixmap(self.file_path)
-                file_size = os.path.getsize(self.file_path)
+        """Reads the file on a worker thread; the window stays responsive meanwhile."""
+        if self.is_remote:
+            run_async(_read_remote, self.conn, self.file_path, MAX_PREVIEW_BYTES,
+                      on_result=self._on_image_data, on_error=self._on_load_error, owner=self)
+        else:
+            run_async(_read_local, self.file_path, MAX_PREVIEW_BYTES,
+                      on_result=self._on_image_data, on_error=self._on_load_error, owner=self)
 
-            if self.original_pixmap.isNull():
-                self.lbl_info.setText(f"<b>{self.filename}</b> - <span style='color: red;'>Failed to decode image</span>")
-                return
+    def _on_load_error(self, msg: str):
+        self.lbl_info.setText(f"<b>{self.filename}</b> - <span style='color: red;'>Error: {msg}</span>")
 
-            w = self.original_pixmap.width()
-            h = self.original_pixmap.height()
-            self.lbl_info.setText(f"<b>{self.filename}</b> ({w}x{h} px, {format_size(file_size)})")
-            self._fit_to_window()
-
-        except Exception as e:
-            self.lbl_info.setText(f"<b>{self.filename}</b> - <span style='color: red;'>Error: {e}</span>")
+    def _on_image_data(self, raw_data: bytes):
+        image = QImage.fromData(raw_data)
+        self.original_pixmap = QPixmap.fromImage(image)
+        if self.original_pixmap.isNull():
+            self.lbl_info.setText(f"<b>{self.filename}</b> - <span style='color: red;'>Failed to decode image</span>")
+            return
+        w = self.original_pixmap.width()
+        h = self.original_pixmap.height()
+        self.lbl_info.setText(f"<b>{self.filename}</b> ({w}x{h} px, {format_size(len(raw_data))})")
+        self._fit_to_window()
 
     def _fit_to_window(self):
         if self.original_pixmap.isNull():
@@ -185,54 +208,58 @@ class DataTableDialog(QDialog):
         # Table
         self.table = QTableWidget()
         self.table.setSortingEnabled(True)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        self.table.horizontalHeader().setResizeContentsPrecision(300)  # measure a sample of rows only
         layout.addWidget(self.table)
 
     def _load_data(self):
-        try:
-            if self.is_remote:
-                if not self.conn or not self.conn.is_connected:
-                    raise RuntimeError("Remote server is not connected.")
-                with self.conn._lock:
-                    with self.conn.sftp.open(self.file_path, "rb") as f:
-                        raw = f.read(5 * 1024 * 1024) # read first 5MB
-                text = raw.decode("utf-8", errors="replace")
-            else:
-                with open(self.file_path, "r", encoding="utf-8", errors="replace") as f:
-                    text = f.read(5 * 1024 * 1024)
+        """Reads and parses the file on a worker thread; the window stays responsive meanwhile."""
+        if self.is_remote:
+            reader = lambda: _read_remote(self.conn, self.file_path, 5 * 1024 * 1024)
+        else:
+            reader = lambda: _read_local(self.file_path, 5 * 1024 * 1024)
 
-            lines = [l.strip() for l in text.splitlines() if l.strip()]
-            if not lines:
+        def work():
+            return self._parse(reader().decode("utf-8", errors="replace"))
+
+        def done(rows):
+            if not rows:
                 self.lbl_stats.setText("Empty file")
                 return
-
-            # Detect delimiter
-            sample = "\n".join(lines[:10])
-            delim = ","
-            if "\t" in lines[0]:
-                delim = "\t"
-            elif ";" in lines[0] and lines[0].count(";") > lines[0].count(","):
-                delim = ";"
-            elif "," in lines[0]:
-                delim = ","
-            else:
-                # Whitespace separated (e.g. scientific column data)
-                delim = None
-
-            parsed_rows = []
-            for line in lines[:5000]: # Up to 5000 rows for smooth UI
-                if delim is None:
-                    row = line.split()
-                else:
-                    reader = csv.reader([line], delimiter=delim)
-                    row = next(reader, [])
-                parsed_rows.append(row)
-
-            self.all_rows = parsed_rows
+            self.all_rows = rows
             self._populate_table(self.all_rows)
 
-        except Exception as e:
-            self.lbl_stats.setText(f"<span style='color: red;'>Error: {e}</span>")
+        def failed(msg):
+            self.lbl_stats.setText(f"<span style='color: red;'>Error: {msg}</span>")
+
+        run_async(work, on_result=done, on_error=failed, owner=self)
+
+    @staticmethod
+    def _parse(text: str):
+        lines = [l.strip() for l in text.splitlines() if l.strip()]
+        if not lines:
+            return []
+
+        # Detect delimiter
+        delim = ","
+        if "\t" in lines[0]:
+            delim = "\t"
+        elif ";" in lines[0] and lines[0].count(";") > lines[0].count(","):
+            delim = ";"
+        elif "," in lines[0]:
+            delim = ","
+        else:
+            # Whitespace separated (e.g. scientific column data)
+            delim = None
+
+        parsed_rows = []
+        for line in lines[:5000]:  # Up to 5000 rows for smooth UI
+            if delim is None:
+                row = line.split()
+            else:
+                row = next(csv.reader([line], delimiter=delim), [])
+            parsed_rows.append(row)
+        return parsed_rows
 
     def _populate_table(self, rows):
         if not rows:
@@ -241,6 +268,9 @@ class DataTableDialog(QDialog):
         header = rows[0]
         data = rows[1:]
 
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        self.table.setUpdatesEnabled(False)
         self.table.setSortingEnabled(False)
         self.table.setColumnCount(len(header))
         self.table.setRowCount(len(data))
@@ -259,6 +289,8 @@ class DataTableDialog(QDialog):
                     self.table.setItem(r_idx, c_idx, item)
 
         self.table.setSortingEnabled(True)
+        self.table.setUpdatesEnabled(True)
+        self.table.resizeColumnsToContents()
         self.lbl_stats.setText(f"{len(data)} rows, {len(header)} cols")
 
     def _filter_table(self, text):

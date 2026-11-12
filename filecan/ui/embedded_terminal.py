@@ -1,3 +1,4 @@
+import codecs
 import os
 import re
 import json
@@ -38,6 +39,9 @@ def _clean_ansi(text: str) -> str:
     return t
 
 
+_live_readers = set()
+
+
 class TerminalReaderThread(QThread):
     """Background thread reading raw PTY data from SSH channel."""
     data_received = pyqtSignal(str)
@@ -46,17 +50,30 @@ class TerminalReaderThread(QThread):
         super().__init__()
         self.channel = channel
         self.is_running = True
+        # keeps a UTF-8 character split across two reads intact
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
     def run(self):
         while self.is_running and self.channel and not self.channel.closed:
             try:
                 if self.channel.recv_ready():
-                    data = self.channel.recv(4096)
-                    if data:
-                        text = data.decode("utf-8", errors="replace")
-                        self.data_received.emit(text)
-                    else:
+                    # Drain what has arrived and send it as one piece: one JS call per 4 KB
+                    # packet flooded the GUI thread on large outputs (cat, logs, builds)
+                    data = self.channel.recv(65536)
+                    if not data:
                         break
+                    chunks, size = [data], len(data)
+                    deadline = time.monotonic() + 0.03
+                    while size < 1024 * 1024 and time.monotonic() < deadline:
+                        if self.channel.recv_ready():
+                            more = self.channel.recv(65536)
+                            if not more:
+                                break
+                            chunks.append(more)
+                            size += len(more)
+                        else:
+                            time.sleep(0.005)
+                    self.data_received.emit(self._decoder.decode(b"".join(chunks)))
                 elif self.channel.exit_status_ready():
                     break
                 else:
@@ -277,10 +294,19 @@ class EmbeddedTerminalWidget(QWidget):
                 self._write_output(f"\r\nCould not change directory: {e}\r\n")
 
     def close_shell(self):
-        if self.reader_thread:
-            self.reader_thread.stop()
-            self.reader_thread.wait(400)
-            self.reader_thread = None
+        reader, self.reader_thread = self.reader_thread, None
+        if reader:
+            try:
+                reader.data_received.disconnect(self._on_data_received)
+            except (TypeError, RuntimeError):
+                pass
+            reader.stop()
+            # Never wait here (that froze the window); keep the QThread object alive until its
+            # thread ended, a QThread collected while running aborts the application.
+            _live_readers.add(reader)
+            reader.finished.connect(lambda r=reader: _live_readers.discard(r))
+            if reader.isFinished():
+                _live_readers.discard(reader)
 
         if self.channel:
             try:

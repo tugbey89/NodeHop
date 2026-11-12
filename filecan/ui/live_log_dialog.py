@@ -1,13 +1,28 @@
 import os
+import shlex
+import threading
 import time
 from typing import Optional
 
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QTextEdit, QCheckBox, QLineEdit, QMessageBox
+    QPlainTextEdit, QCheckBox, QLineEdit
 )
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QTextCursor
+
+# The view keeps at most this many lines; older ones are dropped (a log can grow forever).
+MAX_LINES = 20000
+# The worker hands text to the GUI at most this often, in one piece, instead of a signal
+# per 4 KB packet: a fast-growing log used to flood the event queue and freeze the window.
+FLUSH_INTERVAL = 0.15
+# More than this arriving within one flush interval: only the newest part is shown.
+MAX_CHUNK = 512 * 1024
+
+# Running tail workers, kept alive until their thread really ended: a QThread object that
+# is garbage-collected while its thread still runs aborts the whole application.
+_live_workers = set()
+
 
 class TailWorker(QThread):
     chunk_received = pyqtSignal(str)
@@ -18,62 +33,96 @@ class TailWorker(QThread):
         self.conn = sftp_connection
         self.remote_path = remote_path
         self.initial_lines = initial_lines
-        self.is_running = True
         self.is_paused = False
+        self._stop = threading.Event()
+        self._channel = None
+        self._chan_lock = threading.Lock()
 
     def run(self):
+        channel = None
         try:
             if not self.conn.is_connected:
                 self.stopped_signal.emit("Not connected to remote server.")
                 return
-
-            cmd = f'tail -n {self.initial_lines} -f "{self.remote_path}"'
-            
-            # Open SSH channel for live tail stream
-            channel = None
-            if self.conn.ssh_client:
-                transport = self.conn.ssh_client.get_transport()
-                if transport:
-                    channel = transport.open_session(timeout=10)
-            elif self.conn.target_transport:
-                channel = self.conn.target_transport.open_session(timeout=10)
-
-            if not channel:
-                self.stopped_signal.emit("Failed to open remote streaming session.")
+            transport = self.conn.get_transport()
+            if transport is None or not transport.is_active():
+                self.stopped_signal.emit("SSH session is no longer active.")
                 return
+            channel = transport.open_session(timeout=10)
+            with self._chan_lock:
+                self._channel = channel
+            if self._stop.is_set():
+                return
+            channel.settimeout(0.2)  # recv() wakes up regularly to check for stop
+            channel.exec_command(f"tail -n {int(self.initial_lines)} -F -- {shlex.quote(self.remote_path)}")
 
-            channel.exec_command(cmd)
-
-            while self.is_running:
+            buf = []
+            size = 0
+            last_flush = time.monotonic()
+            while not self._stop.is_set():
                 if self.is_paused:
-                    time.sleep(0.2)
+                    # Not reading lets the SSH window fill up, so the server pauses too
+                    self._stop.wait(0.2)
                     continue
-
-                if channel.recv_ready():
-                    data = channel.recv(4096)
-                    if data:
-                        text = data.decode("utf-8", errors="replace")
-                        self.chunk_received.emit(text)
-                elif channel.exit_status_ready():
-                    break
-                else:
-                    time.sleep(0.1)
-
-            channel.close()
-            self.stopped_signal.emit("Stream terminated.")
+                try:
+                    data = channel.recv(65536)
+                except OSError:  # socket.timeout: nothing new
+                    data = None
+                if data == b"":
+                    break  # tail ended (file gone, command failed)
+                if data:
+                    buf.append(data)
+                    size += len(data)
+                    if size > 4 * MAX_CHUNK:  # far behind: drop what will not be shown anyway
+                        joined = b"".join(buf)[-MAX_CHUNK:]
+                        buf, size = [joined], len(joined)
+                now = time.monotonic()
+                if buf and (now - last_flush >= FLUSH_INTERVAL or self._stop.is_set()):
+                    raw = b"".join(buf)
+                    buf, size = [], 0
+                    if len(raw) > MAX_CHUNK:
+                        raw = raw[-MAX_CHUNK:]
+                    self.chunk_received.emit(raw.decode("utf-8", errors="replace"))
+                    last_flush = now
+            if not self._stop.is_set():
+                err = b""
+                try:
+                    while channel.recv_stderr_ready():
+                        err += channel.recv_stderr(4096)
+                except Exception:
+                    pass
+                msg = err.decode("utf-8", errors="replace").strip()
+                self.stopped_signal.emit(f"Stream ended: {msg}" if msg else "Stream ended.")
         except Exception as e:
-            self.stopped_signal.emit(f"Stream error: {e}")
+            if not self._stop.is_set():
+                self.stopped_signal.emit(f"Stream error: {e}")
+        finally:
+            if channel is not None:
+                try:
+                    channel.close()
+                except Exception:
+                    pass
 
     def stop(self):
-        self.is_running = False
+        """Non-blocking: the thread notices within ~0.2 s and closes its channel itself."""
+        self._stop.set()
+
+
+def _release_when_finished(worker: TailWorker):
+    _live_workers.add(worker)
+    worker.finished.connect(lambda w=worker: _live_workers.discard(w))
+    if worker.isFinished():
+        _live_workers.discard(worker)
+
 
 class LiveLogDialog(QDialog):
     """
-    Live streaming log watcher (tail -f) for remote cluster output files,
+    Live streaming log watcher (tail -F) for remote cluster output files,
     simulation progress, and SLURM stdout logs.
     """
     def __init__(self, file_path: str, sftp_conn, parent=None):
         super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.file_path = file_path
         self.conn = sftp_conn
         self.filename = os.path.basename(file_path.rstrip("/")) or file_path
@@ -109,7 +158,7 @@ class LiveLogDialog(QDialog):
         top_bar.addStretch()
 
         btn_close = QPushButton("Close")
-        btn_close.clicked.connect(self.accept)
+        btn_close.clicked.connect(self.close)
         top_bar.addWidget(btn_close)
 
         layout.addLayout(top_bar)
@@ -123,9 +172,12 @@ class LiveLogDialog(QDialog):
         search_bar.addWidget(self.search_input)
         layout.addLayout(search_bar)
 
-        # Output text area
-        self.log_text = QTextEdit()
+        # Output text area (QPlainTextEdit: fast appends, bounded line count)
+        self.log_text = QPlainTextEdit()
         self.log_text.setReadOnly(True)
+        self.log_text.setUndoRedoEnabled(False)
+        self.log_text.setMaximumBlockCount(MAX_LINES)
+        self.log_text.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.log_text.setStyleSheet(
             "font-family: monospace; font-size: 11px; background-color: #1e1e24; color: #a5d6a7;"
         )
@@ -140,16 +192,19 @@ class LiveLogDialog(QDialog):
         self.tail_worker = TailWorker(self.conn, self.file_path, initial_lines=100)
         self.tail_worker.chunk_received.connect(self._on_chunk_received)
         self.tail_worker.stopped_signal.connect(self._on_stream_stopped)
+        _release_when_finished(self.tail_worker)
         self.tail_worker.start()
         self.lbl_status.setText("🟢 Live stream active (watching updates)")
 
     def _on_chunk_received(self, text: str):
-        self.log_text.moveCursor(QTextCursor.MoveOperation.End)
-        self.log_text.insertPlainText(text)
+        # tail output of progress bars uses \r: show each update on its own line
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        cursor = QTextCursor(self.log_text.document())
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.insertText(text)
         if self.chk_autoscroll.isChecked():
-            self.log_text.verticalScrollBar().setValue(
-                self.log_text.verticalScrollBar().maximum()
-            )
+            sb = self.log_text.verticalScrollBar()
+            sb.setValue(sb.maximum())
 
     def _on_stream_stopped(self, msg: str):
         self.lbl_status.setText(f"⚪ {msg}")
@@ -171,11 +226,26 @@ class LiveLogDialog(QDialog):
 
     def _search_log(self):
         query = self.search_input.text().strip()
-        if query:
+        if query and not self.log_text.find(query):
+            # wrap around to the top
+            self.log_text.moveCursor(QTextCursor.MoveOperation.Start)
             self.log_text.find(query)
 
+    def _stop_stream(self):
+        w, self.tail_worker = self.tail_worker, None
+        if w is not None:
+            try:
+                w.chunk_received.disconnect(self._on_chunk_received)
+                w.stopped_signal.disconnect(self._on_stream_stopped)
+            except (TypeError, RuntimeError):
+                pass
+            w.stop()  # never wait here: that blocked the window
+
+    def done(self, result):
+        # Esc / accept / reject do not send a closeEvent
+        self._stop_stream()
+        super().done(result)
+
     def closeEvent(self, event):
-        if self.tail_worker:
-            self.tail_worker.stop()
-            self.tail_worker.wait(1000)
+        self._stop_stream()
         event.accept()

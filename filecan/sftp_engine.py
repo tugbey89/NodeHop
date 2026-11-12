@@ -160,6 +160,8 @@ class SftpConnection:
                 )
                 self.sftp = self.ssh_client.open_sftp()
 
+            self._set_sftp_timeout(self.sftp)
+
             for trans in (self.get_transport(), self.jump_client.get_transport() if self.jump_client else None):
                 if trans is not None:
                     try:
@@ -197,44 +199,50 @@ class SftpConnection:
             self.close()
             return False, f"Connection error: {str(e) or e.__class__.__name__}"
 
-    def close(self):
-        """Closes all active SFTP and SSH connections."""
+    def _detach(self) -> list:
+        """Marks the connection closed and hands back everything that still has to be closed."""
+        self.is_connected = False
         with self._pool_lock:
             pool, self._pool = self._pool, []
-        for client in pool:
+        sftp, self.sftp = self.sftp, None
+        target, self.target_transport = self.target_transport, None
+        ssh, self.ssh_client = self.ssh_client, None
+        jump, self.jump_client = self.jump_client, None
+        return [o for o in (*pool, sftp, target, ssh, jump) if o is not None]
+
+    @staticmethod
+    def _close_objects(objs: list):
+        for obj in objs:
             try:
-                client.close()
+                obj.close()
             except Exception:
                 pass
-        with self._lock:
-            self.is_connected = False
-            if self.sftp:
-                try:
-                    self.sftp.close()
-                except Exception:
-                    pass
-                self.sftp = None
 
-            if self.target_transport:
-                try:
-                    self.target_transport.close()
-                except Exception:
-                    pass
-                self.target_transport = None
+    def close(self):
+        """Closes all active SFTP and SSH connections.
 
-            if self.ssh_client:
-                try:
-                    self.ssh_client.close()
-                except Exception:
-                    pass
-                self.ssh_client = None
+        Never waits for ``_lock``: a listing that hangs on a dead or slow link holds it, and
+        close() is called from the GUI thread. Closing the transports makes such pending
+        requests fail at once, so they let go of the lock."""
+        self._close_objects(self._detach())
 
-            if self.jump_client:
-                try:
-                    self.jump_client.close()
-                except Exception:
-                    pass
-                self.jump_client = None
+    def close_async(self):
+        """Detaches the connection now (a new connect() may start right away) and closes the
+        old sockets on a helper thread, so the GUI never waits for the network."""
+        objs = self._detach()
+        if objs:
+            threading.Thread(target=self._close_objects, args=(objs,),
+                             name="nodehop-conn-close", daemon=True).start()
+
+    SFTP_TIMEOUT = 60.0  # seconds a single SFTP request may take before it fails
+
+    @classmethod
+    def _set_sftp_timeout(cls, client: Optional[paramiko.SFTPClient]):
+        try:
+            if client is not None:
+                client.get_channel().settimeout(cls.SFTP_TIMEOUT)
+        except Exception:
+            pass
 
     def get_transport(self) -> Optional[paramiko.Transport]:
         if self.ssh_client is not None:
@@ -257,10 +265,13 @@ class SftpConnection:
             if not self.is_connected:
                 return None
             try:
+                client = None
                 if self.ssh_client:
-                    return self.ssh_client.open_sftp()
-                if self.target_transport:
-                    return paramiko.SFTPClient.from_transport(self.target_transport)
+                    client = self.ssh_client.open_sftp()
+                elif self.target_transport:
+                    client = paramiko.SFTPClient.from_transport(self.target_transport)
+                self._set_sftp_timeout(client)
+                return client
             except Exception:
                 return None
         return None
@@ -312,11 +323,12 @@ class SftpConnection:
         Returns list of dicts with file metadata.
         """
         with self._lock:
-            if not self.is_connected or not self.sftp:
+            sftp = self.sftp  # close() may clear the attribute meanwhile
+            if not self.is_connected or not sftp:
                 raise RuntimeError("Not connected to server.")
 
-            normalized = self.sftp.normalize(remote_path)
-            items = self.sftp.listdir_attr(normalized)
+            normalized = sftp.normalize(remote_path)
+            items = sftp.listdir_attr(normalized)
 
             folders = []
             files = []
@@ -335,7 +347,7 @@ class SftpConnection:
                 # Follow symlinks so links to directories can be browsed like folders.
                 if is_link:
                     try:
-                        target_st = self.sftp.stat(full_path)
+                        target_st = sftp.stat(full_path)
                         is_dir = stat.S_ISDIR(target_st.st_mode)
                         if not is_dir:
                             item.st_size = target_st.st_size

@@ -9,6 +9,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor
 
+from filecan.ui.async_utils import run_async
 from filecan.utils.formatters import format_size, format_time
 
 class DirectoryDiffDialog(QDialog):
@@ -114,34 +115,42 @@ class DirectoryDiffDialog(QDialog):
         self.table.setRowCount(0)
         self.diff_entries.clear()
 
-        # 1. Read local files
-        local_files = {}
-        try:
-            for f in os.listdir(self.local_dir):
-                p = os.path.join(self.local_dir, f)
-                if os.path.isfile(p):
-                    st = os.stat(p)
-                    local_files[f] = {
-                        "name": f,
-                        "path": p,
-                        "size": st.st_size,
-                        "mtime": st.st_mtime
-                    }
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Failed to read local directory: {e}")
-            return
+        # 1+2. Read both folders on a worker thread (a remote listing can take seconds)
+        local_dir, remote_dir, conn = self.local_dir, self.remote_dir, self.conn
+        self._scan_id = getattr(self, "_scan_id", 0) + 1
+        scan_id = self._scan_id
 
-        # 2. Read remote files
-        remote_files = {}
-        try:
-            items = self.conn.list_dir(self.remote_dir, show_hidden=True)
-            for it in items:
-                if not it["is_dir"]:
-                    remote_files[it["name"]] = it
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Failed to read remote directory: {e}")
-            return
+        def work():
+            local_files = {}
+            try:
+                for f in os.listdir(local_dir):
+                    p = os.path.join(local_dir, f)
+                    if os.path.isfile(p):
+                        st = os.stat(p)
+                        local_files[f] = {"name": f, "path": p, "size": st.st_size, "mtime": st.st_mtime}
+            except Exception as e:
+                raise RuntimeError(f"Failed to read local directory: {e}")
+            remote_files = {}
+            try:
+                for it in conn.list_dir(remote_dir, show_hidden=True):
+                    if not it["is_dir"]:
+                        remote_files[it["name"]] = it
+            except Exception as e:
+                raise RuntimeError(f"Failed to read remote directory: {e}")
+            return local_files, remote_files
 
+        def done(res):
+            if scan_id == self._scan_id:
+                self._show_comparison(*res)
+
+        def failed(msg):
+            if scan_id == self._scan_id:
+                self.lbl_summary.setText("Comparison failed.")
+                QMessageBox.critical(self, "Error", msg)
+
+        run_async(work, on_result=done, on_error=failed, owner=self)
+
+    def _show_comparison(self, local_files: Dict[str, Any], remote_files: Dict[str, Any]):
         # 3. Compare all unique filenames
         all_names = sorted(set(local_files.keys()) | set(remote_files.keys()))
 

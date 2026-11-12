@@ -8,9 +8,12 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Dict, List, Optional, Any
 
-CONFIG_DIR = Path.home() / ".config" / "filecan"
+# NODEHOP_CONFIG_DIR lets tests use a throw-away folder instead of the real settings and sites
+CONFIG_DIR = Path(os.environ.get("NODEHOP_CONFIG_DIR") or (Path.home() / ".config" / "filecan"))
 CONFIG_FILE = CONFIG_DIR / "config.json"
 SITES_FILE = CONFIG_DIR / "sites.json"
+BACKUP_DIR = CONFIG_DIR / "backups"
+MAX_BACKUPS = 30
 
 DEFAULT_SITES = [
     {
@@ -133,6 +136,29 @@ def _backup_corrupt(path: Path):
         pass
 
 
+def _snapshot_key(sites: Any, groups: Any) -> str:
+    return hashlib.sha256(json.dumps([sites, groups], sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def list_backups() -> List[Dict[str, Any]]:
+    """Saved snapshots of sites + groups, newest first."""
+    out = []
+    if not BACKUP_DIR.is_dir():
+        return out
+    for p in sorted(BACKUP_DIR.glob("sites-*.json"), reverse=True):
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            sites = data.get("sites")
+            if not isinstance(sites, list):
+                continue
+            out.append({"path": str(p), "saved_at": data.get("saved_at", p.stem[6:]),
+                        "sites": sites, "site_groups": data.get("site_groups") or []})
+        except Exception:
+            continue
+    return out
+
+
 class ConfigManager:
     """Manages application settings, site bookmarks, and recent connections."""
     def __init__(self):
@@ -167,6 +193,8 @@ class ConfigManager:
             _atomic_write_json(CONFIG_FILE, self.settings)
         except Exception as e:
             print(f"Error saving settings: {e}")
+        if hasattr(self, "sites"):
+            self.backup_sites()  # groups live in the settings
 
     def _load_sites(self) -> List[Dict[str, Any]]:
         # Check if sites.json already exists
@@ -214,6 +242,57 @@ class ConfigManager:
             _atomic_write_json(SITES_FILE, sites, private=True)
         except Exception as e:
             print(f"Error saving sites: {e}")
+        self.backup_sites()
+
+    # ------------------------------------------------------------- backups
+    def backup_sites(self) -> Optional[str]:
+        """Keeps a timestamped copy of the sites and groups in ``backups/`` whenever they
+        changed since the last copy (the newest MAX_BACKUPS are kept). Returns its path."""
+        try:
+            sites = self.sites
+            groups = self.settings.get("site_groups") or []
+            key = _snapshot_key(sites, groups)
+            existing = list_backups()
+            if existing and _snapshot_key(existing[0]["sites"], existing[0]["site_groups"]) == key:
+                return None  # nothing changed
+            BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(BACKUP_DIR, 0o700)  # the copies contain passwords
+            except OSError:
+                pass
+            now = time.time()
+            stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now)) + f"-{int(now * 1000) % 1000:03d}"
+            path = BACKUP_DIR / f"sites-{stamp}.json"
+            n = 1
+            while path.exists():  # two saves within the same millisecond
+                path = BACKUP_DIR / f"sites-{stamp}-{n}.json"
+                n += 1
+            _atomic_write_json(path, {"saved_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+                                      "sites": sites, "site_groups": groups}, private=True)
+            for old in sorted(BACKUP_DIR.glob("sites-*.json"), reverse=True)[MAX_BACKUPS:]:
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+            return str(path)
+        except Exception as e:
+            print(f"Error backing up sites: {e}")
+            return None
+
+    def restore_backup(self, path: str):
+        """Replaces the sites and groups with a backup (the current state stays backed up)."""
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        sites = data.get("sites")
+        if not isinstance(sites, list):
+            raise ValueError("Not a NodeHop sites backup.")
+        self.backup_sites()  # make sure the state being replaced can be restored too
+        self.settings["site_groups"] = list(data.get("site_groups") or [])
+        try:
+            _atomic_write_json(CONFIG_FILE, self.settings)
+        except Exception as e:
+            print(f"Error saving settings: {e}")
+        self.save_sites([s for s in sites if isinstance(s, dict)])
 
     def get_site_by_id(self, site_id: str) -> Optional[Dict[str, Any]]:
         for site in self.sites:

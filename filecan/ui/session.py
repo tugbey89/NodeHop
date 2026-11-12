@@ -108,4 +108,4 @@ class Session:
         self.local_pane.set_auto_refresh(False)
         self.transfer_widget.set_connected_state(False)
         self.worker.stop()
-        self.conn.close()
+        self.conn.close_async()  # never block the window on a slow or dead link

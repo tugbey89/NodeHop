@@ -800,7 +800,7 @@ class MainWindow(QMainWindow):
         if s.closed or gen != s.gen:
             # Tab closed or attempt cancelled meanwhile: drop the result
             if success and (s.closed or (not s.connecting and s.site is None)):
-                s.conn.close()
+                s.conn.close_async()
             return
         s.connecting = False
 
@@ -880,7 +880,7 @@ class MainWindow(QMainWindow):
         s.user_disconnected = True
         s.site = None
         s.worker.cancel_all()
-        s.conn.close()
+        s.conn.close_async()
         self._apply_disconnected_ui("Not connected", "", s=s)
         s.transfer_widget.log_message("INFO", "Disconnected.")
 
@@ -1041,5 +1041,13 @@ class MainWindow(QMainWindow):
         self._save_window_state()
         for x in self.sessions:
             x.shutdown()
+        # Stream threads (Live Log, SSH terminal) notice a stop within ~0.2 s; let them end
+        # before Python tears down their QThread objects
+        from filecan.ui import embedded_terminal, live_log_dialog
+        threads = list(live_log_dialog._live_workers) + list(embedded_terminal._live_readers)
+        for w in list(live_log_dialog._live_workers):
+            w.stop()
+        for t in threads:
+            t.wait(500)
         wait_for_all(1500)
         super().closeEvent(event)

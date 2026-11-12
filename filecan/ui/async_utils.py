@@ -63,7 +63,7 @@ def _get_pool() -> QThreadPool:
     global _pool
     if _pool is None:
         _pool = QThreadPool()
-        _pool.setMaxThreadCount(8)
+        _pool.setMaxThreadCount(16)  # shared by every connection tab
     return _pool
 
 
