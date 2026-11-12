@@ -8,7 +8,7 @@ import os
 from typing import Any, Dict, List, Optional
 
 from PyQt6.QtCore import QItemSelectionModel, QMimeData, QSize, Qt, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QIcon, QKeySequence, QShortcut
+from PyQt6.QtGui import QColor, QIcon, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
     QMenu, QStackedWidget, QTableWidget, QTableWidgetItem, QToolButton,
@@ -196,7 +196,9 @@ class FileTable(QTableWidget):
         hdr = self.horizontalHeader()
         hdr.setSectionsClickable(True)
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for c in range(1, len(columns)):
+        self._auto_cols = list(range(1, len(columns)))
+        self._auto_hold = 0
+        for c in self._auto_cols:
             hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSortIndicatorShown(True)
         hdr.setSortIndicator(0, Qt.SortOrder.AscendingOrder)
@@ -260,6 +262,27 @@ class FileTable(QTableWidget):
             self._pin_header.updateGeometry()
             self.updateGeometries()
 
+    # ----------------------------------------------------------- column sizing
+    # ResizeToContents columns re-measure every row on each geometry update. While rows are
+    # added, or while a new application stylesheet re-polishes every widget (theme / accent
+    # change), that happens hundreds of times: 800 rows froze the window for 45 s. Hold the
+    # columns at their current width meanwhile and measure once at the end.
+    def hold_auto_resize(self):
+        self._auto_hold += 1
+        if self._auto_hold == 1:
+            hdr = self.horizontalHeader()
+            for c in self._auto_cols:
+                hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
+
+    def release_auto_resize(self):
+        if self._auto_hold == 0:
+            return
+        self._auto_hold -= 1
+        if self._auto_hold == 0:
+            hdr = self.horizontalHeader()
+            for c in self._auto_cols:
+                hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
+
     # ----------------------------------------------------------- population
     def set_entries(self, entries: List[Dict[str, Any]], parent_entry: Optional[Dict[str, Any]],
                     row_builder):
@@ -294,6 +317,7 @@ class FileTable(QTableWidget):
         rows = self._sorted_entries()
         self.setUpdatesEnabled(False)
         self.setSortingEnabled(False)
+        self.hold_auto_resize()
         self.clearContents()
         self.setRowCount(len(rows))
         for r, entry in enumerate(rows):
@@ -309,8 +333,27 @@ class FileTable(QTableWidget):
                 sel_model.select(self.model().index(r, 0), flags)
             if current_name is not None and entry["name"] == current_name:
                 sel_model.setCurrentIndex(self.model().index(r, 0), QItemSelectionModel.SelectionFlag.NoUpdate)
+        self.release_auto_resize()
         self.setUpdatesEnabled(True)
         self.updateGeometries()
+
+    def retint_rows(self, icon_fn, muted: QColor):
+        """Re-apply theme-dependent icons and the muted text color to the rows in place."""
+        self.setUpdatesEnabled(False)
+        self.hold_auto_resize()
+        try:
+            for r in range(self.rowCount()):
+                name_item = self.item(r, 0)
+                entry = name_item.data(ENTRY_ROLE) if name_item else None
+                if entry:
+                    name_item.setIcon(icon_fn(entry))
+                for c in range(1, self.columnCount()):
+                    it = self.item(r, c)
+                    if it is not None:
+                        it.setForeground(muted)
+        finally:
+            self.release_auto_resize()
+            self.setUpdatesEnabled(True)
 
     def _on_header_clicked(self, col: int):
         if self._sort_col == col:
@@ -634,8 +677,9 @@ class BrowserPane(QFrame):
         self.icon_label.setPixmap(icons.pixmap(self._icon_name, pal["accent"], 18))
         self.empty_icon.setPixmap(icons.pixmap(self._icon_name, pal["text_faint"], 40))
         retint_buttons(self)
-        if self.table.entries or self.table.parent_entry:
-            self.table._repopulate()
+        # Only icons and muted text colors depend on the theme: recolor the existing rows
+        # instead of rebuilding them (rebuilding every tab's tables made theme changes slow).
+        self.table.retint_rows(self.row_icon, QColor(pal["text_muted"]))
 
     # ----------------------------------------------------------- helpers
     def show_empty(self, text: str):
@@ -674,10 +718,7 @@ class BrowserPane(QFrame):
     def build_row(self, entry: Dict[str, Any]) -> List[QTableWidgetItem]:
         is_dir = entry["is_dir"]
         name_item = QTableWidgetItem(entry["name"])
-        if entry["name"] == "..":
-            name_item.setIcon(icons.icon("corner-up", theme.current()["text_faint"]))
-        else:
-            name_item.setIcon(file_type_icon(entry["name"], is_dir))
+        name_item.setIcon(self.row_icon(entry))
         if entry.get("is_link"):
             name_item.setToolTip(f"{entry['path']} (symbolic link)")
             f = name_item.font()
@@ -690,11 +731,16 @@ class BrowserPane(QFrame):
         size_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         type_item = QTableWidgetItem(entry.get("_col2", ""))
         mtime_item = QTableWidgetItem(format_time(entry.get("mtime", 0)) if entry["name"] != ".." else "")
-        muted = theme.current()["text_muted"]
-        from PyQt6.QtGui import QColor
+        muted = QColor(theme.current()["text_muted"])
         for it in (size_item, type_item, mtime_item):
-            it.setForeground(QColor(muted))
+            it.setForeground(muted)
         return [name_item, size_item, type_item, mtime_item]
+
+    @staticmethod
+    def row_icon(entry: Dict[str, Any]) -> QIcon:
+        if entry["name"] == "..":
+            return icons.icon("corner-up", theme.current()["text_faint"])
+        return file_type_icon(entry["name"], entry["is_dir"])
 
     def populate(self, entries: List[Dict[str, Any]], parent_path: Optional[str]):
         parent_entry = None

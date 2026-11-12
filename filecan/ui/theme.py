@@ -9,7 +9,7 @@ to ``theme.manager.changed`` to re-tint icons.
 from typing import Dict
 
 from PyQt6.QtCore import QObject, pyqtSignal
-from PyQt6.QtGui import QColor, QPalette
+from PyQt6.QtGui import QColor, QFont, QPalette
 from PyQt6.QtWidgets import QApplication
 
 LIGHT: Dict[str, str] = {
@@ -114,10 +114,6 @@ MONO_STACK = '"JetBrains Mono", "Fira Code", "Cascadia Code", "DejaVu Sans Mono"
 
 def build_qss(p: Dict[str, str]) -> str:
     return f"""
-* {{
-    font-family: {FONT_STACK};
-    font-size: 13px;
-}}
 QMainWindow, QDialog {{
     background-color: {p['bg']};
     color: {p['text']};
@@ -632,6 +628,16 @@ QMessageBox QLabel {{
 """
 
 
+def app_font() -> QFont:
+    """The UI font. Set once on the application instead of a ``* { font }`` stylesheet rule,
+    which made Qt re-apply and propagate the font to every widget on each theme change."""
+    font = QFont()
+    font.setFamilies([f.strip().strip('"') for f in FONT_STACK.split(",") if f.strip() != "sans-serif"])
+    font.setStyleHint(QFont.StyleHint.SansSerif)
+    font.setPixelSize(13)
+    return font
+
+
 def build_palette(p: Dict[str, str]) -> QPalette:
     pal = QPalette()
     roles = {
@@ -665,20 +671,42 @@ class ThemeManager(QObject):
     def __init__(self):
         super().__init__()
         self.palette: Dict[str, str] = make_palette("light")
+        self._font_set = False
 
     def apply(self, name: str, accent: str = None):
         """Apply light/dark mode; ``accent`` defaults to the current accent preset."""
         from filecan.ui import icons  # local import to avoid cycles
         self.palette = make_palette(name, accent or self.palette.get("accent_name", DEFAULT_ACCENT))
         app = QApplication.instance()
-        if app is not None:
+        if app is None:
+            self.changed.emit(self.palette)
+            return
+        # A new stylesheet re-polishes every widget, and each file table would re-measure its
+        # auto-sized columns over all rows every time: hold them until everything is restyled.
+        from filecan.ui.file_table import FileTable  # local import to avoid cycles
+        tables = [w for w in app.allWidgets() if isinstance(w, FileTable)]
+        for t in tables:
+            t.hold_auto_resize()
+        # No intermediate repaints while hundreds of widgets are re-polished one by one
+        frozen = [w for w in app.topLevelWidgets() if w.isVisible() and w.updatesEnabled()]
+        for w in frozen:
+            w.setUpdatesEnabled(False)
+        try:
+            if not self._font_set:
+                app.setFont(app_font())
+                self._font_set = True
             app.setPalette(build_palette(self.palette))
             check_path = icons.write_check_icon(self.palette["accent_text"])
             qss = build_qss(self.palette).replace("__CHECK_ICON__", check_path)
             qss = qss.replace("__CLOSE_ICON_HOVER__", icons.write_icon_file("x", self.palette["danger"], 2.4))
             qss = qss.replace("__CLOSE_ICON__", icons.write_icon_file("x", self.palette["text_faint"], 2.4))
             app.setStyleSheet(qss)
-        self.changed.emit(self.palette)
+            self.changed.emit(self.palette)
+        finally:
+            for t in tables:
+                t.release_auto_resize()
+            for w in frozen:
+                w.setUpdatesEnabled(True)
 
 
 manager = ThemeManager()

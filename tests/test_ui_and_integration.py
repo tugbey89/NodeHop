@@ -140,6 +140,32 @@ class TestUIAndIntegration(unittest.TestCase):
 
         pane.close()
 
+    def test_theme_switch_with_large_folder_is_fast(self):
+        """A theme change used to rebuild every row while columns re-measured all rows (minutes)."""
+        import time
+        from PyQt6.QtGui import QColor
+        from filecan.ui import theme
+        for i in range(1500):
+            open(os.path.join(self.temp_dir, f"f{i}.txt"), "w").close()
+        window = MainWindow()
+        window.show()
+        window.session.local_pane.navigate_to(self.temp_dir)
+        deadline = time.time() + 10
+        while window.session.local_pane.table.rowCount() < 1500 and time.time() < deadline:
+            QApplication.processEvents()
+        table = window.session.local_pane.table
+        self.assertGreaterEqual(table.rowCount(), 1500)
+        try:
+            for mode in ("dark", "light"):
+                t = time.perf_counter()
+                window.set_theme(mode, save=False)
+                self.assertLess(time.perf_counter() - t, 5.0)
+                # rows are recolored in place, and auto-sized columns are back on
+                self.assertEqual(table.item(0, 1).foreground().color(), QColor(theme.current()["text_muted"]))
+                self.assertEqual(table._auto_hold, 0)
+        finally:
+            window.close()
+
 
 if __name__ == "__main__":
     unittest.main()
