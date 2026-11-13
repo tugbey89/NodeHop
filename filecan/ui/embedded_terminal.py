@@ -3,16 +3,18 @@ import os
 import re
 import json
 import shlex
+import subprocess
 import time
+from datetime import date
 from pathlib import Path
 from typing import Optional
 
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel,
-    QStackedWidget, QTextEdit, QMessageBox, QApplication
+    QStackedWidget, QTextEdit, QMessageBox, QApplication, QMenu
 )
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QObject, pyqtSlot, QUrl
-from PyQt6.QtGui import QFontDatabase
+from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal, QObject, pyqtSlot, QUrl, QUrlQuery
+from PyQt6.QtGui import QActionGroup, QColor, QFontDatabase, QIcon, QPixmap
 
 try:
     from PyQt6.QtWebEngineWidgets import QWebEngineView
@@ -37,6 +39,136 @@ def _clean_ansi(text: str) -> str:
     # Strip remaining bare ESC characters
     t = re.sub(r'\x1b.', '', t)
     return t
+
+
+# Terminal colour schemes: key -> (menu label, background, text). The page holds the full
+# 16-colour palettes. "daily" (the default, until a scheme is picked) shows another scheme
+# each day; "auto" follows NodeHop's light/dark mode; any other choice keeps the terminal in
+# those colours whatever the app theme is (setting "terminal_theme").
+TERM_SCHEMES = {
+    "daily": ("Different every day", None, None),
+    "auto": ("Follow app theme", None, None),
+    "light": ("Light (GNOME)", "#ffffff", "#171421"),
+    "dark": ("Dark (GNOME)", "#1e1e1e", "#d0cfcc"),
+    "ubuntu": ("Ubuntu aubergine", "#300a24", "#ffffff"),
+    "solarized_light": ("Solarized light", "#fdf6e3", "#657b83"),
+    "solarized_dark": ("Solarized dark", "#002b36", "#839496"),
+}
+# Schemes "Different every day" goes through, one per day in this order
+DAILY_SCHEMES = ("light", "solarized_dark", "ubuntu", "solarized_light", "dark")
+_system_font_cache: Optional[tuple] = None
+
+
+class _SchemeNotifier(QObject):
+    changed = pyqtSignal(str)  # the chosen setting ("daily", "auto", "light", ...)
+
+    def __init__(self):
+        super().__init__()
+        self._day = date.today()
+        self._timer: Optional[QTimer] = None
+
+    def watch_day(self):
+        """With "Different every day", switch colours at midnight while NodeHop runs."""
+        if self._timer is None:
+            self._timer = QTimer(self, interval=60_000)
+            self._timer.timeout.connect(self._check_day)
+            self._timer.start()
+
+    def _check_day(self):
+        today = date.today()
+        if today != self._day:
+            self._day = today
+            if terminal_scheme_setting() == "daily":
+                self.changed.emit("daily")
+
+
+scheme_notifier = _SchemeNotifier()
+
+
+def daily_scheme(day: Optional[date] = None) -> str:
+    """Today's scheme for "Different every day" (consecutive days always differ)."""
+    return DAILY_SCHEMES[(day or date.today()).toordinal() % len(DAILY_SCHEMES)]
+
+
+def terminal_scheme_setting() -> str:
+    from filecan.config import ConfigManager
+    cfg = ConfigManager._shared  # never create one here (tests, early start)
+    key = (cfg.settings.get("terminal_theme") if cfg is not None else None) or "daily"
+    return key if key in TERM_SCHEMES else "daily"
+
+
+def set_terminal_scheme(key: str):
+    """Choose the terminal colours for every terminal and remember the choice."""
+    if key not in TERM_SCHEMES:
+        return
+    from filecan.config import ConfigManager
+    cfg = ConfigManager.shared()
+    cfg.settings["terminal_theme"] = key
+    cfg.save_settings()
+    scheme_notifier.changed.emit(key)
+
+
+def _term_scheme() -> str:
+    """The colour scheme terminals show now ("daily" / "auto" resolved)."""
+    key = terminal_scheme_setting()
+    if key == "daily":
+        return daily_scheme()
+    if key == "auto":
+        return "dark" if theme.current().get("name") == "dark" else "light"
+    return key
+
+
+def _term_colors() -> tuple:
+    _label, bg, fg = TERM_SCHEMES[_term_scheme()]
+    return bg, fg
+
+
+def fill_scheme_menu(menu: QMenu):
+    """Fill ``menu`` with the colour schemes, the current one checked (call on aboutToShow)."""
+    menu.clear()
+    group = QActionGroup(menu)
+    current = terminal_scheme_setting()
+    for key, (label, bg, _fg) in TERM_SCHEMES.items():
+        if key == "daily":
+            label += f"  (today: {TERM_SCHEMES[daily_scheme()][0]})"
+        act = menu.addAction(label)
+        act.setCheckable(True)
+        act.setChecked(key == current)
+        group.addAction(act)
+        if bg:
+            pix = QPixmap(14, 14)
+            pix.fill(QColor(bg))
+            act.setIcon(QIcon(pix))
+        act.triggered.connect(lambda _=False, k=key: set_terminal_scheme(k))
+        if key == "auto":
+            menu.addSeparator()  # below: fixed schemes
+
+
+def system_mono_font() -> tuple:
+    """(family, size in CSS px) of the desktop's monospace font, the one GNOME Terminal
+    uses with "system font": e.g. 'Ubuntu Sans Mono 13' -> ('Ubuntu Sans Mono', 17.3)."""
+    global _system_font_cache
+    if _system_font_cache is not None:
+        return _system_font_cache
+    family, pt, scale = "", 0.0, 1.0
+    try:
+        name = subprocess.run(["gsettings", "get", "org.gnome.desktop.interface", "monospace-font-name"],
+                              capture_output=True, text=True, timeout=2).stdout.strip().strip("'")
+        m = re.match(r"^(.*?)\s+(\d+(?:\.\d+)?)$", name)
+        if m:
+            family, pt = m.group(1).strip(), float(m.group(2))
+        out = subprocess.run(["gsettings", "get", "org.gnome.desktop.interface", "text-scaling-factor"],
+                             capture_output=True, text=True, timeout=2).stdout.strip()
+        scale = float(out) if out else 1.0
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    if not family or pt <= 0:
+        f = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+        family, pt = f.family(), (f.pointSizeF() if f.pointSizeF() > 0 else 11.0)
+    # GNOME sizes are points at 96 dpi; the page works in CSS px (1/96 inch)
+    px = round(pt * 96 / 72 * (scale if 0.5 <= scale <= 3 else 1.0), 1)
+    _system_font_cache = (family, px)
+    return _system_font_cache
 
 
 _live_readers = set()
@@ -165,6 +297,13 @@ class EmbeddedTerminalWidget(QWidget):
         self.btn_sync_remote.clicked.connect(self._open_path_in_remote)
         top_bar.addWidget(self.btn_sync_remote)
 
+        self.btn_colors = QPushButton("🎨 Colors")
+        self.btn_colors.setToolTip("Terminal colours, independent of the NodeHop theme")
+        colors_menu = QMenu(self.btn_colors)
+        colors_menu.aboutToShow.connect(lambda m=colors_menu: fill_scheme_menu(m))
+        self.btn_colors.setMenu(colors_menu)
+        top_bar.addWidget(self.btn_colors)
+
         self.btn_clear = QPushButton("Clear")
         self.btn_clear.clicked.connect(self.clear_screen)
         top_bar.addWidget(self.btn_clear)
@@ -185,15 +324,19 @@ class EmbeddedTerminalWidget(QWidget):
         self.web_view = None
         if WEBENGINE_AVAILABLE:
             self._placeholder = QWidget()
-            self._placeholder.setStyleSheet("background-color: #300a24;")
+            self._placeholder.setStyleSheet(f"background-color: {_term_colors()[0]};")
             layout.addWidget(self._placeholder, 1)
         else:
             # Fallback for environments without WebEngine
             self.fallback_edit = QTextEdit()
             self.fallback_edit.setReadOnly(True)
             self.fallback_edit.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
-            self.fallback_edit.setStyleSheet("background-color: #300a24; color: #ffffff;")
+            bg, fg = _term_colors()
+            self.fallback_edit.setStyleSheet(f"background-color: {bg}; color: {fg};")
             layout.addWidget(self.fallback_edit, 1)
+        theme.manager.changed.connect(self._on_theme_changed)  # for "Follow app theme"
+        scheme_notifier.changed.connect(self._on_theme_changed)
+        scheme_notifier.watch_day()
 
     def start_shell(self, start_dir: Optional[str] = None):
         """Open an interactive shell. The SSH round-trips (channel, PTY, shell) run in the
@@ -326,16 +469,43 @@ class EmbeddedTerminalWidget(QWidget):
         """Create the xterm.js view on first use."""
         if not WEBENGINE_AVAILABLE or self.web_view is not None:
             return
+        mode = _term_scheme()
+        bg = _term_colors()[0]
         self.web_view = QWebEngineView()
-        self.web_view.setStyleSheet("background-color: #300a24;")
+        self.web_view.setStyleSheet(f"background-color: {bg};")
+        self.web_view.page().setBackgroundColor(QColor(bg))  # no flash of another colour
         self.bridge = PyBridge(self)
         self.channel_web = QWebChannel()
         self.channel_web.registerObject("pyBridge", self.bridge)
         self.web_view.page().setWebChannel(self.channel_web)
         self.web_view.loadFinished.connect(self._on_page_loaded)
-        self.web_view.load(QUrl.fromLocalFile(str(ASSETS_DIR / "index.html")))
+        family, size = system_mono_font()
+        url = QUrl.fromLocalFile(str(ASSETS_DIR / "index.html"))
+        query = QUrlQuery()
+        query.addQueryItem("theme", mode)
+        query.addQueryItem("font", family)
+        query.addQueryItem("size", str(size))
+        url.setQuery(query)
+        self.web_view.load(url)
         self._body_layout.replaceWidget(self._placeholder, self.web_view)
         self._placeholder.deleteLater()
+
+    def _on_theme_changed(self, _pal=None):
+        """Show the chosen colour scheme (or the app's light/dark mode with "Follow app theme")."""
+        mode = _term_scheme()
+        bg, fg = _term_colors()
+        if self.web_view is not None:
+            self.web_view.setStyleSheet(f"background-color: {bg};")
+            self.web_view.page().setBackgroundColor(QColor(bg))
+            if self._page_loaded:
+                self.web_view.page().runJavaScript(f"window.setTerminalTheme && window.setTerminalTheme('{mode}');")
+        elif getattr(self, "_placeholder", None) is not None:
+            try:
+                self._placeholder.setStyleSheet(f"background-color: {bg};")
+            except RuntimeError:
+                pass
+        if getattr(self, "fallback_edit", None) is not None:
+            self.fallback_edit.setStyleSheet(f"background-color: {bg}; color: {fg};")
 
     def _on_page_loaded(self, ok: bool):
         self._page_loaded = bool(ok)

@@ -10,47 +10,34 @@
             padding: 0;
             width: 100%;
             height: 100%;
-            background-color: #300a24;
+            background-color: var(--term-bg, #ffffff);
             overflow: hidden;
-            -webkit-font-smoothing: antialiased;
-            -moz-osx-font-smoothing: grayscale;
-            text-rendering: optimizeLegibility;
         }
         #terminal-container {
             width: 100%;
             height: 100%;
             padding: 6px 8px;
             box-sizing: border-box;
-            -webkit-font-smoothing: antialiased;
-            -moz-osx-font-smoothing: grayscale;
-            text-rendering: optimizeLegibility;
         }
         .xterm {
             height: 100%;
-            -webkit-font-smoothing: antialiased;
-            -moz-osx-font-smoothing: grayscale;
-            text-rendering: optimizeLegibility;
-        }
-        .xterm-screen, .xterm-screen canvas {
-            -webkit-font-smoothing: antialiased;
-            text-rendering: optimizeLegibility;
         }
         .xterm .xterm-viewport {
             overflow-y: auto;
         }
-        /* Custom scrollbar matching Ubuntu styling */
+        /* Scrollbar follows the terminal theme */
         .xterm-viewport::-webkit-scrollbar {
             width: 8px;
         }
         .xterm-viewport::-webkit-scrollbar-track {
-            background: #200518;
+            background: var(--term-bg, #ffffff);
         }
         .xterm-viewport::-webkit-scrollbar-thumb {
-            background: #501d3d;
+            background: var(--term-thumb, #c0bfbc);
             border-radius: 4px;
         }
         .xterm-viewport::-webkit-scrollbar-thumb:hover {
-            background: #772953;
+            background: var(--term-thumb-hover, #9a9996);
         }
     </style>
     <script src="xterm.js"></script>
@@ -60,42 +47,104 @@
 <body>
     <div id="terminal-container"></div>
     <script>
+        // Same look as the desktop's GNOME Terminal: theme and font come from NodeHop
+        // (?theme=light|dark&font=<family>&size=<px>), the app's light/dark mode and the
+        // system monospace font. GNOME Terminal uses no extra letter or line spacing.
+        const THEMES = {
+            // GNOME Terminal's default colours (system theme colours, light)
+            light: {
+                background: '#ffffff',
+                foreground: '#171421',
+                cursor: '#171421',
+                cursorAccent: '#ffffff',
+                selectionBackground: 'rgba(53, 132, 228, 0.30)',
+                black: '#171421', red: '#c01c28', green: '#26a269', yellow: '#a2734c',
+                blue: '#12488b', magenta: '#a347ba', cyan: '#2aa1b3', white: '#d0cfcc',
+                brightBlack: '#5e5c64', brightRed: '#f66151', brightGreen: '#33da7a',
+                brightYellow: '#e9ad0c', brightBlue: '#2a7bde', brightMagenta: '#c061cb',
+                brightCyan: '#33c7de', brightWhite: '#ffffff'
+            },
+            // GNOME Terminal's default colours (system theme colours, dark)
+            dark: {
+                background: '#1e1e1e',
+                foreground: '#d0cfcc',
+                cursor: '#d0cfcc',
+                cursorAccent: '#1e1e1e',
+                selectionBackground: 'rgba(120, 174, 237, 0.35)',
+                black: '#171421', red: '#c01c28', green: '#26a269', yellow: '#a2734c',
+                blue: '#12488b', magenta: '#a347ba', cyan: '#2aa1b3', white: '#d0cfcc',
+                brightBlack: '#5e5c64', brightRed: '#f66151', brightGreen: '#33da7a',
+                brightYellow: '#e9ad0c', brightBlue: '#2a7bde', brightMagenta: '#c061cb',
+                brightCyan: '#33c7de', brightWhite: '#ffffff'
+            }
+        };
+        // Classic Ubuntu terminal (aubergine) and Solarized, chosen in the terminal's Colors menu
+        THEMES.ubuntu = {
+                background: '#300a24', foreground: '#ffffff', cursor: '#ffffff', cursorAccent: '#300a24',
+                selectionBackground: 'rgba(180, 140, 200, 0.45)',
+                black: '#2e3436', red: '#cc0000', green: '#4e9a06', yellow: '#c4a000',
+                blue: '#3465a4', magenta: '#75507b', cyan: '#06989a', white: '#d3d7cf',
+                brightBlack: '#555753', brightRed: '#ef2929', brightGreen: '#8ae234',
+                brightYellow: '#fce94f', brightBlue: '#729fcf', brightMagenta: '#ad7fa8',
+                brightCyan: '#34e2e2', brightWhite: '#eeeeec'
+        };
+        THEMES.solarized_light = {
+                background: '#fdf6e3', foreground: '#657b83', cursor: '#586e75', cursorAccent: '#fdf6e3',
+                selectionBackground: 'rgba(147, 161, 161, 0.35)',
+                black: '#073642', red: '#dc322f', green: '#859900', yellow: '#b58900',
+                blue: '#268bd2', magenta: '#d33682', cyan: '#2aa198', white: '#eee8d5',
+                brightBlack: '#002b36', brightRed: '#cb4b16', brightGreen: '#586e75',
+                brightYellow: '#657b83', brightBlue: '#839496', brightMagenta: '#6c71c4',
+                brightCyan: '#93a1a1', brightWhite: '#fdf6e3'
+        };
+        THEMES.solarized_dark = {
+                background: '#002b36', foreground: '#839496', cursor: '#93a1a1', cursorAccent: '#002b36',
+                selectionBackground: 'rgba(88, 110, 117, 0.55)',
+                black: '#073642', red: '#dc322f', green: '#859900', yellow: '#b58900',
+                blue: '#268bd2', magenta: '#d33682', cyan: '#2aa198', white: '#eee8d5',
+                brightBlack: '#002b36', brightRed: '#cb4b16', brightGreen: '#586e75',
+                brightYellow: '#657b83', brightBlue: '#839496', brightMagenta: '#6c71c4',
+                brightCyan: '#93a1a1', brightWhite: '#fdf6e3'
+        };
+        const SCROLL = {
+            light: ['#c0bfbc', '#9a9996'],
+            dark: ['#5e5c64', '#77767b'],
+            ubuntu: ['#501d3d', '#772953'],
+            solarized_light: ['#93a1a1', '#839496'],
+            solarized_dark: ['#073642', '#586e75']
+        };
+        // GNOME's dark blue/red are hard to read on dark backgrounds, and Solarized's
+        // bright black/white equal its own backgrounds: let xterm.js raise contrast there
+        const CONTRAST = { light: 1, dark: 4.5, ubuntu: 3, solarized_light: 3, solarized_dark: 3 };
+        const FALLBACK_FONTS = "'Ubuntu Sans Mono', 'Ubuntu Mono', 'DejaVu Sans Mono', monospace";
+        const params = new URLSearchParams(window.location.search);
+        const startTheme = THEMES[params.get('theme')] ? params.get('theme') : 'light';
+
+        function fontStack(family) {
+            return family ? `'${family.replace(/'/g, "")}', ${FALLBACK_FONTS}` : FALLBACK_FONTS;
+        }
+
+        function applyPageColors(name) {
+            const st = document.documentElement.style;
+            st.setProperty('--term-bg', THEMES[name].background);
+            st.setProperty('--term-thumb', SCROLL[name][0]);
+            st.setProperty('--term-thumb-hover', SCROLL[name][1]);
+        }
+        applyPageColors(startTheme);
+
         const term = new Terminal({
             cursorBlink: true,
             cursorStyle: 'block',
-            fontSize: 15,
-            fontFamily: "'Ubuntu Sans Mono', 'Ubuntu Mono', 'DejaVu Sans Mono', monospace",
-            fontWeight: '400',
-            fontWeightBold: '700',
-            lineHeight: 1.25,
-            letterSpacing: 0.5,
+            fontSize: Math.max(8, Math.min(40, parseFloat(params.get('size')) || 17)),
+            fontFamily: fontStack(params.get('font')),
+            fontWeight: 'normal',
+            fontWeightBold: 'bold',
+            lineHeight: 1.0,
+            letterSpacing: 0,
             allowTransparency: false,
-            drawBoldTextInBrightColors: true,
-            minimumContrastRatio: 1,
-            theme: {
-                background: '#300a24',
-                foreground: '#f3f3f3',
-                cursor: '#ffffff',
-                cursorAccent: '#300a24',
-                selectionBackground: 'rgba(180, 140, 200, 0.45)',
-                // Ubuntu GNOME 16-color palette
-                black: '#2e3436',
-                red: '#cc0000',
-                green: '#4e9a06',
-                yellow: '#c4a000',
-                blue: '#3465a4',
-                magenta: '#75507b',
-                cyan: '#06989a',
-                white: '#d3d7cf',
-                brightBlack: '#555753',
-                brightRed: '#ef2929',
-                brightGreen: '#8ae234',
-                brightYellow: '#fce94f',
-                brightBlue: '#729fcf',
-                brightMagenta: '#ad7fa8',
-                brightCyan: '#34e2e2',
-                brightWhite: '#ffffff'
-            }
+            drawBoldTextInBrightColors: false,
+            minimumContrastRatio: CONTRAST[startTheme],
+            theme: THEMES[startTheme]
         });
 
         const fitAddon = new FitAddon.FitAddon();
@@ -159,59 +208,20 @@
             term.focus();
         };
 
-        // Theme switching support (Ubuntu Aubergine vs Modern Dark Slate)
-        window.setTerminalTheme = function(themeName) {
-            if (themeName === 'dark') {
-                term.options.theme = {
-                    background: '#16181f',
-                    foreground: '#e6edf3',
-                    cursor: '#58a6ff',
-                    cursorAccent: '#16181f',
-                    selectionBackground: 'rgba(56, 139, 253, 0.4)',
-                    black: '#16181f',
-                    red: '#ff7b72',
-                    green: '#3fb950',
-                    yellow: '#d29922',
-                    blue: '#58a6ff',
-                    magenta: '#bc8cff',
-                    cyan: '#39c5cf',
-                    white: '#b1bac4',
-                    brightBlack: '#6e7681',
-                    brightRed: '#ffa198',
-                    brightGreen: '#56d364',
-                    brightYellow: '#e3b341',
-                    brightBlue: '#79c0ff',
-                    brightMagenta: '#d2a8ff',
-                    brightCyan: '#56d4dd',
-                    brightWhite: '#f0f6fc'
-                };
-                document.body.style.backgroundColor = '#16181f';
-            } else {
-                term.options.theme = {
-                    background: '#300a24',
-                    foreground: '#ffffff',
-                    cursor: '#bbbbbb',
-                    cursorAccent: '#300a24',
-                    selectionBackground: 'rgba(180, 140, 200, 0.45)',
-                    black: '#2e3436',
-                    red: '#cc0000',
-                    green: '#4e9a06',
-                    yellow: '#c4a000',
-                    blue: '#3465a4',
-                    magenta: '#75507b',
-                    cyan: '#06989a',
-                    white: '#d3d7cf',
-                    brightBlack: '#555753',
-                    brightRed: '#ef2929',
-                    brightGreen: '#8ae234',
-                    brightYellow: '#fce94f',
-                    brightBlue: '#729fcf',
-                    brightMagenta: '#ad7fa8',
-                    brightCyan: '#34e2e2',
-                    brightWhite: '#eeeeec'
-                };
-                document.body.style.backgroundColor = '#300a24';
+        // NodeHop calls these when the terminal colours (or the app theme they follow) change
+        window.setTerminalTheme = function(name) {
+            name = THEMES[name] ? name : 'light';
+            term.options.theme = THEMES[name];
+            term.options.minimumContrastRatio = CONTRAST[name];
+            applyPageColors(name);
+        };
+
+        window.setTerminalFont = function(family, sizePx) {
+            term.options.fontFamily = fontStack(family);
+            if (sizePx) {
+                term.options.fontSize = Math.max(8, Math.min(40, sizePx));
             }
+            reportSize();
         };
 
         // Initialize WebChannel
