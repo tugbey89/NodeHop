@@ -273,12 +273,51 @@ class TestNodeHopComprehensive(unittest.TestCase):
         # Test job completion detection
         notifs = []
         monitor.notification_requested.connect(lambda title, msg: notifs.append((title, msg)))
+        monitor._send_system_notification = lambda t, m: None
+        sacct = {"out": ""}
+        mock_conn.exec_command.side_effect = lambda cmd, timeout=10: (0, sacct["out"], "")
+
+        # A failed squeue (controller hiccup) must not finish anything
+        monitor._parse_and_display_jobs("squeue: error: Socket timed out on send/recv operation",
+                                        exit_code=1)
+        self.assertEqual(monitor.table.rowCount(), 2)
+        self.assertEqual(monitor._finished, {})
 
         raw_squeue_finished = (
             "JOBID|NAME|PARTITION|USER|STATE|TIME|NODES|NODELIST(REASON)\n"
             "12346|vasp_opt|compute|your_username|PENDING|00:00:00|2|Priority\n"
         )
+        # Left out of squeue but sacct says it is still running: no notification, still active
+        sacct["out"] = "RUNNING|02:16:00\n"
         monitor._parse_and_display_jobs(raw_squeue_finished)
+        self.assertTrue(wait_until(lambda: "12345" in monitor._unconfirmed))
+        self.assertEqual(notifs, [])
+        self.assertNotIn("12345", monitor._finished)
+        self.assertEqual(monitor.table.rowCount(), 2)
+        self.assertFalse(monitor.table.item(1, 0).data(Qt.ItemDataRole.UserRole + 1))
+        # ...and it shows up again in squeue: forgotten as a suspect
+        monitor._parse_and_display_jobs(raw_squeue)
+        self.assertEqual(monitor._unconfirmed, {})
+
+        # No accounting (sacct gives nothing): finished only after two listings without it
+        sacct["out"] = ""
+        monitor._parse_and_display_jobs(raw_squeue_finished)
+        self.assertTrue(wait_until(lambda: "12345" in monitor._unconfirmed))
+        self.assertEqual(notifs, [])
+        monitor._parse_and_display_jobs(raw_squeue_finished)
+        self.assertTrue(wait_until(lambda: "12345" in monitor._finished))
+        self.assertEqual(monitor._finished["12345"]["state"], "FINISHED")
+        self.assertEqual(len(notifs), 1)
+        monitor._finished.clear()
+        monitor._notified.clear()
+        monitor._parse_and_display_jobs(raw_squeue)
+
+        # sacct confirms the end: finished right away, with its real state
+        sacct["out"] = "COMPLETED|02:20:00\n"
+        notifs.clear()
+        monitor._parse_and_display_jobs(raw_squeue_finished)
+        self.assertTrue(wait_until(lambda: "12345" in monitor._finished))
+        self.assertEqual(monitor._finished["12345"]["state"], "COMPLETED")
 
         # The finished job stays listed (below the active ones) until the user removes it
         self.assertEqual(monitor.table.rowCount(), 2)
@@ -287,6 +326,7 @@ class TestNodeHopComprehensive(unittest.TestCase):
         self.assertTrue(monitor.table.item(1, 0).data(Qt.ItemDataRole.UserRole + 1))
         # announced once the final state was looked up (sacct, in the background)
         self.assertTrue(wait_until(lambda: any("12345" in msg for title, msg in notifs)))
+        self.assertEqual(len(notifs), 1)
         monitor.table.selectRow(1)
         monitor._remove_selected_finished()
         self.assertEqual(monitor.table.rowCount(), 1)

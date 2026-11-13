@@ -109,6 +109,10 @@ class SlurmJobMonitorWidget(QWidget):
         self._baseline: Optional[Dict[str, Any]] = None  # last squeue saved for this server
         self._first_refresh = False
         self._notified: List[str] = []  # job ids already announced (never announce twice)
+        # Jobs missing from squeue whose end sacct has not confirmed yet (still shown as active)
+        self._unconfirmed: Dict[str, Dict[str, str]] = {}
+        self._gone_misses: Dict[str, int] = {}  # job id -> listings missed with no sacct answer
+        self._checking: set = set()  # job ids with a sacct lookup running
         self._is_refreshing = False
 
         self._init_ui()
@@ -203,6 +207,8 @@ class SlurmJobMonitorWidget(QWidget):
         base = _load_json_dict(ACTIVE_JOBS_FILE).get(self._origin)
         self._baseline = base if isinstance(base, dict) else None
         self._notified = [str(x) for x in (self._baseline or {}).get("notified", [])][-MAX_NOTIFIED_IDS:]
+        self._unconfirmed = {}
+        self._gone_misses = {}
         self._first_refresh = True
 
     def _save_active(self, current_jobs: Dict[str, Dict[str, str]]):
@@ -238,16 +244,67 @@ class SlurmJobMonitorWidget(QWidget):
         except Exception:
             pass
 
-    def _mark_finished(self, job: Dict[str, str], notify: bool = False):
+    def _job_left_queue(self, job: Dict[str, str]):
+        """squeue no longer lists the job. That alone does not prove it ended: a slow or
+        restarting controller can leave a running job out of one answer. So ask sacct first,
+        and only call the job finished once sacct says it is over. Without accounting
+        (sacct gives nothing) the job must be missing from two listings in a row."""
+        jid = job["id"]
+        if jid in self._checking:
+            return
+        self._checking.add(jid)
+        origin = self._origin
+        cmd = f"sacct -j {shlex.quote(jid)} -X -n -P -o State,Elapsed 2>/dev/null"
+
+        def work():
+            _code, out, _err = self.conn.exec_command(cmd, timeout=10)
+            return out
+
+        def done(out):
+            self._checking.discard(jid)
+            if self._origin != origin or not self.conn.is_connected:
+                return  # disconnected or switched server meanwhile
+            if jid in self._prev_jobs:
+                self._unconfirmed.pop(jid, None)
+                return  # back in squeue meanwhile: it never ended
+            line = next((l for l in (out or "").splitlines() if l.strip()), "")
+            parts = line.split("|")
+            state = parts[0].strip().split()[0] if parts[0].strip() else ""  # "CANCELLED by 123"
+            elapsed = parts[1].strip() if len(parts) > 1 else ""
+            if state.upper() in UNFINISHED_STATES:
+                self._gone_misses.pop(jid, None)
+                self._unconfirmed[jid] = job  # still alive: look again on the next refresh
+                self._render()
+                return
+            if not state:
+                misses = self._gone_misses.get(jid, 0) + 1
+                if misses < 2:
+                    self._gone_misses[jid] = misses
+                    self._unconfirmed[jid] = job
+                    self._render()
+                    return
+            self._gone_misses.pop(jid, None)
+            self._unconfirmed.pop(jid, None)
+            self._finish_job(job, state or "FINISHED", elapsed)
+
+        run_async(work, on_result=done, on_error=lambda _m: done(""), owner=self)
+
+    def _finish_job(self, job: Dict[str, str], state: str, elapsed: str = ""):
         jid = job["id"]
         done = dict(job)
-        done["state"] = "FINISHED"
+        done["state"] = state
+        if elapsed:
+            done["time"] = elapsed
         done["finished_at"] = time.time()
         self._finished.pop(jid, None)
         self._finished[jid] = done
-        if notify:
-            self._remember_notified(jid)
-        self._lookup_final_state(jid, notify)
+        self._save_finished()
+        self._render()
+        if jid in self._notified:
+            return
+        self._remember_notified(jid)
+        self._save_active(self._prev_jobs)
+        self._announce_finished(done)
 
     def _announce_started(self, job: Dict[str, str]):
         """A job we saw waiting in the queue has started running."""
@@ -265,41 +322,17 @@ class SlurmJobMonitorWidget(QWidget):
         self.notification_requested.emit(title, msg)
         self._send_system_notification(title, msg)
 
-    def _lookup_final_state(self, jid: str, notify: bool = False):
-        """squeue forgets a job once it ends; sacct (if accounting is enabled) knows how it ended."""
-        cmd = f"sacct -j {shlex.quote(jid)} -X -n -P -o State,Elapsed 2>/dev/null"
-
-        def announce():
-            job = self._finished.get(jid)
-            if not notify or job is None:
-                return
-            state = job.get("state", "FINISHED")
-            name = job.get("name") or jid
-            title = f"SLURM job {jid} finished" + ("" if state == "FINISHED" else f": {state}")
-            msg = f"Job {jid} ({name})" + (f"  ·  {job['time']}" if job.get("time") else "")
-            if job.get("workdir"):
-                msg += f"\n{job['workdir']}"
-            self.job_finished_notification.emit(title, msg, _state_level(state))
-            self.notification_requested.emit(title, msg)
-            self._send_system_notification(title, msg)
-
-        def work():
-            _code, out, _err = self.conn.exec_command(cmd, timeout=10)
-            return out
-
-        def done(out):
-            line = next((l for l in out.splitlines() if l.strip()), "")
-            parts = line.split("|")
-            job = self._finished.get(jid)
-            if job and parts[0].strip():
-                job["state"] = parts[0].strip().split()[0]  # "CANCELLED by 123" -> "CANCELLED"
-                if len(parts) > 1 and parts[1].strip():
-                    job["time"] = parts[1].strip()
-                self._save_finished()
-                self._render()
-            announce()
-
-        run_async(work, on_result=done, on_error=lambda _m: announce(), owner=self)
+    def _announce_finished(self, job: Dict[str, Any]):
+        jid = job["id"]
+        state = job.get("state", "FINISHED")
+        name = job.get("name") or jid
+        title = f"SLURM job {jid} finished" + ("" if state == "FINISHED" else f": {state}")
+        msg = f"Job {jid} ({name})" + (f"  ·  {job['time']}" if job.get("time") else "")
+        if job.get("workdir"):
+            msg += f"\n{job['workdir']}"
+        self.job_finished_notification.emit(title, msg, _state_level(state))
+        self.notification_requested.emit(title, msg)
+        self._send_system_notification(title, msg)
 
     # ----------------------------------------------------------- finished while away
     def _report_jobs_finished_while_away(self, current_jobs: Dict[str, Dict[str, str]]):
@@ -337,7 +370,10 @@ class SlurmJobMonitorWidget(QWidget):
                 jid, name, state, elapsed, end = (p.strip() for p in parts[:5])
                 workdir = parts[5].strip() if len(parts) > 5 else ""
                 state = state.split()[0] if state else ""
-                if not jid or jid in skip or state.upper() in UNFINISHED_STATES:
+                if not jid or jid in skip:
+                    continue
+                if state.upper() in UNFINISHED_STATES:
+                    gone.pop(jid, None)  # missing from squeue but sacct says it is still going
                     continue
                 if since and end and end[:1].isdigit() and end < since:
                     continue  # ended before we last looked
@@ -440,6 +476,8 @@ class SlurmJobMonitorWidget(QWidget):
             self._prev_jobs.clear()
             self._active = []
             self._finished = {}
+            self._unconfirmed = {}
+            self._gone_misses = {}
             self._origin = ""
             self._update_clear_button()
 
@@ -463,14 +501,14 @@ class SlurmJobMonitorWidget(QWidget):
         cmd = "squeue -u $USER -o '%i|%j|%P|%u|%T|%M|%D|%R|%Z' 2>&1"
 
         def work():
-            _code, out, err = self.conn.exec_command(cmd, timeout=10)
-            return out.strip(), err.strip()
+            code, out, err = self.conn.exec_command(cmd, timeout=10)
+            return code, out.strip(), err.strip()
 
         def done(res):
             self._is_refreshing = False
             self.btn_refresh.setEnabled(True)
-            out, err = res
-            self._parse_and_display_jobs(out)
+            code, out, err = res
+            self._parse_and_display_jobs(out, exit_code=code)
 
         def failed(msg):
             self._is_refreshing = False
@@ -479,7 +517,7 @@ class SlurmJobMonitorWidget(QWidget):
 
         run_async(work, on_result=done, on_error=failed, owner=self)
 
-    def _parse_and_display_jobs(self, raw_output: str):
+    def _parse_and_display_jobs(self, raw_output: str, exit_code: int = 0):
         lines = [line.strip() for line in raw_output.splitlines() if line.strip()]
         current_jobs: Dict[str, Dict[str, str]] = {}
 
@@ -490,8 +528,9 @@ class SlurmJobMonitorWidget(QWidget):
             self._prev_jobs.clear()
             self._render(status=False)
             return
-        if "slurm_load_jobs" in low and "error" in low:
-            # The controller did not answer: keep the list as it was, do not mark jobs finished
+        if exit_code != 0 or ("slurm_load_jobs" in low and "error" in low):
+            # squeue failed (controller busy, timeout, ...): its listing cannot be trusted, so
+            # keep the list as it was and do not mark any job finished
             self.lbl_status.setText("SLURM Jobs: the cluster did not answer (will retry)")
             return
 
@@ -520,12 +559,16 @@ class SlurmJobMonitorWidget(QWidget):
                 data_lines.append(current_jobs[job_id])
 
         # Check for completed or state-changed jobs
-        newly_finished = [jid for jid in self._prev_jobs if jid not in current_jobs]
+        for jid in current_jobs:
+            self._unconfirmed.pop(jid, None)
+            self._gone_misses.pop(jid, None)
+        gone = {jid: info for jid, info in self._prev_jobs.items() if jid not in current_jobs}
+        for jid, info in self._unconfirmed.items():
+            gone.setdefault(jid, info)
+        for prev_info in gone.values():
+            self._job_left_queue(prev_info)  # finished only once sacct confirms it
         for jid, prev_info in self._prev_jobs.items():
-            if jid not in current_jobs:
-                # Job has left the squeue (finished/completed)
-                self._mark_finished(prev_info, notify=jid not in self._notified)
-            else:
+            if jid in current_jobs:
                 curr_state = current_jobs[jid]["state"]
                 prev_state = prev_info.get("state", "")
                 if prev_state in ("PENDING", "CONFIGURING") and curr_state == "RUNNING":
@@ -537,18 +580,24 @@ class SlurmJobMonitorWidget(QWidget):
         before = list(self._finished)
         for jid in current_jobs:  # a requeued job is active again
             self._finished.pop(jid, None)
-        if list(self._finished) != before or newly_finished:
+        if list(self._finished) != before:
             self._save_finished()
         if not first:
-            self._save_active(current_jobs)  # on the first listing the away report saves it
+            # on the first listing the away report saves it; unconfirmed jobs are kept so a
+            # restart still checks how they ended
+            self._save_active({**self._unconfirmed, **current_jobs})
         self._render()
         if first:
             self._report_jobs_finished_while_away(current_jobs)
 
     def _render(self, status: bool = True):
-        active_ids = {j["id"] for j in self._active}
+        active = list(self._active)
+        active_ids = {j["id"] for j in active}
+        # missing from the last squeue but not confirmed over: keep showing it as it was
+        active += [j for jid, j in self._unconfirmed.items() if jid not in active_ids and jid not in self._finished]
+        active_ids = {j["id"] for j in active}
         finished = [j for jid, j in reversed(list(self._finished.items())) if jid not in active_ids]
-        rows = [(j, False) for j in self._active] + [(j, True) for j in finished]
+        rows = [(j, False) for j in active] + [(j, True) for j in finished]
         muted = QColor(theme.current()["text_muted"])
         cur = self.table.currentRow()
         cur_id = self.table.item(cur, 0).text() if cur >= 0 and self.table.item(cur, 0) else None
