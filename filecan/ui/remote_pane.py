@@ -16,7 +16,7 @@ from filecan.ui.quick_look_dialog import ImagePreviewDialog, DataTableDialog
 from filecan.ui.live_log_dialog import LiveLogDialog
 from filecan.ui.file_table import (
     AUTO_REFRESH_MS,
-    MIME_LOCAL, MIME_REMOTE, MIME_REMOTE_ORIGIN, BrowserPane, decode_entries, encode_entries,
+    MIME_HOST, MIME_LOCAL, MIME_REMOTE, MIME_REMOTE_ORIGIN, BrowserPane, decode_entries, encode_entries,
     make_icon_button, urls_to_paths
 )
 from filecan.ui.local_pane import unique_copy_name
@@ -34,15 +34,25 @@ class RemotePane(BrowserPane):
     """
     download_requested = pyqtSignal(list, str)  # list of remote dicts, target local dir
     upload_drop_requested = pyqtSignal(list, str)  # local paths dropped here, target remote dir
+    # entries of the other remote side of the tab (dropped or pasted here), target folder here
+    peer_copy_requested = pyqtSignal(list, str)
     connection_problem = pyqtSignal(str)
 
     COLUMNS = ["Name", "Size", "Permissions", "Modified"]
     POSIX_PATHS = True
+    PANE_TITLE, PANE_ICON = "Remote", "server"
+    ACCEPT_FORMATS = [MIME_LOCAL, MIME_HOST, "text/uri-list"]
+    OWN_FORMAT = MIME_REMOTE
+    PEER_FORMAT = MIME_HOST  # drag format of the other remote side (HostPane)
+    SEND_TEXT, SEND_ICON = "Download", "download"
+    SEND_TIP = "Download selected to the local folder"
+    EMPTY_TEXT = "Not connected\n\nOpen Sites (Ctrl+S) or use the quick connect bar above."
 
     def __init__(self, sftp_connection, parent=None):
-        super().__init__("Remote", "server", accept_formats=[MIME_LOCAL, "text/uri-list"], own_format=MIME_REMOTE,
-                         parent=parent)
+        super().__init__(self.PANE_TITLE, self.PANE_ICON, accept_formats=self.ACCEPT_FORMATS,
+                         own_format=self.OWN_FORMAT, parent=parent)
         self.conn = sftp_connection
+        self.peer_pane: Optional["RemotePane"] = None  # the other remote side of the tab, if any
         self.current_path = "/"
         self.bookmark_kind = "remote"
         self._request_id = 0
@@ -54,8 +64,7 @@ class RemotePane(BrowserPane):
         self.btn_open_ssh_terminal = make_icon_button("terminal", "Open SSH terminal here",
                                                       self.open_ssh_terminal_here)
         self.btn_new_folder = make_icon_button("folder-plus", "New folder (Ctrl+Shift+N)", self.create_folder)
-        self.btn_download = make_icon_button("download", "Download selected to the local folder",
-                                             self._download_selected)
+        self.btn_download = make_icon_button(self.SEND_ICON, self.SEND_TIP, self._download_selected)
         self.btn_download.setProperty("iconColor", "accent")
         for b in (self.btn_download, self.btn_new_folder, self.btn_open_ssh_terminal, self.btn_terminal_sync):
             self.actions_layout.addWidget(b)
@@ -77,7 +86,7 @@ class RemotePane(BrowserPane):
             self.table.set_entries([], None)
             self.footer_label.setText("")
             self.set_busy("")
-            self.show_empty("Not connected\n\nOpen Sites (Ctrl+S) or use the quick connect bar above.")
+            self.show_empty(self.EMPTY_TEXT)
 
     def show_connecting(self, label: str):
         self.subtitle_label.setText(label)
@@ -188,7 +197,7 @@ class RemotePane(BrowserPane):
     def _download_selected(self):
         sel = self.table.selected_entries()
         if not sel:
-            self.status_message_requested.emit("Select files or folders to download.")
+            self.status_message_requested.emit(f"Select files or folders to {self.SEND_TEXT.lower()}.")
             return
         self.download_requested.emit(sel, "")
 
@@ -229,7 +238,7 @@ class RemotePane(BrowserPane):
     # ----------------------------------------------------------- drag & drop
     def _make_drag_payload(self, entries: List[Dict[str, Any]]) -> QMimeData:
         md = QMimeData()
-        md.setData(MIME_REMOTE, encode_entries(entries))
+        md.setData(self.OWN_FORMAT, encode_entries(entries))
         return md
 
     # ----------------------------------------------------------- clipboard
@@ -263,6 +272,11 @@ class RemotePane(BrowserPane):
             if not entries:
                 return
             origin = bytes(md.data(MIME_REMOTE_ORIGIN)).decode("utf-8", "replace")
+            peer = self.peer_pane
+            if origin and origin != self.origin_id() and peer is not None and peer.conn.is_connected \
+                    and origin == peer.origin_id():
+                self.peer_copy_requested.emit(entries, dest)  # copied on the other side of this tab
+                return
             if origin and origin != self.origin_id():
                 self.status_message_requested.emit(
                     "Those files were copied on another server. Download them first, then paste here.")
@@ -307,6 +321,11 @@ class RemotePane(BrowserPane):
         if not self.conn.is_connected:
             self.status_message_requested.emit("Connect to a server before uploading.")
             return
+        if md.hasFormat(self.PEER_FORMAT):
+            entries = decode_entries(md.data(self.PEER_FORMAT))
+            if entries:
+                self.peer_copy_requested.emit(entries, target or self.current_path)
+            return
         paths = urls_to_paths(md)
         if paths:
             self.upload_drop_requested.emit(paths, target or self.current_path)
@@ -316,7 +335,8 @@ class RemotePane(BrowserPane):
         if not self.conn.is_connected:
             return
         if selected:
-            self.add_menu_action(menu, "Download", "download", lambda: self.download_requested.emit(selected, ""))
+            self.add_menu_action(menu, self.SEND_TEXT, self.SEND_ICON,
+                                 lambda: self.download_requested.emit(selected, ""))
             menu.addSeparator()
             if len(selected) == 1:
                 e = selected[0]
@@ -641,3 +661,44 @@ class RemotePane(BrowserPane):
                 raise RuntimeError("Some items could not be deleted:\n\n" + "\n".join(errors[:10]))
 
         self._run_remote_op(f"Deleting {len(items)} item(s)…", work, "Delete")
+
+
+
+class HostPane(RemotePane):
+    """
+    The left side of a tab when it shows another computer (over SSH/SFTP) instead of this
+    one, e.g. a PC at home. Files go between it and the server on the right through this
+    computer's memory (never its disk); everything else works like the Remote pane.
+    """
+    back_to_local_requested = pyqtSignal()
+
+    PANE_TITLE, PANE_ICON = "Other computer", "laptop"
+    ACCEPT_FORMATS = [MIME_REMOTE]
+    OWN_FORMAT = MIME_HOST
+    PEER_FORMAT = MIME_REMOTE
+    SEND_TEXT, SEND_ICON = "Send to server", "upload"
+    SEND_TIP = "Copy selected to the server folder on the right"
+    EMPTY_TEXT = "Not connected to the other computer\n\nPick one with the plug button above, or use the laptop button " \
+                 "to go back to this computer."
+
+    def __init__(self, sftp_connection, parent=None):
+        super().__init__(sftp_connection, parent)
+        self.btn_back_local = make_icon_button("laptop", "Back to this computer", self.back_to_local_requested.emit)
+        self.actions_layout.addWidget(self.btn_back_local)
+        self._on_theme_changed(theme.current())
+
+    def set_site_name(self, name: str):
+        self.title_label.setText(name or self.PANE_TITLE)
+
+    def can_paste(self, md: Optional[QMimeData]) -> bool:
+        # files from this computer cannot be uploaded to the left side (one transfer queue per tab)
+        return md is not None and self.conn.is_connected and md.hasFormat(MIME_REMOTE)
+
+    def paste_clipboard(self):
+        md = QApplication.clipboard().mimeData()
+        if md is not None and not md.hasFormat(MIME_REMOTE) and urls_to_paths(md):
+            self.status_message_requested.emit(
+                "Files from this computer can't be pasted on the other computer. Switch the left side back "
+                "to this computer to upload them.")
+            return
+        super().paste_clipboard()

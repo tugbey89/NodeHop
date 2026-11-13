@@ -89,7 +89,7 @@ class TransferModel(QAbstractTableModel):
         if role == TASK_ROLE:
             return task
         if role == Qt.ItemDataRole.DecorationRole and col == COL_TYPE:
-            return icons.icon("upload" if task.type == "upload" else "download", pal["accent"], 16)
+            return icons.icon("upload" if task.type in ("upload", "push") else "download", pal["accent"], 16)
         if role == Qt.ItemDataRole.ToolTipRole:
             if col == COL_STATUS and task.error_msg:
                 return task.error_msg

@@ -5,7 +5,7 @@ from typing import Any, Dict, List, Optional
 from PyQt6.QtCore import QByteArray, QRectF, Qt, QTimer
 from PyQt6.QtGui import QAction, QActionGroup, QColor, QIcon, QKeySequence, QPainter, QPixmap
 from PyQt6.QtWidgets import (
-    QApplication, QDialog, QFrame, QHBoxLayout, QSizePolicy, QLabel, QLineEdit, QMainWindow, QMessageBox,
+    QApplication, QDialog, QFrame, QHBoxLayout, QSizePolicy, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
     QPushButton, QStatusBar, QTabWidget, QToolButton,
     QVBoxLayout, QWidget
 )
@@ -154,6 +154,23 @@ class MainWindow(QMainWindow):
         rp.connection_problem.connect(lambda _msg: self._check_connection())
         rp.status_message_requested.connect(lambda msg, s=s: self._show_status_message(msg, s))
         s.worker.task_completed.connect(lambda task_id, s=s: self._on_transfer_task_completed(task_id, s))
+        # Left side can show another computer instead of this one
+        hp = s.host_pane
+        btn_other = make_icon_button("plug", "Use another computer on this side (over SSH)…")
+        btn_other.clicked.connect(lambda _=False, s=s, b=btn_other: self._show_host_menu(s, b))
+        lp.actions_layout.addWidget(btn_other)
+        btn_switch = make_icon_button("plug", "Switch to a different computer…")
+        btn_switch.clicked.connect(lambda _=False, s=s, b=btn_switch: self._show_host_menu(s, b))
+        hp.actions_layout.insertWidget(hp.actions_layout.indexOf(hp.btn_back_local), btn_switch)
+        hp.back_to_local_requested.connect(lambda s=s: self.use_this_computer(s))
+        hp.download_requested.connect(lambda entries, target, s=s: self._handle_relay("push", entries, target, s))
+        hp.peer_copy_requested.connect(lambda entries, target, s=s: self._handle_relay("pull", entries, target, s))
+        rp.peer_copy_requested.connect(lambda entries, target, s=s: self._handle_relay("push", entries, target, s))
+        hp.upload_drop_requested.connect(lambda _p, _t, s=s: self._show_status_message(
+            "Files from this computer can't go to the other computer. Switch the left side back to this "
+            "computer to upload them.", s))
+        hp.connection_problem.connect(lambda _msg: self._check_connection())
+        hp.status_message_requested.connect(lambda msg, s=s: self._show_status_message(msg, s))
         if tw.slurm_widget is not None:
             tw.slurm_widget.open_folder_requested.connect(lambda p, s=s: self._open_job_folder(p, s))
             tw.slurm_widget.open_terminal_requested.connect(lambda p, s=s: self._open_job_in_terminal(p, s))
@@ -679,6 +696,7 @@ class MainWindow(QMainWindow):
     def _toggle_auto_refresh(self, checked: bool):
         for s in self.sessions:
             s.local_pane.set_auto_refresh(checked)
+            s.host_pane.set_auto_refresh(checked)
             s.remote_pane.set_auto_refresh(checked)
         self.cfg.settings["auto_refresh"] = bool(checked)
         self.cfg.save_settings()
@@ -687,8 +705,10 @@ class MainWindow(QMainWindow):
         for s in self.sessions:
             s.local_pane.show_hidden = checked
             s.remote_pane.show_hidden = checked
+            s.host_pane.show_hidden = checked
             if s is not self.session:
                 s.local_pane.refresh()
+                s.host_pane.refresh()
                 if s.conn.is_connected:
                     s.remote_pane.refresh()
         self.cfg.settings["show_hidden_files"] = checked
@@ -696,7 +716,7 @@ class MainWindow(QMainWindow):
         self._refresh_all()
 
     def _refresh_all(self):
-        self.local_pane.refresh()
+        self.session.left_pane.refresh()
         if self.conn.is_connected:
             self.remote_pane.refresh()
 
@@ -737,6 +757,11 @@ class MainWindow(QMainWindow):
         dlg.exec()
 
     def open_diff_dialog(self):
+        if self.session.uses_host:
+            QMessageBox.information(self, "Directory Comparison & Sync",
+                                    "Directory comparison works between this computer and a server. Switch the "
+                                    "left side back to this computer to use it.")
+            return
         if not self.conn.is_connected:
             QMessageBox.information(self, "Directory Comparison & Sync", "Please connect to a remote server/cluster first.")
             return
@@ -970,6 +995,7 @@ class MainWindow(QMainWindow):
     def _check_connection(self):
         """Watchdog: detects dropped connections in every tab and reconnects automatically."""
         for s in list(self.sessions):
+            self._check_host_connection(s)
             if s.connecting or s.user_disconnected or s.site is None or s.closed:
                 continue
             if s.conn.check_alive():
@@ -984,6 +1010,175 @@ class MainWindow(QMainWindow):
             s.transfer_widget.log_message(
                 "WARNING", f"Connection lost — reconnecting (attempt {s.reconnect_attempts}/3)…")
             self.connect_to_site(s.site, auto=True, session=s)
+
+    # ================================================================== other computer on the left
+    def _show_host_menu(self, s: Session, anchor: QWidget):
+        """Menu of the laptop-side button: pick a saved site to show on the left instead of this computer."""
+        menu = QMenu(self)
+        title = menu.addAction("Show another computer here:")
+        title.setEnabled(False)
+        sites = [x for x in self.cfg.sites if x.get("host")]
+        for site in sites:
+            label = site.get("name") or site.get("host")
+            act = menu.addAction(icons.icon("laptop", theme.current()["text_muted"]), label)
+            act.setToolTip(f"{site.get('username', '')}@{site.get('host', '')}")
+            act.triggered.connect(lambda _=False, site=site, s=s: self.connect_host(site, s))
+        if not sites:
+            none = menu.addAction("(no saved sites yet)")
+            none.setEnabled(False)
+        menu.addSeparator()
+        act_sm = menu.addAction(icons.icon("server", theme.current()["text_muted"]), "Choose in Site Manager…")
+        act_sm.triggered.connect(lambda _=False, s=s: self._pick_host_in_site_manager(s))
+        act_qc = menu.addAction(icons.icon("zap", theme.current()["text_muted"]), "Use the quick connect fields")
+        act_qc.setToolTip("Connect the left side to the host / username / password typed in the bar above")
+        act_qc.triggered.connect(lambda _=False, s=s: self._connect_host_from_quick_fields(s))
+        menu.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
+
+    def _pick_host_in_site_manager(self, s: Session):
+        dlg = SiteManagerDialog(self.cfg, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.connect_requested and dlg.target_site_to_connect:
+            self.connect_host(dlg.target_site_to_connect, s)
+
+    def _connect_host_from_quick_fields(self, s: Session):
+        host, user = self.qc_host.text().strip(), self.qc_user.text().strip()
+        if not host or not user:
+            self._show_status_message("Type the other computer's host and username in the bar above first.", s)
+            (self.qc_host if not host else self.qc_user).setFocus()
+            return
+        use_jump = self.btn_toggle_jump.isChecked() and bool(self.qc_jump_host.text().strip())
+        self.connect_host({
+            "name": f"{user}@{host}", "host": host, "port": self.qc_port.value(), "username": user,
+            "auth_type": "password", "password": self.qc_pass.text(),
+            "use_jump": use_jump,
+            "jump_host": self.qc_jump_host.text().strip() if use_jump else "",
+            "jump_port": self.qc_jump_port.value() if use_jump else 22,
+            "jump_user": self.qc_jump_user.text().strip() if use_jump else "",
+            "jump_auth_type": "password",
+            "jump_password": self.qc_jump_pass.text() if use_jump else "",
+        }, s)
+
+    def connect_host(self, site_config: Dict[str, Any], s: Session, auto: bool = False):
+        """Show ``site_config``'s computer on the left side of tab ``s`` instead of this computer."""
+        if s.closed:
+            return
+        if s.host_connecting and not auto:
+            self._show_status_message("Already connecting to the other computer.", s)
+            return
+        if not auto and s.uses_host and s.host_conn.is_connected:
+            if s.worker.active_count() and QMessageBox.question(
+                    self, "Switch computer",
+                    "Transfers are still running or queued in this tab. Switch the left side anyway?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return
+            s.host_conn.close_async()
+        s.host_connecting = True
+        s.host_gen += 1
+        gen = s.host_gen
+        if not auto:
+            s.host_site = None
+            s.host_reconnect_attempts = 0
+        cfg = dict(site_config)
+        label = f"{cfg.get('username', '')}@{cfg.get('host', '')}"
+        if cfg.get("use_jump"):
+            label += f" via {cfg.get('jump_host')}"
+        name = cfg.get("name") or cfg.get("host") or "Other computer"
+        hp = s.host_pane
+        hp.set_site_name(name)
+        if not auto:
+            hp.set_connected_state(False)
+        hp.show_connecting(label)
+        s.left_stack.setCurrentWidget(hp)
+        self._update_left_side_ui(s)
+        s.transfer_widget.log_message("INFO", f"{'Reconnecting' if auto else 'Connecting'} left side to "
+                                              f"{name} ({label})")
+
+        def finished(res):
+            ok, message = res
+            if s.closed or gen != s.host_gen:
+                if ok:
+                    s.host_conn.close_async()  # cancelled or replaced meanwhile
+                return
+            s.host_connecting = False
+            if ok:
+                s.host_site = cfg
+                s.host_reconnect_attempts = 0
+                hp.set_connected_state(True, label)
+                target = (cfg.get("remote_dir") or "").strip()
+                if auto and hp.current_path not in ("", "/"):
+                    target = hp.current_path
+                if target:
+                    hp.navigate_to(target)
+                else:
+                    hp.go_home()
+                s.transfer_widget.log_message("SUCCESS", f"Left side: {message}")
+                if auto:
+                    s.worker.retry_failed()
+                self._update_left_side_ui(s)
+                s.worker._wake.set()  # copies waiting for this side can start
+                return
+            s.transfer_widget.log_message("ERROR", f"Left side: could not connect to {name}: {message}")
+            if auto:
+                return  # the watchdog tries again (or gives up)
+            s.host_site = None
+            self.use_this_computer(s, confirm=False)
+            QMessageBox.critical(self, "Connection error", f"Could not connect to {name}:\n\n{message}")
+
+        run_async(s.host_conn.connect, cfg, on_result=finished,
+                  on_error=lambda msg: finished((False, msg)), owner=self)
+
+    def use_this_computer(self, s: Session, confirm: bool = True):
+        """Left side back to this computer; closes the connection to the other one."""
+        with s.worker._lock:  # transfer threads add tasks meanwhile
+            relays = [t for t in s.worker.tasks.values()
+                      if t.type in ("push", "pull") and t.status in ("Queued", "Running")]
+        if confirm and relays and QMessageBox.question(
+                self, "Back to this computer",
+                f"{len(relays)} copy job(s) with the other computer are still running or queued. Stop them?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        for t in relays:
+            s.worker.cancel_task(t.id)
+        was = s.host_site
+        s.host_gen += 1
+        s.host_connecting = False
+        s.host_site = None
+        s.host_conn.close_async()
+        s.host_pane.set_connected_state(False)
+        s.left_stack.setCurrentWidget(s.local_pane)
+        s.local_pane.refresh()
+        self._update_left_side_ui(s)
+        if was:
+            s.transfer_widget.log_message("INFO", "Left side is this computer again.")
+
+    def _update_left_side_ui(self, s: Session):
+        host = s.uses_host
+        rp = s.remote_pane
+        if host:
+            name = (s.host_site or {}).get("name") or s.host_pane.title_label.text()
+            rp.btn_download.setToolTip(f"Copy selected to {name} on the left")
+        else:
+            rp.btn_download.setToolTip(rp.SEND_TIP)
+        self._update_tab(s)
+
+    def _check_host_connection(self, s: Session):
+        """Watchdog part for the left-side computer: reconnect when its link drops."""
+        if s.closed or s.host_connecting or s.host_site is None or not s.uses_host:
+            return
+        if s.host_conn.check_alive():
+            return
+        s.host_reconnect_attempts += 1
+        if s.host_reconnect_attempts > 3:
+            name = s.host_site.get("name") or s.host_site.get("host")
+            s.transfer_widget.log_message("ERROR", f"Lost the connection to {name} (left side).")
+            s.host_site = None
+            s.host_pane.set_connected_state(False)
+            s.host_pane.show_empty(f"Lost the connection to {name}\n\n"
+                                   "Pick it again with the plug button above, or go back to this computer.")
+            self._update_tab(s)
+            return
+        s.transfer_widget.log_message(
+            "WARNING", f"Left side connection lost — reconnecting (attempt {s.host_reconnect_attempts}/3)…")
+        self.connect_host(s.host_site, s, auto=True)
 
     # ================================================================== transfers
     def _handle_upload(self, local_paths: List[str], target_remote_dir: str, s: Optional[Session] = None):
@@ -1007,6 +1202,10 @@ class MainWindow(QMainWindow):
     def _handle_download(self, remote_entries: List[Dict[str, Any]], target_local_dir: str,
                          s: Optional[Session] = None):
         s = s or self.session
+        if s.uses_host:
+            # The left side is another computer: copy there instead of to this one
+            self._handle_relay("pull", remote_entries, target_local_dir, s)
+            return
         if not s.conn.is_connected:
             QMessageBox.warning(self, "Not connected", "Connect to a server before downloading files.")
             return
@@ -1019,12 +1218,32 @@ class MainWindow(QMainWindow):
                                   is_dir=bool(entry.get("is_dir")), size=int(entry.get("size") or 0))
         s.transfer_widget.tabs.setCurrentIndex(0)
 
+    def _handle_relay(self, kind: str, entries: List[Dict[str, Any]], target_dir: str, s: Session):
+        """Copy between the two remote sides of a tab, streamed through this computer.
+        ``push``: left computer -> server; ``pull``: server -> left computer."""
+        if not entries:
+            return
+        if not s.conn.is_connected:
+            QMessageBox.warning(self, "Not connected", "Connect to a server on the right side first.")
+            return
+        if not s.uses_host or not s.host_conn.is_connected:
+            QMessageBox.warning(self, "Not connected", "The other computer on the left side is not connected.")
+            return
+        dest_pane = s.remote_pane if kind == "push" else s.host_pane
+        dest_dir = target_dir or dest_pane.current_path
+        for entry in entries:
+            s.worker.add_transfer(kind, entry["path"], dest_dir,
+                                  is_dir=bool(entry.get("is_dir")), size=int(entry.get("size") or 0))
+        s.transfer_widget.tabs.setCurrentIndex(0)
+
     def _on_transfer_task_completed(self, task_id: str, s: Session):
         task = s.worker.tasks.get(task_id)
         if not task:
             return
-        if task.type == "upload":
+        if task.type in ("upload", "push"):
             s.refresh_remote_timer.start()
+        elif task.type == "pull":
+            s.refresh_host_timer.start()
         else:
             s.refresh_local_timer.start()
 

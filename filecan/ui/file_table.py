@@ -25,6 +25,7 @@ from filecan.utils.formatters import format_size, format_time
 
 MIME_REMOTE = "application/x-nodehop-remote"
 MIME_LOCAL = "application/x-nodehop-local"
+MIME_HOST = "application/x-nodehop-host"  # files dragged from another computer shown on the left
 MIME_REMOTE_ORIGIN = "application/x-nodehop-remote-origin"  # which server copied remote entries
 MIME_GNOME_COPIED = "x-special/gnome-copied-files"  # what Nautilus, Nemo and Caja paste from
 

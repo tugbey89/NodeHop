@@ -1,10 +1,12 @@
 import os
+import posixpath
 import stat
 import time
 import uuid
 import errno
 import socket
 import threading
+from contextlib import contextmanager
 from typing import Dict, List, Optional, Tuple
 
 import paramiko
@@ -17,6 +19,10 @@ LARGE_FILE_THRESHOLD = 100 * 1024 * 1024  # 100 MB
 MAX_CONCURRENT_SMALL = 4                 # Parallel transfers for small files (one SSH connection is shared)
 MAX_RETRIES = 2                          # Automatic retries on transient network errors
 PART_SUFFIX = ".nodehop-part"
+
+# Remote-to-remote copies between the two sides of a tab, streamed through this computer:
+# 'push' = left computer (peer) -> server, 'pull' = server -> left computer (peer)
+RELAY_TYPES = ("push", "pull")
 
 # Statuses
 QUEUED, RUNNING, COMPLETED, FAILED, CANCELLED = "Queued", "Running", "Completed", "Failed", "Cancelled"
@@ -32,7 +38,7 @@ class TransferTask:
 
     def __init__(self, task_type: str, src_path: str, dst_path: str, size: int = 0):
         self.id = uuid.uuid4().hex[:10]
-        self.type = task_type  # 'upload' or 'download'
+        self.type = task_type  # 'upload', 'download', 'push' or 'pull' (see RELAY_TYPES)
         self.src_path = src_path
         self.dst_path = dst_path  # destination directory (or full path)
         self.filename = os.path.basename(src_path.rstrip("/")) or src_path
@@ -94,6 +100,9 @@ class TransferWorker(QObject):
     def __init__(self, sftp_connection, max_concurrent: int = MAX_CONCURRENT_SMALL):
         super().__init__()
         self.conn = sftp_connection
+        # The other computer shown on the left of the tab (instead of this one), if any:
+        # 'push' / 'pull' tasks stream between it and ``conn``
+        self.peer = None
         self.max_concurrent = max(1, min(10, int(max_concurrent or MAX_CONCURRENT_SMALL)))
         self.tasks: Dict[str, TransferTask] = {}
         self._pending: List[TransferTask] = []
@@ -227,6 +236,8 @@ class TransferWorker(QObject):
                     if nxt.cancel_requested:
                         self._pending.pop(0)
                         continue
+                    if not all(c is not None and c.is_connected for c in self._task_conns(nxt)):
+                        break  # the left computer is (re)connecting: keep the queue order
                     if nxt.is_large:
                         if self._active:
                             break  # wait for the small ones to drain
@@ -254,6 +265,14 @@ class TransferWorker(QObject):
             self.version += 1
         self._wake.set()
 
+    def _task_conns(self, task: TransferTask) -> tuple:
+        """Connections a task needs: (source, destination) for relays, (server,) otherwise."""
+        if task.type == "push":
+            return self.peer, self.conn
+        if task.type == "pull":
+            return self.conn, self.peer
+        return (self.conn,)
+
     def _run_task(self, task: TransferTask):
         task.start_time = time.time()
         self.task_started.emit(task.id)
@@ -261,33 +280,42 @@ class TransferWorker(QObject):
             while True:
                 if task.cancel_requested:
                     raise TransferCancelled()
-                if not self.conn.is_connected:
+                conns = self._task_conns(task)
+                if not all(c is not None and c.is_connected for c in conns):
                     raise ConnectionError("Not connected to server.")
                 task.attempts += 1
-                sftp = self.conn.acquire_sftp()
-                shared = sftp is None
-                broken = False
                 try:
-                    if shared:
-                        if not self.conn.sftp:
-                            raise ConnectionError("Not connected to server.")
-                        with self.conn._lock:
-                            self._transfer(task, self.conn.sftp)
-                    else:
-                        self._transfer(task, sftp)
+                    if task.type in RELAY_TYPES:
+                        with _dedicated_sftp(conns[0]) as src, _dedicated_sftp(conns[1]) as dst:
+                            task.transferred_size = 0
+                            self._exec_relay(task, src, dst)
+                        break
+                    sftp = self.conn.acquire_sftp()
+                    shared = sftp is None
+                    broken = False
+                    try:
+                        if shared:
+                            if not self.conn.sftp:
+                                raise ConnectionError("Not connected to server.")
+                            with self.conn._lock:
+                                self._transfer(task, self.conn.sftp)
+                        else:
+                            self._transfer(task, sftp)
+                    except BaseException:
+                        broken = True
+                        raise
+                    finally:
+                        if not shared:
+                            self.conn.release_sftp(sftp, broken=broken)
                     break
                 except Exception as e:
-                    broken = True
                     if task.cancel_requested or isinstance(e, (TransferCancelled, InterruptedError)):
                         raise TransferCancelled() from e
-                    if task.attempts <= MAX_RETRIES and _is_transient(e) and self.conn.check_alive():
+                    if task.attempts <= MAX_RETRIES and _is_transient(e) and all(c.check_alive() for c in conns):
                         self.log_event.emit("WARNING", f"Retrying '{task.filename}' after error: {e}")
                         time.sleep(1.0 * task.attempts)
                         continue
                     raise
-                finally:
-                    if not shared:
-                        self.conn.release_sftp(sftp, broken=broken)
 
             task.status = COMPLETED
             task.transferred_size = task.total_size
@@ -295,7 +323,8 @@ class TransferWorker(QObject):
             task.eta = 0.0
             self.task_completed.emit(task.id)
             elapsed = max(0.001, time.time() - task.start_time)
-            self.log_event.emit("SUCCESS", f"{'Uploaded' if task.type == 'upload' else 'Downloaded'} "
+            verb = {"upload": "Uploaded", "download": "Downloaded"}.get(task.type, "Copied")
+            self.log_event.emit("SUCCESS", f"{verb} "
                                            f"'{task.filename}' ({_fmt_size(task.total_size)} in {elapsed:.1f} s)")
         except TransferCancelled:
             task.status = CANCELLED
@@ -475,6 +504,68 @@ class TransferWorker(QObject):
                 pass
         os.replace(part_path, local_path)
 
+    RELAY_CHUNK = 1024 * 1024
+
+    def _exec_relay(self, task: TransferTask, src_sftp: paramiko.SFTPClient, dst_sftp: paramiko.SFTPClient):
+        """Server-to-server copy streamed through this computer (nothing is written to its disk)."""
+        src_path = task.src_path
+        dst_path = task.dst_path
+        sst = src_sftp.stat(src_path)
+        task.total_size = int(sst.st_size or 0)
+
+        existing_mode = None
+        try:
+            dstst = dst_sftp.stat(dst_path)
+            if stat.S_ISDIR(dstst.st_mode):
+                dst_path = dst_path.rstrip("/") + "/" + posixpath.basename(src_path.rstrip("/"))
+                dstst = dst_sftp.stat(dst_path)  # IOError: not there yet
+            if not stat.S_ISDIR(dstst.st_mode):
+                existing_mode = stat.S_IMODE(dstst.st_mode)
+        except IOError:
+            pass
+
+        # Same ".nodehop-part" + rename scheme as uploads: never a truncated file under the real name
+        part_path = dst_path + PART_SUFFIX
+        resume_offset = 0
+        try:
+            part_size = dst_sftp.stat(part_path).st_size or 0
+            if 0 < part_size < task.total_size:
+                resume_offset = part_size
+        except IOError:
+            pass
+        if resume_offset:
+            self.log_event.emit("INFO", f"Resuming copy of '{task.filename}' from {format_size(resume_offset)}...")
+
+        cb = self._make_callback(task)
+        with src_sftp.open(src_path, "rb") as rf:
+            rf.seek(resume_offset)
+            if task.total_size > resume_offset:
+                rf.prefetch(task.total_size)  # read-ahead: no round trip per chunk
+            with dst_sftp.open(part_path, "r+b" if resume_offset else "wb") as wf:
+                wf.seek(resume_offset)
+                wf.set_pipelined(True)
+                transferred = resume_offset
+                cb(transferred, task.total_size)
+                while transferred < task.total_size:
+                    if task.cancel_requested or not self.is_running:
+                        raise TransferCancelled()
+                    chunk = rf.read(min(self.RELAY_CHUNK, task.total_size - transferred))
+                    if not chunk:
+                        break
+                    wf.write(chunk)
+                    transferred += len(chunk)
+                    cb(transferred, task.total_size)
+        got = dst_sftp.stat(part_path).st_size
+        if got != task.total_size:
+            raise IOError(f"size mismatch after copy ({got} of {task.total_size} bytes) - socket closed?")
+        try:
+            dst_sftp.utime(part_path, (sst.st_atime or time.time(), sst.st_mtime))
+            mode = existing_mode if existing_mode is not None else (stat.S_IMODE(sst.st_mode or 0o644) & ~0o022)
+            dst_sftp.chmod(part_path, mode)
+        except IOError:
+            pass
+        replace_remote_file(dst_sftp, part_path, dst_path)
+
     def _expand_directory_safe(self, task_type: str, src: str, dst: str):
         try:
             count = self._expand_directory(task_type, src, dst, visited=set(), depth=0)
@@ -487,6 +578,8 @@ class TransferWorker(QObject):
         if depth > 64 or not self.is_running:
             return 0
         count = 0
+        if task_type in RELAY_TYPES:
+            return self._expand_relay_directory(task_type, src, dst, visited, depth)
         if task_type == "upload":
             dir_name = os.path.basename(src.rstrip("/"))
             target_remote_dir = dst.rstrip("/") + "/" + dir_name
@@ -535,21 +628,70 @@ class TransferWorker(QObject):
                     count += 1
         return count
 
-    def _remote_mkdir(self, path: str):
-        with self.conn._lock:
-            if not self.conn.sftp:
+    def _expand_relay_directory(self, task_type: str, src: str, dst: str, visited: set, depth: int) -> int:
+        if depth > 64 or not self.is_running:
+            return 0
+        src_conn, dst_conn = self._task_conns(TransferTask(task_type, src, dst))
+        if src_conn is None or dst_conn is None:
+            raise ConnectionError("Not connected to both computers.")
+        try:
+            with src_conn._lock:
+                real = src_conn.sftp.normalize(src) if src_conn.sftp else src
+        except Exception:
+            real = src
+        if real in visited:
+            self.log_event.emit("WARNING", f"Skipped symlink loop: {src}")
+            return 0
+        visited.add(real)
+        target_dir = dst.rstrip("/") + "/" + posixpath.basename(src.rstrip("/"))
+        self._remote_mkdir(target_dir, dst_conn)
+        try:
+            items = src_conn.list_dir(src, show_hidden=True)
+        except Exception as e:
+            self.log_event.emit("WARNING", f"Could not list folder '{src}': {e}")
+            return 0
+        count = 0
+        for item in items:
+            if item["is_dir"]:
+                count += self._expand_relay_directory(task_type, item["path"], target_dir, visited, depth + 1)
+            else:
+                self._enqueue(task_type, item["path"], target_dir, size=item["size"])
+                count += 1
+        return count
+
+    def _remote_mkdir(self, path: str, conn=None):
+        conn = conn or self.conn
+        with conn._lock:
+            if not conn.sftp:
                 raise ConnectionError("Not connected to server.")
             try:
-                self.conn.sftp.mkdir(path)
+                conn.sftp.mkdir(path)
             except IOError:
                 # Most likely "already exists" - verify it really is a directory
                 try:
-                    if not stat.S_ISDIR(self.conn.sftp.stat(path).st_mode):
+                    if not stat.S_ISDIR(conn.sftp.stat(path).st_mode):
                         raise IOError(f"Remote path exists and is not a folder: {path}")
                 except IOError as e:
                     if "not a folder" in str(e):
                         raise
                     self.log_event.emit("WARNING", f"Could not create remote folder '{path}': {e}")
+
+
+@contextmanager
+def _dedicated_sftp(conn):
+    """An SFTP session from ``conn``'s pool for one relay copy. Never falls back to the shared
+    session: holding two connections' locks at once could deadlock a push against a pull."""
+    sftp = conn.acquire_sftp()
+    if sftp is None:
+        raise ConnectionError("Could not open an SFTP session - socket closed?")
+    broken = False
+    try:
+        yield sftp
+    except BaseException:
+        broken = True
+        raise
+    finally:
+        conn.release_sftp(sftp, broken=broken)
 
 
 def _fmt_size(n: int) -> str:
