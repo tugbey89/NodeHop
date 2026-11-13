@@ -3,9 +3,10 @@ The NodeHop logo, recolored to the active accent color.
 
 The brand SVGs in assets/brand are drawn in red (#e11d48 tile and arrow, with
 #fda4af / #fecdd3 for the ghost trail). Here those colors are swapped for the
-current accent so the header logo and the window/taskbar icon follow
-View > Accent color.
+current accent so the header logo, the window/taskbar icon and the installed launcher
+(app grid, dock) follow View > Accent color.
 """
+import os
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -75,3 +76,47 @@ def wordmark_html(palette: Optional[Dict[str, str]] = None) -> str:
     pal = palette or theme.current()
     return (f"<span style='color:{pal['text']}'>Node</span>"
             f"<span style='color:{pal['accent']}'>Hop</span>")
+
+
+# ---------------------------------------------------------------- launcher / dock icon
+_DATA_HOME = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+_LAUNCHER_ICON_DIR = _DATA_HOME / "icons" / "nodehop"
+
+
+def update_launcher_icon(palette: Optional[Dict[str, str]] = None) -> bool:
+    """Recolour the icon of the installed launcher (install_desktop.sh) to the accent, so the
+    app grid and a NodeHop pinned to the dock change colour too (the dock shows the
+    launcher's icon, not the window's).
+
+    The launcher points straight at an SVG file, one per accent. With an icon *name*, GNOME
+    Shell looked the new name up before its icon theme had noticed the new files and showed
+    the generic gear for a few seconds; a file path is loaded at once, and a new path per
+    accent avoids the cached old image. Returns False when no launcher is installed or it
+    could not be updated."""
+    desktop = _DATA_HOME / "applications" / "nodehop.desktop"
+    if not desktop.is_file():
+        return False
+    pal = palette or theme.current()
+    accent = pal.get("accent_name", theme.DEFAULT_ACCENT)
+    icon_path = _LAUNCHER_ICON_DIR / f"nodehop-{accent}.svg"
+    try:
+        text = desktop.read_text(encoding="utf-8")
+        _LAUNCHER_ICON_DIR.mkdir(parents=True, exist_ok=True)
+        tmp_icon = icon_path.with_suffix(".svg.tmp")
+        tmp_icon.write_bytes(logo_svg("full", pal))
+        os.replace(tmp_icon, icon_path)  # the file is complete before the launcher names it
+
+        lines = text.splitlines()
+        previous = next((l[5:].strip() for l in lines if l.startswith("Icon=")), "")
+        new_lines = [f"Icon={icon_path}" if l.startswith("Icon=") else l for l in lines]
+        if new_lines != lines:
+            tmp = desktop.with_suffix(".desktop.tmp")
+            tmp.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+            os.replace(tmp, desktop)
+        # Keep the icon the dock may still be showing (the previous one); drop older ones
+        for old in _LAUNCHER_ICON_DIR.glob("nodehop-*.svg"):
+            if old != icon_path and str(old) != previous:
+                old.unlink(missing_ok=True)
+    except OSError:
+        return False
+    return True

@@ -578,6 +578,7 @@ class MainWindow(QMainWindow):
         self.cfg.save_settings()
         theme.manager.apply(theme.current()["name"], accent)
         self.accent_actions[accent].setChecked(True)
+        brand.update_launcher_icon()  # the icon pinned to the dock / in the app grid
 
     def _toggle_theme(self):
         self.set_theme("light" if theme.current()["name"] == "dark" else "dark")
