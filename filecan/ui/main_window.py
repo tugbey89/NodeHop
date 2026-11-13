@@ -76,6 +76,7 @@ class MainWindow(QMainWindow):
         self._init_central_ui()
         self._init_statusbar()
         self._connect_signals()
+        self._prepare_gl_surface()
         self.toasts = ToastManager(self)
         self.toasts.history_changed.connect(self._update_bell)
         self._update_bell()
@@ -98,6 +99,22 @@ class MainWindow(QMainWindow):
         # Saved sites marked "Open at startup" connect by themselves, each in its own tab
         QTimer.singleShot(250, self._open_startup_sites)
         self._set_status("idle", "Not connected")
+
+    def _prepare_gl_surface(self):
+        """Open the window with an OpenGL surface from the start. The SSH Terminal's xterm.js
+        view (QtWebEngine) is created on first use; adding the first such view to a window
+        already on screen made Qt destroy and recreate the whole window (it vanished and came
+        back). A hidden 1x1 OpenGL widget costs one small GL context, not a Chromium start."""
+        from filecan.ui.embedded_terminal import WEBENGINE_AVAILABLE
+        if not WEBENGINE_AVAILABLE:
+            return
+        try:
+            from PyQt6.QtOpenGLWidgets import QOpenGLWidget
+        except ImportError:
+            return
+        self._gl_anchor = QOpenGLWidget(self)
+        self._gl_anchor.setFixedSize(1, 1)
+        self._gl_anchor.hide()
 
     # ================================================================== sessions (tabs)
     @property
