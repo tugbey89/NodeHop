@@ -66,11 +66,13 @@
 
 ### 1. Launch NodeHop
 
-Launch directly from the terminal:
+Launch from the terminal on Linux:
 ```bash
-./run.sh
+./platforms/linux/run.sh
 ```
-Or install the launcher once with `./install_desktop.sh` and open **NodeHop** from your desktop application launcher.
+Or install the launcher once with `./platforms/linux/install_desktop.sh` and open **NodeHop** from your desktop application launcher.
+
+Windows (`platforms\windows\run.bat`) and macOS (`platforms/macos/run.command`) launchers are in [platforms/](platforms/README.md); they are not tested yet.
 
 ---
 
