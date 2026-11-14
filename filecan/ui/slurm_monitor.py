@@ -228,6 +228,10 @@ class SlurmJobMonitorWidget(QWidget):
         except Exception:
             pass
 
+    def _tracked_jobs(self) -> Dict[str, Dict[str, str]]:
+        """Jobs to remember as active: the last squeue plus those whose end is unconfirmed."""
+        return {**self._unconfirmed, **self._prev_jobs}
+
     def _remember_notified(self, jid: str):
         if jid not in self._notified:
             self._notified.append(jid)
@@ -252,6 +256,10 @@ class SlurmJobMonitorWidget(QWidget):
         and only call the job finished once sacct says it is over. Without accounting
         (sacct gives nothing) the job must be missing from two listings in a row."""
         jid = job["id"]
+        # Keep it as "unconfirmed" (shown and saved as active) until sacct answers: if the
+        # answer never comes (connection lost, app closed) the next connection still knows
+        # the job was running and reports how it ended
+        self._unconfirmed.setdefault(jid, job)
         if jid in self._checking:
             return
         self._checking.add(jid)
@@ -306,7 +314,7 @@ class SlurmJobMonitorWidget(QWidget):
         if jid in self._notified:
             return
         self._remember_notified(jid)
-        self._save_active(self._prev_jobs)
+        self._save_active(self._tracked_jobs())
         self._announce_finished(done)
 
     def _announce_started(self, job: Dict[str, str]):
@@ -397,7 +405,7 @@ class SlurmJobMonitorWidget(QWidget):
             if gen != self._conn_gen or origin != self._origin or not self.conn.is_connected:
                 return
             if not jobs:
-                self._save_active(self._prev_jobs)
+                self._save_active(self._tracked_jobs())
                 return
             items = []
             for jid, job in jobs.items():
@@ -418,7 +426,7 @@ class SlurmJobMonitorWidget(QWidget):
                 self._finished[job["id"]] = job
                 self._remember_notified(job["id"])
             self._save_finished()
-            self._save_active(self._prev_jobs)
+            self._save_active(self._tracked_jobs())
             self._render()
 
             n = len(items)

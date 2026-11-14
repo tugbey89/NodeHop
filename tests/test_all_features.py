@@ -290,7 +290,7 @@ class TestNodeHopComprehensive(unittest.TestCase):
         # Left out of squeue but sacct says it is still running: no notification, still active
         sacct["out"] = "RUNNING|02:16:00\n"
         monitor._parse_and_display_jobs(raw_squeue_finished)
-        self.assertTrue(wait_until(lambda: "12345" in monitor._unconfirmed))
+        self.assertTrue(wait_until(lambda: "12345" in monitor._unconfirmed and not monitor._checking))
         self.assertEqual(notifs, [])
         self.assertNotIn("12345", monitor._finished)
         self.assertEqual(monitor.table.rowCount(), 2)
@@ -302,7 +302,7 @@ class TestNodeHopComprehensive(unittest.TestCase):
         # No accounting (sacct gives nothing): finished only after two listings without it
         sacct["out"] = ""
         monitor._parse_and_display_jobs(raw_squeue_finished)
-        self.assertTrue(wait_until(lambda: "12345" in monitor._unconfirmed))
+        self.assertTrue(wait_until(lambda: "12345" in monitor._unconfirmed and not monitor._checking))
         self.assertEqual(notifs, [])
         monitor._parse_and_display_jobs(raw_squeue_finished)
         self.assertTrue(wait_until(lambda: "12345" in monitor._finished))
@@ -1091,6 +1091,53 @@ class TestBugFixRegressions(unittest.TestCase):
             sent_cmd = conn.exec_command.call_args[0][0]
             self.assertIn("'12345;rm -rf /'", sent_cmd)
         mon.close()
+
+    def test_slurm_job_end_not_lost_when_sacct_check_is_cut_off(self):
+        """A job leaves squeue, but the connection drops before sacct confirms its end.
+        It must still be reported on the next connection, even though by then the saved
+        'last seen' time is later than the job's end (so sacct -S no longer lists it)."""
+        import json as _json
+        from pathlib import Path
+        from filecan.ui import slurm_monitor as sm
+
+        cfg = tempfile.mkdtemp(prefix="slurm_cfg_")
+        squeue = {"out": "777|calc|short|u|RUNNING|1:00|1|n01|/w\n"}
+        held = []  # sacct -j lookups that never got an answer
+
+        conn = MagicMock()
+        conn.is_connected = True
+        conn.current_site_info = {"host": "hpc-lost", "port": 22, "username": "u"}
+
+        def exec_command(cmd, timeout=30):
+            if cmd.startswith("squeue"):
+                return 0, squeue["out"], ""
+            return 0, "", ""  # away report: sacct lists nothing (job ended before 'since')
+        conn.exec_command.side_effect = exec_command
+
+        def fake_run_async(fn, on_result=None, on_error=None, owner=None):
+            if getattr(fn, "__qualname__", "").startswith("SlurmJobMonitorWidget._job_left_queue"):
+                held.append(on_result)  # cut off: the answer never arrives
+                return
+            on_result(fn())
+
+        with patch.object(sm, "ACTIVE_JOBS_FILE", Path(cfg) / "active.json"), \
+                patch.object(sm, "FINISHED_JOBS_FILE", Path(cfg) / "finished.json"), \
+                patch.object(sm, "run_async", side_effect=fake_run_async):
+            mon = sm.SlurmJobMonitorWidget(conn)
+            reports = []
+            mon.away_report_requested.connect(lambda t, m, lvl: reports.append(m))
+            mon.set_connected_state(True)      # first listing: job 777 running
+            squeue["out"] = ""
+            mon.refresh_jobs()                 # 777 gone, sacct lookup pending
+            self.assertEqual(len(held), 1)
+            saved = _json.loads((Path(cfg) / "active.json").read_text())["u@hpc-lost:22"]
+            self.assertIn("777", saved["jobs"], "job awaiting confirmation dropped from saved state")
+
+            mon.set_connected_state(False)     # connection lost before sacct answered
+            mon.set_connected_state(True)      # next connection: away report
+            self.assertTrue(any("777" in m for m in reports), reports)
+            mon.close()
+        shutil.rmtree(cfg, ignore_errors=True)
 
     def test_embedded_terminal_shell_gen_drops_stale_callback(self):
         from filecan.ui.embedded_terminal import EmbeddedTerminalWidget
