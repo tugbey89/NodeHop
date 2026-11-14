@@ -6,7 +6,8 @@ generated from a palette so light and dark themes always stay consistent.
 Widgets can look up the active palette through ``theme.current()`` and listen
 to ``theme.manager.changed`` to re-tint icons.
 """
-from typing import Dict
+from datetime import date
+from typing import Dict, Optional
 
 from PyQt6.QtCore import QObject, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QPalette
@@ -98,6 +99,23 @@ ACCENTS = {
                         ("#d4d4d8", "#e4e4e7", "#2a2a2e", "#18181b", "#3f3f46", "#fafafa")),
 }
 DEFAULT_ACCENT = "red"
+
+# Accent setting "daily" (the default) shows another accent each day, in this order; the
+# order alternates warm and cool hues so consecutive days look clearly different.
+DAILY_ACCENT = "daily"
+DAILY_ACCENTS = ("red", "blue", "amber", "violet", "green", "pink", "teal", "orange", "indigo")
+
+
+def daily_accent(day: Optional[date] = None) -> str:
+    """Today's accent for "Different every day"."""
+    return DAILY_ACCENTS[(day or date.today()).toordinal() % len(DAILY_ACCENTS)]
+
+
+def resolve_accent(setting: Optional[str]) -> str:
+    """The accent preset a saved "accent" setting stands for today ("daily" resolved)."""
+    if setting == DAILY_ACCENT:
+        return daily_accent()
+    return setting if setting in ACCENTS else DEFAULT_ACCENT
 
 
 def make_palette(mode: str, accent: str = DEFAULT_ACCENT) -> Dict[str, str]:

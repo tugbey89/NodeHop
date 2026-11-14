@@ -24,6 +24,7 @@ class Session:
         self.conn = SftpConnection()
         self.conn.keepalive_interval = int(settings.get("keepalive_interval", 30) or 30)
         self.worker = TransferWorker(self.conn, settings.get("max_concurrent_transfers", 4))
+        self.worker.direct_enabled = bool(settings.get("direct_server_copy", True))
 
         show_hidden = bool(settings.get("show_hidden_files", False))
         auto_refresh = bool(settings.get("auto_refresh", True))
@@ -52,6 +53,8 @@ class Session:
         if self.transfer_widget.terminal_widget is not None:
             # the terminal follows this tab's Remote pane, not whichever tab is on screen
             self.transfer_widget.terminal_widget.remote_pane = self.remote_pane
+            # second shell on the left-side computer, switchable in the same tab
+            self.transfer_widget.terminal_box.set_left_connection(self.host_conn, self.host_pane)
 
         # Workspace: [local | remote] above the bottom panel; this widget is the tab page
         self.h_splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -141,6 +144,8 @@ class Session:
         self.remote_pane.set_auto_refresh(False)
         self.local_pane.set_auto_refresh(False)
         self.transfer_widget.set_connected_state(False)
+        if self.transfer_widget.terminal_box is not None:
+            self.transfer_widget.terminal_box.set_left_available(False)  # left-side computer's shell
         self.worker.stop()
         self.conn.close_async()  # never block the window on a slow or dead link
         self.host_gen += 1

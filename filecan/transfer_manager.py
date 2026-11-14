@@ -12,6 +12,7 @@ from typing import Dict, List, Optional, Tuple
 import paramiko
 from PyQt6.QtCore import QObject, pyqtSignal
 
+from filecan import direct_copy
 from filecan.sftp_engine import replace_remote_file
 from filecan.utils.formatters import format_size
 
@@ -53,6 +54,7 @@ class TransferTask:
         self.attempts = 0
         self.cancel_requested = False
         self.is_large = self.total_size >= LARGE_FILE_THRESHOLD
+        self.direct = False  # relay copy currently sent server to server (not through this computer)
 
     @property
     def progress(self) -> float:
@@ -103,6 +105,9 @@ class TransferWorker(QObject):
         # The other computer shown on the left of the tab (instead of this one), if any:
         # 'push' / 'pull' tasks stream between it and ``conn``
         self.peer = None
+        # Relay copies: let the servers send to each other when they can (agent forwarding)
+        self.direct_enabled = True
+        self.direct_routes = direct_copy.DirectRoutes()
         self.max_concurrent = max(1, min(10, int(max_concurrent or MAX_CONCURRENT_SMALL)))
         self.tasks: Dict[str, TransferTask] = {}
         self._pending: List[TransferTask] = []
@@ -288,7 +293,7 @@ class TransferWorker(QObject):
                     if task.type in RELAY_TYPES:
                         with _dedicated_sftp(conns[0]) as src, _dedicated_sftp(conns[1]) as dst:
                             task.transferred_size = 0
-                            self._exec_relay(task, src, dst)
+                            self._exec_relay(task, src, dst, conns[0], conns[1])
                         break
                     sftp = self.conn.acquire_sftp()
                     shared = sftp is None
@@ -324,8 +329,9 @@ class TransferWorker(QObject):
             self.task_completed.emit(task.id)
             elapsed = max(0.001, time.time() - task.start_time)
             verb = {"upload": "Uploaded", "download": "Downloaded"}.get(task.type, "Copied")
+            how = ", server to server" if task.direct else ""
             self.log_event.emit("SUCCESS", f"{verb} "
-                                           f"'{task.filename}' ({_fmt_size(task.total_size)} in {elapsed:.1f} s)")
+                                           f"'{task.filename}' ({_fmt_size(task.total_size)} in {elapsed:.1f} s{how})")
         except TransferCancelled:
             task.status = CANCELLED
             task.speed = 0.0
@@ -506,8 +512,11 @@ class TransferWorker(QObject):
 
     RELAY_CHUNK = 1024 * 1024
 
-    def _exec_relay(self, task: TransferTask, src_sftp: paramiko.SFTPClient, dst_sftp: paramiko.SFTPClient):
-        """Server-to-server copy streamed through this computer (nothing is written to its disk)."""
+    def _exec_relay(self, task: TransferTask, src_sftp: paramiko.SFTPClient, dst_sftp: paramiko.SFTPClient,
+                    src_conn=None, dst_conn=None):
+        """Server-to-server copy: directly between the servers when they can reach each other
+        (see filecan.direct_copy), else streamed through this computer (nothing is written to
+        its disk)."""
         src_path = task.src_path
         dst_path = task.dst_path
         sst = src_sftp.stat(src_path)
@@ -537,24 +546,29 @@ class TransferWorker(QObject):
             self.log_event.emit("INFO", f"Resuming copy of '{task.filename}' from {format_size(resume_offset)}...")
 
         cb = self._make_callback(task)
-        with src_sftp.open(src_path, "rb") as rf:
-            rf.seek(resume_offset)
-            if task.total_size > resume_offset:
-                rf.prefetch(task.total_size)  # read-ahead: no round trip per chunk
-            with dst_sftp.open(part_path, "r+b" if resume_offset else "wb") as wf:
-                wf.seek(resume_offset)
-                wf.set_pipelined(True)
-                transferred = resume_offset
-                cb(transferred, task.total_size)
-                while transferred < task.total_size:
-                    if task.cancel_requested or not self.is_running:
-                        raise TransferCancelled()
-                    chunk = rf.read(min(self.RELAY_CHUNK, task.total_size - transferred))
-                    if not chunk:
-                        break
-                    wf.write(chunk)
-                    transferred += len(chunk)
+        if (self.direct_enabled and src_conn is not None and dst_conn is not None
+                and task.total_size - resume_offset >= direct_copy.DIRECT_MIN_SIZE):
+            resume_offset = self._try_direct(task, src_conn, dst_conn, src_path, part_path,
+                                             resume_offset, dst_sftp, cb)
+        if resume_offset < task.total_size:  # (the direct copy may have sent it all)
+            with src_sftp.open(src_path, "rb") as rf:
+                rf.seek(resume_offset)
+                if task.total_size > resume_offset:
+                    rf.prefetch(task.total_size)  # read-ahead: no round trip per chunk
+                with dst_sftp.open(part_path, "r+b" if resume_offset else "wb") as wf:
+                    wf.seek(resume_offset)
+                    wf.set_pipelined(True)
+                    transferred = resume_offset
                     cb(transferred, task.total_size)
+                    while transferred < task.total_size:
+                        if task.cancel_requested or not self.is_running:
+                            raise TransferCancelled()
+                        chunk = rf.read(min(self.RELAY_CHUNK, task.total_size - transferred))
+                        if not chunk:
+                            break
+                        wf.write(chunk)
+                        transferred += len(chunk)
+                        cb(transferred, task.total_size)
         got = dst_sftp.stat(part_path).st_size
         if got != task.total_size:
             raise IOError(f"size mismatch after copy ({got} of {task.total_size} bytes) - socket closed?")
@@ -565,6 +579,32 @@ class TransferWorker(QObject):
         except IOError:
             pass
         replace_remote_file(dst_sftp, part_path, dst_path)
+
+    def _try_direct(self, task: TransferTask, src_conn, dst_conn, src_path: str, part_path: str,
+                    offset: int, dst_sftp: paramiko.SFTPClient, cb) -> int:
+        """Send the file server to server if possible. Returns the offset the copy through this
+        computer continues from (the full size when the direct copy finished)."""
+        mode, _note = self.direct_routes.route(src_conn, dst_conn, self.log_event.emit)
+        if mode is None:
+            return offset
+        task.direct = True
+        try:
+            direct_copy.copy_direct(mode, src_conn, dst_conn, src_path, part_path, offset,
+                                    lambda: dst_sftp.stat(part_path).st_size or 0,
+                                    lambda size: cb(size, task.total_size))
+        except direct_copy.DirectUnavailable as e:
+            task.direct = False
+            self.log_event.emit("WARNING", f"Direct copy of '{task.filename}' stopped ({e}); "
+                                           f"continuing through this computer.")
+        except Exception:
+            task.direct = False
+            raise
+        try:
+            done = dst_sftp.stat(part_path).st_size or 0
+        except IOError:
+            return 0
+        # Continue from what arrived (a longer file than expected is copied again)
+        return done if done <= task.total_size else 0
 
     def _expand_directory_safe(self, task_type: str, src: str, dst: str):
         try:

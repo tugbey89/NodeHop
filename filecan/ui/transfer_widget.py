@@ -11,7 +11,7 @@ from PyQt6.QtWidgets import (
 
 from filecan.transfer_manager import CANCELLED, COMPLETED, FAILED, QUEUED, RUNNING
 from filecan.ui import icons, theme
-from filecan.ui.embedded_terminal import EmbeddedTerminalWidget
+from filecan.ui.embedded_terminal import EmbeddedTerminalWidget, TerminalSwitcher
 from filecan.ui.slurm_monitor import SlurmJobMonitorWidget
 from filecan.utils.formatters import format_eta, format_size, format_speed
 
@@ -121,7 +121,8 @@ class TransferModel(QAbstractTableModel):
             return format_eta(task.eta) if task.status == RUNNING else ""
         if col == COL_STATUS:
             if task.status == RUNNING:
-                return "Transferring" + (f" (try {task.attempts})" if task.attempts > 1 else "")
+                verb = "Copying server to server" if getattr(task, "direct", False) else "Transferring"
+                return verb + (f" (try {task.attempts})" if task.attempts > 1 else "")
             if task.status == FAILED:
                 return "Failed: " + (task.error_msg.splitlines()[0][:80] if task.error_msg else "error")
             if task.status == COMPLETED:
@@ -178,7 +179,8 @@ class TransferWidget(QFrame):
         self.setObjectName("card")
         self.worker = transfer_worker
         self.conn = sftp_connection
-        self.terminal_widget: Optional[EmbeddedTerminalWidget] = None
+        self.terminal_widget: Optional[EmbeddedTerminalWidget] = None  # the server's terminal
+        self.terminal_box: Optional[TerminalSwitcher] = None  # tab page: server / left-side terminals
         self.slurm_widget: Optional[SlurmJobMonitorWidget] = None
         self.model = TransferModel(transfer_worker, self)
         self._init_ui()
@@ -209,7 +211,7 @@ class TransferWidget(QFrame):
         if not is_connected and self.terminal_widget:
             self.terminal_widget.close_shell()
         elif is_connected and self.terminal_widget:
-            if self.tabs.currentWidget() == self.terminal_widget:
+            if self.tabs.currentWidget() is self.terminal_box and not self.terminal_box.showing_left:
                 self.terminal_widget.start_shell()
 
     def _init_ui(self):
@@ -276,8 +278,9 @@ class TransferWidget(QFrame):
 
         # SSH Terminal
         if self.conn is not None:
-            self.terminal_widget = EmbeddedTerminalWidget(self.conn, self)
-            self.tabs.addTab(self.terminal_widget, "SSH Terminal")
+            self.terminal_box = TerminalSwitcher(self.conn, self)
+            self.terminal_widget = self.terminal_box.right
+            self.tabs.addTab(self.terminal_box, "SSH Terminal")
 
             # SLURM Monitor
             self.slurm_widget = SlurmJobMonitorWidget(self.conn, self)
@@ -319,10 +322,11 @@ class TransferWidget(QFrame):
 
     def _on_tab_changed(self, index: int):
         current_widget = self.tabs.widget(index)
-        if current_widget == self.terminal_widget and self.terminal_widget:
-            if self.conn and self.conn.is_connected:
-                if not (self.terminal_widget.channel and not self.terminal_widget.channel.closed):
-                    self.terminal_widget.start_shell()
+        if current_widget is self.terminal_box and self.terminal_box is not None:
+            term = self.terminal_box.current  # server's or left-side computer's terminal
+            if term.conn and term.conn.is_connected:
+                if not (term.channel and not term.channel.closed):
+                    term.start_shell()
 
     @pyqtSlot(object)
     def _on_task_added(self, task):

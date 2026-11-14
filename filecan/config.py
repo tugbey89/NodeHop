@@ -197,9 +197,10 @@ class ConfigManager:
     def _load_settings(self) -> Dict[str, Any]:
         default_settings = {
             "theme": "light",  # Default theme set to light
-            "accent": "red",  # one of filecan.ui.theme.ACCENTS
+            "accent": "daily",  # "daily" or one of filecan.ui.theme.ACCENTS
             "show_hidden_files": False,
             "max_concurrent_transfers": 4,
+            "direct_server_copy": True,  # relay copies: servers send to each other (agent forwarding)
             "buffer_size": 65536,
             "keepalive_interval": 30,
             "last_local_dir": str(Path.home()),

@@ -93,8 +93,14 @@ class MainWindow(QMainWindow):
         self._watchdog.start()
 
         theme.manager.changed.connect(self._on_theme_changed)
-        theme.manager.palette = theme.make_palette("light", self.cfg.settings.get("accent", theme.DEFAULT_ACCENT))
+        theme.manager.palette = theme.make_palette("light", theme.resolve_accent(self.cfg.settings.get("accent")))
         self.set_theme(self.cfg.settings.get("theme", "light"), save=False)
+        # "Different every day" accent: switch colours at midnight while NodeHop runs
+        self._accent_day_timer = QTimer(self, interval=60_000)
+        self._accent_day_timer.timeout.connect(self._check_daily_accent)
+        self._accent_day_timer.start()
+        if self._accent_setting() == theme.DAILY_ACCENT:
+            QTimer.singleShot(0, brand.update_launcher_icon)  # dock / app grid: today's colour
         self._restore_window_state()
         # Saved sites marked "Open at startup" connect by themselves, each in its own tab
         QTimer.singleShot(250, self._open_startup_sites)
@@ -214,6 +220,14 @@ class MainWindow(QMainWindow):
         self._new_session()
 
     def _update_tab(self, s: Session):
+        box = s.transfer_widget.terminal_box
+        if box is not None:
+            # SSH Terminal: switch between the server and the left-side computer while it is used
+            site = s.site or {}
+            left = s.host_site or {}
+            box.set_names(right=site.get("name") or site.get("host") or "Server")
+            box.set_left_available(s.uses_host and bool(left),
+                                   left.get("name") or left.get("host") or s.host_pane.title_label.text())
         idx = self.session_tabs.indexOf(s.workspace)
         if idx < 0:
             return
@@ -328,6 +342,13 @@ class MainWindow(QMainWindow):
         accent_menu = view_menu.addMenu("Accent color")
         accent_group = QActionGroup(self)
         self.accent_actions = {}
+        self.act_daily_accent = QAction("Different every day", self, checkable=True)
+        self.act_daily_accent.triggered.connect(lambda: self.set_accent(theme.DAILY_ACCENT))
+        accent_group.addAction(self.act_daily_accent)
+        accent_menu.addAction(self.act_daily_accent)
+        accent_menu.addSeparator()  # below: fixed colours
+        accent_menu.aboutToShow.connect(self._update_daily_accent_action)
+        self.accent_actions[theme.DAILY_ACCENT] = self.act_daily_accent
         for key, (label, light, _dark) in theme.ACCENTS.items():
             act = QAction(_swatch_icon(light["accent"]), label, self, checkable=True)
             act.triggered.connect(lambda _=False, k=key: self.set_accent(k))
@@ -349,6 +370,14 @@ class MainWindow(QMainWindow):
         act_hpc.setShortcut(QKeySequence("Ctrl+T"))
         act_hpc.triggered.connect(self.open_hpc_dialog)
         tools_menu.addAction(act_hpc)
+        tools_menu.addSeparator()
+        self.act_direct_copy = QAction("Copy directly between servers when possible", self, checkable=True)
+        self.act_direct_copy.setToolTip(
+            "When the left side shows another computer: let the two servers send files to each other "
+            "with your SSH agent forwarded, instead of streaming them through this computer")
+        self.act_direct_copy.setChecked(bool(self.cfg.settings.get("direct_server_copy", True)))
+        self.act_direct_copy.toggled.connect(self._toggle_direct_copy)
+        tools_menu.addAction(self.act_direct_copy)
         tools_menu.addSeparator()
         act_sync_remote = QAction("Remote: jump to terminal folder", self)
         act_sync_remote.setShortcut(QKeySequence("Ctrl+G"))
@@ -567,18 +596,40 @@ class MainWindow(QMainWindow):
         theme.manager.apply(theme_name)
         self.act_light_theme.setChecked(theme_name == "light")
         self.act_dark_theme.setChecked(theme_name == "dark")
-        accent_act = self.accent_actions.get(theme.current()["accent_name"])
-        if accent_act:
-            accent_act.setChecked(True)
+        self._check_accent_action()
+
+    def _accent_setting(self) -> str:
+        key = self.cfg.settings.get("accent")
+        return key if key == theme.DAILY_ACCENT or key in theme.ACCENTS else theme.DEFAULT_ACCENT
+
+    def _check_accent_action(self):
+        act = self.accent_actions.get(self._accent_setting())
+        if act:
+            act.setChecked(True)
+
+    def _update_daily_accent_action(self):
+        today = theme.daily_accent()
+        label, light, _dark = theme.ACCENTS[today]
+        self.act_daily_accent.setText(f"Different every day  (today: {label})")
+        self.act_daily_accent.setIcon(_swatch_icon(light["accent"]))
 
     def set_accent(self, accent: str):
-        if accent not in theme.ACCENTS:
+        if accent != theme.DAILY_ACCENT and accent not in theme.ACCENTS:
             return
         self.cfg.settings["accent"] = accent
         self.cfg.save_settings()
-        theme.manager.apply(theme.current()["name"], accent)
-        self.accent_actions[accent].setChecked(True)
+        theme.manager.apply(theme.current()["name"], theme.resolve_accent(accent))
+        self._check_accent_action()
         brand.update_launcher_icon()  # the icon pinned to the dock / in the app grid
+
+    def _check_daily_accent(self):
+        """With "Different every day", move to the new day's colour once the date changes."""
+        if self._accent_setting() != theme.DAILY_ACCENT:
+            return
+        today = theme.daily_accent()
+        if theme.current().get("accent_name") != today:
+            theme.manager.apply(theme.current()["name"], today)
+            brand.update_launcher_icon()
 
     def _toggle_theme(self):
         self.set_theme("light" if theme.current()["name"] == "dark" else "dark")
@@ -645,7 +696,10 @@ class MainWindow(QMainWindow):
         if term is None or not s.conn.is_connected:
             return
         term.open_in_folder(path)  # start/cd first, so switching tabs does not start a second shell
-        s.transfer_widget.tabs.setCurrentWidget(term)
+        box = s.transfer_widget.terminal_box
+        box.stack.setCurrentWidget(term)  # the server's shell, not the left-side computer's
+        box.set_names()
+        s.transfer_widget.tabs.setCurrentWidget(box)
         s.transfer_widget.log_message("INFO", f"SSH Terminal: {path}")
 
     def _open_job_in_desktop_terminal(self, path: str, s: Session):
@@ -722,6 +776,13 @@ class MainWindow(QMainWindow):
             s.host_pane.set_auto_refresh(checked)
             s.remote_pane.set_auto_refresh(checked)
         self.cfg.settings["auto_refresh"] = bool(checked)
+        self.cfg.save_settings()
+
+    def _toggle_direct_copy(self, checked: bool):
+        for s in self.sessions:
+            s.worker.direct_enabled = bool(checked)
+            s.worker.direct_routes.forget()  # check again when turned back on
+        self.cfg.settings["direct_server_copy"] = bool(checked)
         self.cfg.save_settings()
 
     def _toggle_hidden_files(self, checked: bool):

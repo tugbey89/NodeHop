@@ -5,7 +5,6 @@ import json
 import shlex
 import subprocess
 import time
-from datetime import date
 from pathlib import Path
 from typing import Optional
 
@@ -42,11 +41,10 @@ def _clean_ansi(text: str) -> str:
 
 
 # Terminal colour schemes: key -> (menu label, background, text). The page holds the full
-# 16-colour palettes. "daily" (the default, until a scheme is picked) shows another scheme
-# each day; "auto" follows NodeHop's light/dark mode; any other choice keeps the terminal in
-# those colours whatever the app theme is (setting "terminal_theme").
+# 16-colour palettes. "auto" (the default) follows NodeHop's light/dark mode; any other
+# choice keeps the terminal in those colours whatever the app theme is (setting
+# "terminal_theme").
 TERM_SCHEMES = {
-    "daily": ("Different every day", None, None),
     "auto": ("Follow app theme", None, None),
     "light": ("Light (GNOME)", "#ffffff", "#171421"),
     "dark": ("Dark (GNOME)", "#1e1e1e", "#d0cfcc"),
@@ -54,47 +52,21 @@ TERM_SCHEMES = {
     "solarized_light": ("Solarized light", "#fdf6e3", "#657b83"),
     "solarized_dark": ("Solarized dark", "#002b36", "#839496"),
 }
-# Schemes "Different every day" goes through, one per day in this order
-DAILY_SCHEMES = ("light", "solarized_dark", "ubuntu", "solarized_light", "dark")
 _system_font_cache: Optional[tuple] = None
 
 
 class _SchemeNotifier(QObject):
-    changed = pyqtSignal(str)  # the chosen setting ("daily", "auto", "light", ...)
-
-    def __init__(self):
-        super().__init__()
-        self._day = date.today()
-        self._timer: Optional[QTimer] = None
-
-    def watch_day(self):
-        """With "Different every day", switch colours at midnight while NodeHop runs."""
-        if self._timer is None:
-            self._timer = QTimer(self, interval=60_000)
-            self._timer.timeout.connect(self._check_day)
-            self._timer.start()
-
-    def _check_day(self):
-        today = date.today()
-        if today != self._day:
-            self._day = today
-            if terminal_scheme_setting() == "daily":
-                self.changed.emit("daily")
+    changed = pyqtSignal(str)  # the chosen setting ("auto", "light", ...)
 
 
 scheme_notifier = _SchemeNotifier()
 
 
-def daily_scheme(day: Optional[date] = None) -> str:
-    """Today's scheme for "Different every day" (consecutive days always differ)."""
-    return DAILY_SCHEMES[(day or date.today()).toordinal() % len(DAILY_SCHEMES)]
-
-
 def terminal_scheme_setting() -> str:
     from filecan.config import ConfigManager
     cfg = ConfigManager._shared  # never create one here (tests, early start)
-    key = (cfg.settings.get("terminal_theme") if cfg is not None else None) or "daily"
-    return key if key in TERM_SCHEMES else "daily"
+    key = (cfg.settings.get("terminal_theme") if cfg is not None else None) or "auto"
+    return key if key in TERM_SCHEMES else "auto"
 
 
 def set_terminal_scheme(key: str):
@@ -109,10 +81,8 @@ def set_terminal_scheme(key: str):
 
 
 def _term_scheme() -> str:
-    """The colour scheme terminals show now ("daily" / "auto" resolved)."""
+    """The colour scheme terminals show now ("auto" resolved)."""
     key = terminal_scheme_setting()
-    if key == "daily":
-        return daily_scheme()
     if key == "auto":
         return "dark" if theme.current().get("name") == "dark" else "light"
     return key
@@ -129,8 +99,6 @@ def fill_scheme_menu(menu: QMenu):
     group = QActionGroup(menu)
     current = terminal_scheme_setting()
     for key, (label, bg, _fg) in TERM_SCHEMES.items():
-        if key == "daily":
-            label += f"  (today: {TERM_SCHEMES[daily_scheme()][0]})"
         act = menu.addAction(label)
         act.setCheckable(True)
         act.setChecked(key == current)
@@ -257,10 +225,11 @@ class EmbeddedTerminalWidget(QWidget):
     and QWebEngineView. Provides true terminal emulation with 256 colors, syntax
     highlighting (vim, nano), command line path coloring, Tab completion, and automatic PTY resizing.
     """
-    def __init__(self, sftp_connection, parent=None):
+    def __init__(self, sftp_connection, parent=None, side: str = "Remote"):
         super().__init__(parent)
         self.conn = sftp_connection
-        self.remote_pane = None  # the Remote pane of the same connection tab (set by Session)
+        self.side = side  # pane this terminal belongs to: "Remote" (right) or "Left" (other computer)
+        self.remote_pane = None  # the pane of the same computer in this tab (set by Session)
         self._starting = False
         self._pending_dir: Optional[str] = None
         self.channel = None
@@ -276,6 +245,7 @@ class EmbeddedTerminalWidget(QWidget):
         # Header controls
         top_bar = QHBoxLayout()
         top_bar.setSpacing(6)
+        self.top_bar = top_bar  # TerminalSwitcher puts its "which computer" switch first
 
         self.lbl_status = QLabel("💻 <b>SSH Terminal:</b> Disconnected")
         top_bar.addWidget(self.lbl_status)
@@ -286,14 +256,16 @@ class EmbeddedTerminalWidget(QWidget):
         self.btn_connect_term.clicked.connect(lambda: self.start_shell())
         top_bar.addWidget(self.btn_connect_term)
 
-        self.btn_cd_remote = QPushButton("📁 cd to Remote Folder")
-        self.btn_cd_remote.setToolTip("Change this terminal's directory to the folder shown in the Remote pane")
+        side = self.side
+        self.btn_cd_remote = QPushButton(f"📁 cd to {side} Folder")
+        self.btn_cd_remote.setToolTip(f"Change this terminal's directory to the folder shown in the {side} pane")
         self.btn_cd_remote.clicked.connect(self.cd_to_remote_folder)
         top_bar.addWidget(self.btn_cd_remote)
 
-        self.btn_sync_remote = QPushButton("📂 Open Path in Remote")
+        self.btn_sync_remote = QPushButton(f"📂 Open Path in {side}")
         self.btn_sync_remote.setIcon(icons.icon("compass"))
-        self.btn_sync_remote.setToolTip("Open this terminal's active working directory in the Remote pane (Ctrl+G)")
+        self.btn_sync_remote.setToolTip(f"Open this terminal's active working directory in the {side} pane"
+                                        + (" (Ctrl+G)" if side == "Remote" else ""))
         self.btn_sync_remote.clicked.connect(self._open_path_in_remote)
         top_bar.addWidget(self.btn_sync_remote)
 
@@ -336,7 +308,6 @@ class EmbeddedTerminalWidget(QWidget):
             layout.addWidget(self.fallback_edit, 1)
         theme.manager.changed.connect(self._on_theme_changed)  # for "Follow app theme"
         scheme_notifier.changed.connect(self._on_theme_changed)
-        scheme_notifier.watch_day()
 
     def start_shell(self, start_dir: Optional[str] = None):
         """Open an interactive shell. The SSH round-trips (channel, PTY, shell) run in the
@@ -555,3 +526,101 @@ class EmbeddedTerminalWidget(QWidget):
             pane.open_ssh_terminal_here()
         else:
             QMessageBox.information(self, "Desktop Terminal", "Please connect to a cluster or server first.")
+
+
+class TerminalSwitcher(QWidget):
+    """
+    The "SSH Terminal" tab: one shell on the server (right side) and, while the left side
+    shows another computer, a second shell on that computer. Both keep running; a switch at
+    the start of the terminal's header picks the one shown. The switch is only there while
+    there is a second computer to choose.
+    """
+
+    def __init__(self, server_conn, parent=None):
+        super().__init__(parent)
+        self.right = EmbeddedTerminalWidget(server_conn, self, side="Remote")
+        self.left: Optional[EmbeddedTerminalWidget] = None  # created by set_left_connection()
+        self._left_name = ""
+        self._right_name = ""
+        self._switches = []  # (right button, left button) in each terminal's header
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.right)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.stack)
+        self._add_switch(self.right)
+
+    # ------------------------------------------------------------ setup
+    def set_left_connection(self, host_conn, host_pane):
+        """The other computer's connection and pane (the left side of the tab)."""
+        self.left = EmbeddedTerminalWidget(host_conn, self, side="Left")
+        self.left.remote_pane = host_pane
+        self.stack.addWidget(self.left)
+        self._add_switch(self.left)
+        self.set_left_available(False)
+
+    def _add_switch(self, term: EmbeddedTerminalWidget):
+        box = QWidget()
+        box.setObjectName("termSwitch")
+        bl = QHBoxLayout(box)
+        bl.setContentsMargins(0, 0, 8, 0)
+        bl.setSpacing(0)
+        b_left = QPushButton()
+        b_right = QPushButton()
+        for b, which in ((b_left, "left"), (b_right, "right")):
+            b.setCheckable(True)
+            b.setAutoExclusive(False)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _=False, w=which: self.show_side(w))
+            bl.addWidget(b)
+        b_left.setToolTip("Shell on the computer shown on the left side")
+        b_right.setToolTip("Shell on the server shown on the right side")
+        term.top_bar.insertWidget(0, box)
+        self._switches.append((box, b_left, b_right))
+
+    # ------------------------------------------------------------ state
+    @property
+    def current(self) -> EmbeddedTerminalWidget:
+        return self.stack.currentWidget()
+
+    @property
+    def showing_left(self) -> bool:
+        return self.left is not None and self.current is self.left
+
+    def set_names(self, right: str = None, left: str = None):
+        if right is not None:
+            self._right_name = right
+        if left is not None:
+            self._left_name = left
+        self._update_switches()
+
+    def set_left_available(self, available: bool, name: str = ""):
+        """Show the switch while the left side is another (connected) computer. When it goes
+        away, its shell is closed and the server's terminal is shown again."""
+        if name:
+            self._left_name = name
+        self._left_available = bool(available and self.left is not None)
+        if not self._left_available:
+            if self.left is not None:
+                self.left.close_shell()
+            self.stack.setCurrentWidget(self.right)
+        self._update_switches()
+
+    def show_side(self, which: str):
+        """Show the server's ("right") or the other computer's ("left") terminal; starts its
+        shell when none is running yet."""
+        term = self.left if (which == "left" and getattr(self, "_left_available", False)) else self.right
+        self.stack.setCurrentWidget(term)
+        self._update_switches()
+        if term.conn is not None and term.conn.is_connected and not (term.channel and not term.channel.closed):
+            term.start_shell()
+
+    def _update_switches(self):
+        avail = getattr(self, "_left_available", False)
+        left_on = self.showing_left
+        for box, b_left, b_right in self._switches:
+            box.setVisible(avail)
+            b_left.setText(f"⬅ {self._left_name or 'Left'}")
+            b_right.setText(f"{self._right_name or 'Server'} ➡")
+            b_left.setChecked(left_on)
+            b_right.setChecked(not left_on)
