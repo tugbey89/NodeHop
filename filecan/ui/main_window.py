@@ -194,17 +194,20 @@ class MainWindow(QMainWindow):
             "computer to upload them.", s))
         hp.connection_problem.connect(lambda _msg: self._check_connection())
         hp.status_message_requested.connect(lambda msg, s=s: self._show_status_message(msg, s))
-        if tw.slurm_widget is not None:
-            tw.slurm_widget.open_folder_requested.connect(lambda p, s=s: self._open_job_folder(p, s))
-            tw.slurm_widget.open_terminal_requested.connect(lambda p, s=s: self._open_job_in_terminal(p, s))
-            tw.slurm_widget.open_desktop_terminal_requested.connect(
-                lambda p, s=s: self._open_job_in_desktop_terminal(p, s))
-            tw.slurm_widget.away_report_requested.connect(
-                lambda t, m, lvl, s=s: self._on_slurm_notification(t, m, lvl, s, sticky=True))
-            tw.slurm_widget.job_finished_notification.connect(
-                lambda t, m, lvl, s=s: self._on_slurm_notification(t, m, lvl, s))
-            tw.slurm_widget.job_started_notification.connect(
-                lambda t, m, lvl, s=s: self._on_slurm_notification(t, m, lvl, s))
+        if tw.slurm_box is not None:
+            # SLURM Jobs of the server (right) and of the left side's computer
+            for side in ("right", "left"):
+                mon = tw.slurm_box.monitor(side)
+                mon.open_folder_requested.connect(lambda p, s=s, d=side: self._open_job_folder(p, s, d))
+                mon.open_terminal_requested.connect(lambda p, s=s, d=side: self._open_job_in_terminal(p, s, d))
+                mon.open_desktop_terminal_requested.connect(
+                    lambda p, s=s, d=side: self._open_job_in_desktop_terminal(p, s, d))
+                mon.away_report_requested.connect(
+                    lambda t, m, lvl, s=s, d=side: self._on_slurm_notification(t, m, lvl, s, sticky=True, side=d))
+                mon.job_finished_notification.connect(
+                    lambda t, m, lvl, s=s, d=side: self._on_slurm_notification(t, m, lvl, s, side=d))
+                mon.job_started_notification.connect(
+                    lambda t, m, lvl, s=s, d=side: self._on_slurm_notification(t, m, lvl, s, side=d))
         self.sessions.append(s)
         idx = self.session_tabs.addTab(s.workspace, s.tab_title())
         self._update_tab(s)
@@ -228,6 +231,13 @@ class MainWindow(QMainWindow):
             box.set_names(right=site.get("name") or site.get("host") or "Server")
             box.set_left_available(s.uses_host and bool(left),
                                    left.get("name") or left.get("host") or s.host_pane.title_label.text())
+        jobs = s.transfer_widget.slurm_box
+        if jobs is not None:
+            # SLURM Jobs: the left computer's list runs while it is connected on the left side
+            site, left = s.site or {}, s.host_site or {}
+            jobs.set_names(right=site.get("name") or site.get("host") or "Server",
+                           left=left.get("name") or left.get("host"))
+            jobs.set_left_available(s.uses_host and bool(left) and s.host_conn.is_connected and not s.host_connecting)
         idx = self.session_tabs.indexOf(s.workspace)
         if idx < 0:
             return
@@ -683,36 +693,55 @@ class MainWindow(QMainWindow):
             title = f"{detail} — NodeHop"
         self.setWindowTitle(title)
 
-    def _open_job_folder(self, path: str, s: Session):
-        """SLURM Jobs -> "Go to Job Folder": show the job's working directory in that tab's remote pane."""
-        if not s.conn.is_connected:
+    @staticmethod
+    def _job_side(s: Session, side: str):
+        """(connection, pane) of the computer a SLURM job runs on: the server (right) or the
+        left side's computer."""
+        if side == "left":
+            return s.host_conn, s.host_pane
+        return s.conn, s.remote_pane
+
+    def _open_job_folder(self, path: str, s: Session, side: str = "right"):
+        """SLURM Jobs -> "Go to Job Folder": show the job's working directory in that side's pane."""
+        conn, pane = self._job_side(s, side)
+        if not conn.is_connected:
             return
-        s.remote_pane.navigate_to(path)
+        pane.navigate_to(path)
         s.transfer_widget.log_message("INFO", f"Opened job folder: {path}")
 
-    def _open_job_in_terminal(self, path: str, s: Session):
-        """SLURM Jobs -> built-in SSH Terminal in the job's working directory."""
-        term = s.transfer_widget.terminal_widget
-        if term is None or not s.conn.is_connected:
+    def _open_job_in_terminal(self, path: str, s: Session, side: str = "right"):
+        """SLURM Jobs -> built-in SSH Terminal (of that job's computer) in the job's working directory."""
+        box = s.transfer_widget.terminal_box
+        conn, _pane = self._job_side(s, side)
+        if box is None or not conn.is_connected:
+            return
+        term = box.left if side == "left" else box.right
+        if term is None or (side == "left" and box.left_term is not term):
             return
         term.open_in_folder(path)  # start/cd first, so switching tabs does not start a second shell
-        box = s.transfer_widget.terminal_box
-        box.stack.setCurrentWidget(term)  # the server's shell, not the left-side computer's
+        box.stack.setCurrentWidget(term)
         box.set_names()
         s.transfer_widget.tabs.setCurrentWidget(box)
         s.transfer_widget.log_message("INFO", f"SSH Terminal: {path}")
 
-    def _open_job_in_desktop_terminal(self, path: str, s: Session):
+    def _open_job_in_desktop_terminal(self, path: str, s: Session, side: str = "right"):
         """SLURM Jobs -> desktop terminal with an SSH session in the job's working directory."""
-        if not s.conn.is_connected:
+        conn, pane = self._job_side(s, side)
+        if not conn.is_connected:
             return
-        s.remote_pane.open_ssh_terminal_here(path)
+        pane.open_ssh_terminal_here(path)
 
-    def _on_slurm_notification(self, title: str, message: str, level: str, s: Session, sticky: bool = False):
+    def _on_slurm_notification(self, title: str, message: str, level: str, s: Session, sticky: bool = False,
+                               side: str = "right"):
         """SLURM job news, shown inside the window (and in that tab's Activity log)."""
         if s.closed:
             return
-        if len(self.sessions) > 1:
+        box = s.transfer_widget.slurm_box
+        if box is not None and box.left_active:
+            # jobs of two computers in this tab: say which one
+            site = (s.host_site if side == "left" else s.site) or {}
+            title = f"{site.get('name') or site.get('host') or ('Left' if side == 'left' else 'Server')}: {title}"
+        elif len(self.sessions) > 1:
             title = f"{s.tab_title()}: {title}"
         log_level = {"success": "SUCCESS", "error": "WARNING"}.get(level, "INFO")
         s.transfer_widget.log_message(log_level, f"{title} — {message.replace(chr(10), ' | ')}")
@@ -722,8 +751,9 @@ class MainWindow(QMainWindow):
                 return
             self.session_tabs.setCurrentWidget(s.workspace)
             tw = s.transfer_widget
-            if tw.slurm_widget is not None:
-                tw.tabs.setCurrentWidget(tw.slurm_widget)
+            if tw.slurm_box is not None:
+                tw.slurm_box.show_side(side)
+                tw.tabs.setCurrentWidget(tw.slurm_box)
 
         self.toasts.show(title, message, level=level, action_text="Show jobs", action=show_jobs,
                          timeout_ms=0 if sticky else 12000)

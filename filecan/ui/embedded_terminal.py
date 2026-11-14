@@ -1,5 +1,15 @@
 import codecs
+import errno
+import fcntl
+import getpass
 import os
+import select
+import shutil
+import signal
+import socket
+import struct
+import termios
+import threading
 import re
 import json
 import shlex
@@ -146,9 +156,10 @@ class TerminalReaderThread(QThread):
     """Background thread reading raw PTY data from SSH channel."""
     data_received = pyqtSignal(str)
 
-    def __init__(self, channel):
+    def __init__(self, channel, closed_text: str = "SSH Session closed"):
         super().__init__()
         self.channel = channel
+        self.closed_text = closed_text
         self.is_running = True
         # keeps a UTF-8 character split across two reads intact
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -180,7 +191,7 @@ class TerminalReaderThread(QThread):
                     time.sleep(0.01)
             except Exception:
                 break
-        self.data_received.emit("\r\n[SSH Session closed]\r\n")
+        self.data_received.emit(f"\r\n[{self.closed_text}]\r\n")
 
     def stop(self):
         self.is_running = False
@@ -225,6 +236,9 @@ class EmbeddedTerminalWidget(QWidget):
     and QWebEngineView. Provides true terminal emulation with 256 colors, syntax
     highlighting (vim, nano), command line path coloring, Tab completion, and automatic PTY resizing.
     """
+    TITLE = "SSH Terminal"
+    CLOSED_TEXT = "SSH Session closed"
+
     def __init__(self, sftp_connection, parent=None, side: str = "Remote"):
         super().__init__(parent)
         self.conn = sftp_connection
@@ -247,7 +261,7 @@ class EmbeddedTerminalWidget(QWidget):
         top_bar.setSpacing(6)
         self.top_bar = top_bar  # TerminalSwitcher puts its "which computer" switch first
 
-        self.lbl_status = QLabel("💻 <b>SSH Terminal:</b> Disconnected")
+        self.lbl_status = QLabel(f"💻 <b>{self.TITLE}:</b> Disconnected")
         top_bar.addWidget(self.lbl_status)
 
         top_bar.addStretch()
@@ -321,30 +335,16 @@ class EmbeddedTerminalWidget(QWidget):
             return
 
         self.close_shell()
-        transport = self.conn.get_transport() if hasattr(self.conn, "get_transport") else None
-        if transport is None:
-            transport = (self.conn.ssh_client.get_transport() if self.conn.ssh_client
-                         else self.conn.target_transport)
-        if not transport:
-            self._write_output("\r\nFailed to access SSH transport.\r\n")
+        start_dir = start_dir or self._remote_folder()
+        work = self._channel_opener(start_dir)
+        if work is None:
             return
 
         self._ensure_view()
-        init = "export TERM=xterm-256color; export COLORTERM=truecolor"
-        start_dir = start_dir or self._remote_folder()
-        if start_dir:
-            init += f"; cd -- {shlex.quote(start_dir)}"
         self._starting = True
         self._pending_dir = None
-        self.lbl_status.setText("💻 <b>SSH Terminal:</b> Starting shell…")
+        self.lbl_status.setText(f"💻 <b>{self.TITLE}:</b> Starting shell…")
         self.btn_connect_term.setEnabled(False)
-
-        def work():
-            channel = transport.open_session(timeout=20)
-            channel.get_pty(term="xterm-256color", width=120, height=32)
-            channel.invoke_shell()
-            channel.send(init + "\n")
-            return channel
 
         def done(channel):
             self._starting = False
@@ -353,14 +353,14 @@ class EmbeddedTerminalWidget(QWidget):
                 channel.close()
                 return
             self.channel = channel
-            self.reader_thread = TerminalReaderThread(self.channel)
+            self.reader_thread = TerminalReaderThread(self.channel, self.CLOSED_TEXT)
             self.reader_thread.data_received.connect(self._on_data_received)
             self.reader_thread.start()
 
             info = self.conn.current_site_info or {}
             host, user = info.get("host", "remote"), info.get("username", "")
             label = f"{user}@{host}" if user else host
-            self.lbl_status.setText(f"💻 <b>SSH Terminal:</b> Connected to {label}")
+            self.lbl_status.setText(f"💻 <b>{self.TITLE}:</b> Connected to {label}")
             self.lbl_status.setStyleSheet("color: #2e7d32;")
             self.btn_connect_term.setText("🔄 Restart Shell")
             if self._pending_dir:
@@ -371,10 +371,32 @@ class EmbeddedTerminalWidget(QWidget):
         def failed(msg):
             self._starting = False
             self.btn_connect_term.setEnabled(True)
-            self.lbl_status.setText("💻 <b>SSH Terminal:</b> Disconnected")
+            self.lbl_status.setText(f"💻 <b>{self.TITLE}:</b> Disconnected")
             self._write_output(f"\r\nError launching shell: {msg}\r\n")
 
         run_async(work, on_result=done, on_error=failed, owner=self)
+
+    def _channel_opener(self, start_dir: str):
+        """A function (run in the background) that opens the shell channel and returns it,
+        or None when it cannot be started (the reason is written to the terminal)."""
+        transport = self.conn.get_transport() if hasattr(self.conn, "get_transport") else None
+        if transport is None:
+            transport = (self.conn.ssh_client.get_transport() if self.conn.ssh_client
+                         else self.conn.target_transport)
+        if not transport:
+            self._write_output("\r\nFailed to access SSH transport.\r\n")
+            return None
+        init = "export TERM=xterm-256color; export COLORTERM=truecolor"
+        if start_dir:
+            init += f"; cd -- {shlex.quote(start_dir)}"
+
+        def work():
+            channel = transport.open_session(timeout=20)
+            channel.get_pty(term="xterm-256color", width=120, height=32)
+            channel.invoke_shell()
+            channel.send(init + "\n")
+            return channel
+        return work
 
     def _remote_folder(self) -> str:
         """Folder currently shown in the Remote pane, else the site's Remote directory."""
@@ -429,7 +451,7 @@ class EmbeddedTerminalWidget(QWidget):
                 pass
             self.channel = None
 
-        self.lbl_status.setText("💻 <b>SSH Terminal:</b> Disconnected")
+        self.lbl_status.setText(f"💻 <b>{self.TITLE}:</b> Disconnected")
         self.lbl_status.setStyleSheet("color: #6c757d;")
         self.btn_connect_term.setText("▶ Start Shell")
 
@@ -528,18 +550,160 @@ class EmbeddedTerminalWidget(QWidget):
             QMessageBox.information(self, "Desktop Terminal", "Please connect to a cluster or server first.")
 
 
+class LocalPtyChannel:
+    """A shell on this computer in a pseudo-terminal, with the bits of paramiko's Channel
+    API the terminal uses (send, recv, resize_pty, ...)."""
+
+    def __init__(self, cwd: str, cols: int = 120, rows: int = 32):
+        shell = os.environ.get("SHELL") or "/bin/bash"
+        if not os.access(shell, os.X_OK):
+            shell = "/bin/sh"
+        env = dict(os.environ, TERM="xterm-256color", COLORTERM="truecolor")
+        # NodeHop may run from its own virtualenv: the user's shell should not
+        venv = env.pop("VIRTUAL_ENV", None)
+        if venv:
+            env["PATH"] = os.pathsep.join(p for p in env.get("PATH", "").split(os.pathsep)
+                                          if not p.startswith(venv))
+            env.pop("VIRTUAL_ENV_PROMPT", None)
+        for key in ("QT_QPA_PLATFORM", "QTWEBENGINE_CHROMIUM_FLAGS", "PYTHONPATH"):
+            env.pop(key, None)
+        master, slave = os.openpty()
+        self.fd = master
+        self.closed = False
+        self.resize_pty(cols, rows)
+        # "setsid -c": own session with the PTY as controlling terminal (job control, Ctrl+C)
+        cmd = ["setsid", "-c", shell] if shutil.which("setsid") else [shell]
+        try:
+            self.proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, cwd=cwd, env=env,
+                                         close_fds=True, start_new_session=(cmd[0] != "setsid"))
+        except Exception:
+            os.close(master)
+            raise
+        finally:
+            os.close(slave)
+
+    def send(self, data: str):
+        buf = data.encode("utf-8")
+        while buf and not self.closed:
+            n = os.write(self.fd, buf)
+            buf = buf[n:]
+
+    def recv_ready(self) -> bool:
+        if self.closed:
+            return False
+        try:
+            return bool(select.select([self.fd], [], [], 0)[0])
+        except (OSError, ValueError):
+            return False
+
+    def recv(self, n: int) -> bytes:
+        try:
+            return os.read(self.fd, n)
+        except OSError as e:
+            if e.errno == errno.EIO:  # the shell has exited
+                return b""
+            raise
+
+    def exit_status_ready(self) -> bool:
+        return self.proc.poll() is not None if hasattr(self, "proc") else False
+
+    def resize_pty(self, width: int = 80, height: int = 24):
+        if not self.closed:
+            fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
+
+    def cwd(self) -> str:
+        """The shell's current folder."""
+        try:
+            return os.readlink(f"/proc/{self.proc.pid}/cwd")
+        except OSError:
+            return ""
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+        proc = self.proc
+        try:
+            os.killpg(proc.pid, signal.SIGHUP)  # the shell leads its own session / process group
+        except OSError:
+            pass
+
+        def reap():  # never leave a zombie; never block the window
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                proc.wait()
+        threading.Thread(target=reap, name="nodehop-local-shell-reap", daemon=True).start()
+
+
+class _ThisComputer:
+    """Stands in for an SSH connection in the local terminal."""
+    is_connected = True
+
+    def __init__(self):
+        self.current_site_info = {"host": socket.gethostname(), "username": getpass.getuser()}
+
+
+class LocalTerminalWidget(EmbeddedTerminalWidget):
+    """The terminal for this computer (left side), same look and buttons as the SSH one."""
+    TITLE = "Terminal"
+    CLOSED_TEXT = "Shell exited"
+
+    def __init__(self, parent=None):
+        super().__init__(_ThisComputer(), parent, side="Local")
+        self.btn_open_external.setToolTip("Open your desktop terminal in this shell's folder")
+
+    def _channel_opener(self, start_dir: str):
+        folder = start_dir if start_dir and os.path.isdir(start_dir) else os.path.expanduser("~")
+        return lambda: LocalPtyChannel(folder)
+
+    def _shell_cwd(self) -> str:
+        ch = self.channel
+        return ch.cwd() if isinstance(ch, LocalPtyChannel) and not ch.closed else ""
+
+    def _open_path_in_remote(self):
+        path = self._shell_cwd()
+        if path and self.remote_pane is not None:
+            self.remote_pane.navigate_to(path)
+        elif not path:
+            QMessageBox.information(self, "Terminal", "Start the shell first.")
+
+    def _open_desktop_terminal(self):
+        folder = self._shell_cwd() or getattr(self.remote_pane, "current_path", "") or os.path.expanduser("~")
+        for cmd in (["gnome-terminal", f"--working-directory={folder}"], ["kgx", f"--working-directory={folder}"],
+                    ["konsole", f"--workdir={folder}"], ["xfce4-terminal", f"--working-directory={folder}"],
+                    ["x-terminal-emulator"], ["xterm"]):
+            if shutil.which(cmd[0]):
+                try:
+                    subprocess.Popen(cmd, cwd=folder, start_new_session=True)
+                    return
+                except OSError:
+                    continue
+        QMessageBox.information(self, "Terminal", "No supported terminal emulator was found.")
+
+
 class TerminalSwitcher(QWidget):
     """
     The "SSH Terminal" tab: one shell on the server (right side) and, while the left side
     shows another computer, a second shell on that computer. Both keep running; a switch at
-    the start of the terminal's header picks the one shown. The switch is only there while
-    there is a second computer to choose.
+    the start of the terminal's header picks the one shown. While the left side shows this
+    computer, the left choice is a local shell instead.
     """
 
     def __init__(self, server_conn, parent=None):
         super().__init__(parent)
         self.right = EmbeddedTerminalWidget(server_conn, self, side="Remote")
         self.left: Optional[EmbeddedTerminalWidget] = None  # created by set_left_connection()
+        self.local: Optional["LocalTerminalWidget"] = None  # this computer, by set_local_pane()
+        self._left_available = False
         self._left_name = ""
         self._right_name = ""
         self._switches = []  # (right button, left button) in each terminal's header
@@ -559,12 +723,20 @@ class TerminalSwitcher(QWidget):
         self._add_switch(self.left)
         self.set_left_available(False)
 
+    def set_local_pane(self, local_pane):
+        """A shell on this computer, for the left side while it shows this computer."""
+        self.local = LocalTerminalWidget(self)
+        self.local.remote_pane = local_pane
+        self.stack.addWidget(self.local)
+        self._add_switch(self.local)
+        self._update_switches()
+
+    def close_all(self):
+        for term in (self.right, self.left, self.local):
+            if term is not None:
+                term.close_shell()
+
     def _add_switch(self, term: EmbeddedTerminalWidget):
-        box = QWidget()
-        box.setObjectName("termSwitch")
-        bl = QHBoxLayout(box)
-        bl.setContentsMargins(0, 0, 8, 0)
-        bl.setSpacing(0)
         b_left = QPushButton()
         b_right = QPushButton()
         for b, which in ((b_left, "left"), (b_right, "right")):
@@ -572,11 +744,12 @@ class TerminalSwitcher(QWidget):
             b.setAutoExclusive(False)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.clicked.connect(lambda _=False, w=which: self.show_side(w))
-            bl.addWidget(b)
-        b_left.setToolTip("Shell on the computer shown on the left side")
+        b_left.setToolTip("Shell on the computer shown on the left side (this computer or the other one)")
         b_right.setToolTip("Shell on the server shown on the right side")
-        term.top_bar.insertWidget(0, box)
-        self._switches.append((box, b_left, b_right))
+        term.top_bar.insertWidget(0, b_left)
+        term.top_bar.insertWidget(1, b_right)
+        term.top_bar.insertSpacing(2, 8)
+        self._switches.append((b_left, b_right))
 
     # ------------------------------------------------------------ state
     @property
@@ -584,8 +757,14 @@ class TerminalSwitcher(QWidget):
         return self.stack.currentWidget()
 
     @property
+    def left_term(self) -> Optional[EmbeddedTerminalWidget]:
+        """Terminal of the computer on the left: the other computer while it is shown there,
+        else this computer."""
+        return self.left if self._left_available else self.local
+
+    @property
     def showing_left(self) -> bool:
-        return self.left is not None and self.current is self.left
+        return self.current is not self.right
 
     def set_names(self, right: str = None, left: str = None):
         if right is not None:
@@ -599,28 +778,36 @@ class TerminalSwitcher(QWidget):
         away, its shell is closed and the server's terminal is shown again."""
         if name:
             self._left_name = name
+        was = self._left_available
         self._left_available = bool(available and self.left is not None)
-        if not self._left_available:
-            if self.left is not None:
-                self.left.close_shell()
+        if not self._left_available and self.left is not None and (was or self.left.channel):
+            self.left.close_shell()
+        if self._left_available != was and self.showing_left:
+            self.show_side("left")  # stay on the left side: now this computer / the other one
+        elif self.current is not self.right and self.current is not self.left_term:
             self.stack.setCurrentWidget(self.right)
         self._update_switches()
 
     def show_side(self, which: str):
         """Show the server's ("right") or the other computer's ("left") terminal; starts its
         shell when none is running yet."""
-        term = self.left if (which == "left" and getattr(self, "_left_available", False)) else self.right
+        term = (self.left_term if which == "left" else None) or self.right
         self.stack.setCurrentWidget(term)
         self._update_switches()
         if term.conn is not None and term.conn.is_connected and not (term.channel and not term.channel.closed):
             term.start_shell()
 
     def _update_switches(self):
-        avail = getattr(self, "_left_available", False)
+        avail = self.left_term is not None
         left_on = self.showing_left
-        for box, b_left, b_right in self._switches:
-            box.setVisible(avail)
-            b_left.setText(f"⬅ {self._left_name or 'Left'}")
+        left_name = (self._left_name or "Left") if self._left_available else "This Computer"
+        for b_left, b_right in self._switches:
+            b_left.setVisible(avail)
+            b_right.setVisible(avail)
+            b_left.setText(f"⬅ {left_name}")
             b_right.setText(f"{self._right_name or 'Server'} ➡")
+            for b in (b_left, b_right):  # never squeezed by the other header buttons
+                b.ensurePolished()
+                b.setMinimumWidth(b.sizeHint().width() + 8)  # (+ room for the bold checked state)
             b_left.setChecked(left_on)
             b_right.setChecked(not left_on)

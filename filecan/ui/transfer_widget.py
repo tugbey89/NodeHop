@@ -12,7 +12,7 @@ from PyQt6.QtWidgets import (
 from filecan.transfer_manager import CANCELLED, COMPLETED, FAILED, QUEUED, RUNNING
 from filecan.ui import icons, theme
 from filecan.ui.embedded_terminal import EmbeddedTerminalWidget, TerminalSwitcher
-from filecan.ui.slurm_monitor import SlurmJobMonitorWidget
+from filecan.ui.slurm_monitor import SlurmJobMonitorWidget, SlurmSwitcher
 from filecan.utils.formatters import format_eta, format_size, format_speed
 
 COLS = ["", "File", "Size", "Progress", "Speed", "ETA", "Status"]
@@ -181,7 +181,8 @@ class TransferWidget(QFrame):
         self.conn = sftp_connection
         self.terminal_widget: Optional[EmbeddedTerminalWidget] = None  # the server's terminal
         self.terminal_box: Optional[TerminalSwitcher] = None  # tab page: server / left-side terminals
-        self.slurm_widget: Optional[SlurmJobMonitorWidget] = None
+        self.slurm_widget: Optional[SlurmJobMonitorWidget] = None  # the server's jobs
+        self.slurm_box: Optional[SlurmSwitcher] = None  # tab page: server / left-side jobs
         self.model = TransferModel(transfer_worker, self)
         self._init_ui()
         self._connect_signals()
@@ -283,8 +284,9 @@ class TransferWidget(QFrame):
             self.tabs.addTab(self.terminal_box, "SSH Terminal")
 
             # SLURM Monitor
-            self.slurm_widget = SlurmJobMonitorWidget(self.conn, self)
-            self.tabs.addTab(self.slurm_widget, "SLURM Jobs")
+            self.slurm_box = SlurmSwitcher(self.conn, self)
+            self.slurm_widget = self.slurm_box.right
+            self.tabs.addTab(self.slurm_box, "SLURM Jobs")
         else:
             self.terminal_widget = None
             self.slurm_widget = None

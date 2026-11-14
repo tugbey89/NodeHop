@@ -55,6 +55,9 @@ class Session:
             self.transfer_widget.terminal_widget.remote_pane = self.remote_pane
             # second shell on the left-side computer, switchable in the same tab
             self.transfer_widget.terminal_box.set_left_connection(self.host_conn, self.host_pane)
+            self.transfer_widget.terminal_box.set_local_pane(self.local_pane)  # shell on this computer
+        if self.transfer_widget.slurm_box is not None:
+            self.transfer_widget.slurm_box.set_left_connection(self.host_conn)  # left computer's jobs
 
         # Workspace: [local | remote] above the bottom panel; this widget is the tab page
         self.h_splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -145,7 +148,9 @@ class Session:
         self.local_pane.set_auto_refresh(False)
         self.transfer_widget.set_connected_state(False)
         if self.transfer_widget.terminal_box is not None:
-            self.transfer_widget.terminal_box.set_left_available(False)  # left-side computer's shell
+            self.transfer_widget.terminal_box.close_all()  # left-side and local shells
+        if self.transfer_widget.slurm_box is not None:
+            self.transfer_widget.slurm_box.set_left_available(False)
         self.worker.stop()
         self.conn.close_async()  # never block the window on a slow or dead link
         self.host_gen += 1

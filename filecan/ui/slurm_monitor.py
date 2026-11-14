@@ -10,7 +10,7 @@ from typing import Dict, Any, List, Optional
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox,
-    QMessageBox, QAbstractItemView, QDialog, QTextEdit, QMenu
+    QMessageBox, QAbstractItemView, QDialog, QTextEdit, QMenu, QStackedWidget
 )
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QKeySequence, QShortcut
@@ -130,6 +130,7 @@ class SlurmJobMonitorWidget(QWidget):
         # Header controls
         ctrl_bar = QHBoxLayout()
         ctrl_bar.setSpacing(6)
+        self.ctrl_bar = ctrl_bar  # SlurmSwitcher puts its "which computer" switch first
 
         self.lbl_status = QLabel("SLURM Jobs: Not connected")
         self.lbl_status.setObjectName("paneSubtitle")
@@ -735,3 +736,91 @@ class SlurmJobMonitorWidget(QWidget):
                 subprocess.Popen(["notify-send", "-a", "NodeHop", title, message], start_new_session=True)
             except Exception:
                 pass
+
+
+class SlurmSwitcher(QWidget):
+    """
+    The "SLURM Jobs" tab: jobs of the server (right side) and, while the left side shows
+    another computer, of that computer too. Both lists keep refreshing (and announcing
+    finished jobs); a switch at the start of the header picks the one shown.
+    """
+
+    def __init__(self, server_conn, parent=None):
+        super().__init__(parent)
+        self.right = SlurmJobMonitorWidget(server_conn, self)
+        self.left: Optional[SlurmJobMonitorWidget] = None  # created by set_left_connection()
+        self.left_active = False  # left list connected and refreshing
+        self._left_name = ""
+        self._right_name = ""
+        self._switches = []  # (left button, right button) in each list's header
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.right)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.stack)
+        self._add_switch(self.right)
+        self._update_switches()
+
+    def set_left_connection(self, host_conn):
+        self.left = SlurmJobMonitorWidget(host_conn, self)
+        self.stack.addWidget(self.left)
+        self._add_switch(self.left)
+        self._update_switches()
+
+    def _add_switch(self, mon: SlurmJobMonitorWidget):
+        b_left, b_right = QPushButton(), QPushButton()
+        for b, which in ((b_left, "left"), (b_right, "right")):
+            b.setCheckable(True)
+            b.setAutoExclusive(False)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _=False, w=which: self.show_side(w))
+        b_left.setToolTip("SLURM jobs on the computer shown on the left side")
+        b_right.setToolTip("SLURM jobs on the server shown on the right side")
+        mon.ctrl_bar.insertWidget(0, b_left)
+        mon.ctrl_bar.insertWidget(1, b_right)
+        mon.ctrl_bar.insertSpacing(2, 8)
+        self._switches.append((b_left, b_right))
+
+    @property
+    def showing_left(self) -> bool:
+        return self.left is not None and self.stack.currentWidget() is self.left
+
+    def monitor(self, which: str) -> SlurmJobMonitorWidget:
+        return self.left if (which == "left" and self.left is not None) else self.right
+
+    def set_names(self, right: Optional[str] = None, left: Optional[str] = None):
+        if right is not None:
+            self._right_name = right
+        if left:
+            self._left_name = left
+        self._update_switches()
+
+    def set_left_available(self, available: bool, name: str = ""):
+        """Start / stop the left list when the left side's computer connects / goes away."""
+        if name:
+            self._left_name = name
+        available = bool(available and self.left is not None)
+        if available != self.left_active:
+            self.left_active = available
+            self.left.set_connected_state(available)
+            if not available and self.showing_left:
+                self.stack.setCurrentWidget(self.right)
+        self._update_switches()
+
+    def show_side(self, which: str):
+        mon = self.left if (which == "left" and self.left_active) else self.right
+        self.stack.setCurrentWidget(mon)
+        self._update_switches()
+
+    def _update_switches(self):
+        left_on = self.showing_left
+        for b_left, b_right in self._switches:
+            b_left.setVisible(self.left_active)
+            b_right.setVisible(self.left_active)
+            b_left.setText(f"⬅ {self._left_name or 'Left'}")
+            b_right.setText(f"{self._right_name or 'Server'} ➡")
+            b_left.setChecked(left_on)
+            b_right.setChecked(not left_on)
+            for b in (b_left, b_right):
+                b.ensurePolished()
+                b.setMinimumWidth(b.sizeHint().width() + 8)
