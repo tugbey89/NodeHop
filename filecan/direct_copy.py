@@ -22,6 +22,7 @@ How it works:
 import shlex
 import threading
 import time
+import weakref
 from typing import Callable, Dict, Optional, Tuple
 
 import paramiko
@@ -187,10 +188,22 @@ class DirectRoutes:
         self._lock = threading.Lock()
         self._cache: Dict[tuple, Tuple[Optional[str], str]] = {}  # key -> (mode or None, note)
         self._probing: Dict[tuple, threading.Event] = {}
+        self._tids: "weakref.WeakKeyDictionary[object, int]" = weakref.WeakKeyDictionary()
+        self._next_tid = 1
 
-    @staticmethod
-    def _key(src, dst) -> tuple:
-        return id(src.get_transport()), id(dst.get_transport())
+    def _tid(self, trans) -> Tuple[str, int]:
+        try:
+            tid = self._tids.get(trans)
+            if tid is None:
+                tid = self._next_tid
+                self._next_tid += 1
+                self._tids[trans] = tid
+            return ("w", tid)
+        except TypeError:
+            return ("id", id(trans))
+
+    def _key(self, t1, t2) -> tuple:
+        return self._tid(t1), self._tid(t2)
 
     def forget(self):
         with self._lock:
@@ -199,16 +212,25 @@ class DirectRoutes:
     def route(self, src, dst, log: Callable[[str, str], None]) -> Tuple[Optional[str], str]:
         """("push", note): the source sends; ("pull", note): the destination fetches;
         (None, reason): no direct route. Concurrent callers wait for one check."""
-        key = self._key(src, dst)
-        while True:
+        t1, t2 = src.get_transport(), dst.get_transport()
+        if t1 is None or t2 is None:
+            return None, "connection closed"
+        with self._lock:
+            key = self._key(t1, t2)
+            if key in self._cache:
+                return self._cache[key]
+            ev = self._probing.get(key)
+            if ev is None:
+                ev = self._probing[key] = threading.Event()
+                owner = True
+            else:
+                owner = False
+        if not owner:
+            ev.wait(PROBE_TIMEOUT * 2 + 5)
             with self._lock:
                 if key in self._cache:
                     return self._cache[key]
-                ev = self._probing.get(key)
-                if ev is None:
-                    ev = self._probing[key] = threading.Event()
-                    break
-            ev.wait(PROBE_TIMEOUT * 2 + 5)
+            return None, "direct probe did not finish"
         try:
             result = self._probe(src, dst, log)
         except Exception as e:  # noqa: BLE001
@@ -245,7 +267,8 @@ class DirectRoutes:
 
 
 def copy_direct(mode: str, src_conn, dst_conn, src_path: str, part_path: str, offset: int,
-                size_of_part: Callable[[], int], progress: Callable[[int], None]) -> None:
+                size_of_part: Callable[[], int], progress: Callable[[int], None],
+                check_cancelled: Optional[Callable[[], None]] = None) -> None:
     """Copy ``src_path`` (from byte ``offset``) to ``part_path`` with one server sending to
     the other. ``size_of_part`` reads the destination size (for progress), ``progress`` reports
     it and raises to cancel. Raises DirectUnavailable when the copy did not work."""
@@ -262,6 +285,8 @@ def copy_direct(mode: str, src_conn, dst_conn, src_path: str, part_path: str, of
     state = {"size": -1, "t": time.monotonic()}
 
     def poll():
+        if check_cancelled is not None:
+            check_cancelled()
         try:
             size = size_of_part()
         except (IOError, OSError):
@@ -271,8 +296,11 @@ def copy_direct(mode: str, src_conn, dst_conn, src_path: str, part_path: str, of
             state["size"], state["t"] = size, now
             if size >= 0:
                 progress(size)
-        elif now - state["t"] > STALL_TIMEOUT:
-            raise DirectUnavailable(f"no progress for {STALL_TIMEOUT} s")
+        else:
+            if check_cancelled is None and state["size"] >= 0:
+                progress(state["size"])
+            if now - state["t"] > STALL_TIMEOUT:
+                raise DirectUnavailable(f"no progress for {STALL_TIMEOUT} s")
 
     code, out = _run(runner, _wrap(target, body), poll=poll)
     if code != 0:

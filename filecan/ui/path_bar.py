@@ -64,6 +64,7 @@ class PathBar(QStackedWidget):
         self.accepts_drop = accepts_drop
         self._shown_path: Optional[str] = None
         self._trail: str = ""  # deepest path visited along the current branch (kept after going up)
+        self._return_pending: bool = False
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
         # Crumb view: a frame styled like the path field, crumbs scrolled to the right end
@@ -96,7 +97,7 @@ class PathBar(QStackedWidget):
         self.setCurrentWidget(self.crumb_frame)
 
         path_edit.textChanged.connect(self._on_text_changed)
-        path_edit.returnPressed.connect(self._leave_edit_soon)
+        path_edit.returnPressed.connect(self._on_return_pressed)
         path_edit.installEventFilter(self)
         theme.manager.changed.connect(self._on_theme_changed)
 
@@ -110,6 +111,7 @@ class PathBar(QStackedWidget):
     def start_edit(self):
         if not self.path_edit.isEnabled():
             return
+        self._return_pending = False
         self.setCurrentWidget(self.path_edit)
         self.path_edit.setFocus(Qt.FocusReason.ShortcutFocusReason)
         self.path_edit.selectAll()
@@ -117,7 +119,14 @@ class PathBar(QStackedWidget):
     def is_editing(self) -> bool:
         return self.currentWidget() is self.path_edit
 
+    def _on_return_pressed(self):
+        self._return_pending = False
+        if not self.path_edit.text().strip():
+            self.path_edit.setText(self._shown_path or "")
+        self._leave_edit_soon()
+
     def _leave_edit(self):
+        self._return_pending = False
         if not self.is_editing():
             return
         self.setCurrentWidget(self.crumb_frame)
@@ -130,11 +139,17 @@ class PathBar(QStackedWidget):
     def eventFilter(self, obj, event):
         et = event.type()
         if obj is self.path_edit:
-            if et == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+            if et == QEvent.Type.KeyPress and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                self._return_pending = True
+            elif et == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+                self._return_pending = False
                 self.path_edit.setText(self._shown_path or "")
                 self._leave_edit()
                 return True
-            if et == QEvent.Type.FocusOut:
+            elif et == QEvent.Type.FocusOut:
+                # Abandoning an edit via FocusOut without Return must revert un-navigated text
+                if not self._return_pending and self.path_edit.isEnabled():
+                    self.path_edit.setText(self._shown_path or "")
                 self._leave_edit_soon()
         elif et == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
             self.start_edit()  # empty part of the bar (crumb buttons take their own clicks)
@@ -148,35 +163,62 @@ class PathBar(QStackedWidget):
         if not self.is_editing():
             self._rebuild(text)
 
+    @property
+    def _pathmod(self):
+        return posixpath if self.posix else os.path
+
+    @property
+    def _sep(self) -> str:
+        return "/" if self.posix else os.sep
+
+    @property
+    def _is_windows(self) -> bool:
+        return not self.posix and getattr(self._pathmod, "__name__", "") == "ntpath"
+
+    def _paths_equal(self, a: str, b: str) -> bool:
+        return a.casefold() == b.casefold() if self._is_windows else a == b
+
     def _norm(self, path: str) -> str:
-        return posixpath.normpath(path) if self.posix else os.path.normpath(path)
+        return self._pathmod.normpath(path)
 
     def _is_ancestor_or_same(self, path: str, other: str) -> bool:
         if not path or not other:
             return False
+        sep = self._sep
         a, b = self._norm(path), self._norm(other)
-        return b == a or b.startswith(a.rstrip("/") + "/")
+        if self._is_windows:
+            a, b = a.casefold(), b.casefold()
+        return b == a or b.startswith(a.rstrip(sep) + sep)
 
     def _segments(self, path: str) -> List[Tuple[str, str, Optional[str]]]:
         """(label, full path, icon name) from the root (or home) down to ``path``."""
         if not path:
             return []
         norm = self._norm(path)
-        sep = "/"
+        sep = self._sep
         try:
             home = self.home_fn() or ""
         except Exception:  # noqa: BLE001 - the bar must never take the window down
             home = ""
-        if not isinstance(home, str) or home in ("", sep):
+        if not isinstance(home, str) or not home:
             home = ""
-        home = self._norm(home) if home else ""
-        segs: List[Tuple[str, str, Optional[str]]] = []
-        if home and (norm == home or norm.startswith(home + sep)):
-            segs.append(("Home", home, "home"))
-            base, rest = home, norm[len(home):]
         else:
-            segs.append(("", sep, "server" if self.posix else "laptop"))
-            base, rest = "", norm
+            home = self._norm(home)
+            home_drive, _ = self._pathmod.splitdrive(home)
+            if home in (sep, home_drive, f"{home_drive}{sep}"):
+                home = ""
+        segs: List[Tuple[str, str, Optional[str]]] = []
+        if home and self._is_ancestor_or_same(home, norm):
+            segs.append(("Home", home, "home"))
+            base, rest = home.rstrip(sep), norm[len(home):]
+        else:
+            drive, tail = self._pathmod.splitdrive(norm)
+            if drive:
+                segs.append((drive, f"{drive}{sep}", "server" if self.posix else "laptop"))
+                base, rest = drive, tail
+            else:
+                segs.append(("", sep, "server" if self.posix else "laptop"))
+                base, rest = "", norm
         for part in [p for p in rest.split(sep) if p]:
             base = f"{base}{sep}{part}"
             segs.append((part, base, None))
@@ -198,7 +240,8 @@ class PathBar(QStackedWidget):
         if not path or not self._is_ancestor_or_same(path, self._trail):
             self._trail = path
         segs = self._segments(self._trail)
-        cur_index = next((i for i, s in enumerate(segs) if s[1] == self._norm(path)), len(segs) - 1)
+        norm_path = self._norm(path) if path else ""
+        cur_index = next((i for i, s in enumerate(segs) if self._paths_equal(s[1], norm_path)), len(segs) - 1)
         for i, (label, full, icon_name) in enumerate(segs):
             if i:
                 sep = QLabel("/")

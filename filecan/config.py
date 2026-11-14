@@ -73,21 +73,31 @@ def parse_filezilla_sites() -> List[Dict[str, Any]]:
         for idx, s in enumerate(root.iter("Server")):
             name = s.findtext("Name", f"FileZilla Site {idx+1}")
             host = s.findtext("Host", "")
-            port = int(s.findtext("Port", "22") or 22)
+            raw_port = (s.findtext("Port", "22") or "22").strip()
+            try:
+                port = int(raw_port)
+                if not (1 <= port <= 65535):
+                    port = 22
+            except ValueError:
+                port = 22
             user = s.findtext("User", "")
             pass_elem = s.find("Pass")
             password = ""
             if pass_elem is not None and pass_elem.text:
-                if pass_elem.attrib.get("encoding") == "base64":
+                enc = pass_elem.attrib.get("encoding", "")
+                if enc == "base64":
                     try:
                         password = base64.b64decode(pass_elem.text).decode("utf-8")
                     except Exception:
                         password = pass_elem.text
+                elif enc == "crypt":
+                    # FileZilla master-key encrypted passwords cannot be used directly
+                    password = ""
                 else:
                     password = pass_elem.text
 
             # Stable id (built-in hash() is randomized per process)
-            site_id = "fz_" + hashlib.sha1(f"{name}|{host}|{user}".encode("utf-8")).hexdigest()[:10]
+            site_id = "fz_" + hashlib.sha1(f"{name}|{host}|{port}|{user}".encode("utf-8")).hexdigest()[:10]
             imported_sites.append({
                 "id": site_id,
                 "name": f"{name} (FileZilla)",
@@ -261,7 +271,7 @@ class ConfigManager:
                 loaded.append(fz_s)
 
         if not loaded:
-            loaded = list(DEFAULT_SITES)
+            loaded = [dict(s) for s in DEFAULT_SITES]
 
         self.save_sites(loaded)
         return loaded
@@ -368,7 +378,7 @@ class ConfigManager:
     def add_bookmark(self, kind: str, path: str, name: str = ""):
         key = f"{kind}_bookmarks"
         bookmarks = self.get_bookmarks(kind)
-        label = name.strip() or os.path.basename(path.rstrip("/")) or path
+        label = name.strip() or os.path.basename(path.rstrip(os.sep + "/")) or path
         # Check if already present
         for b in bookmarks:
             if b.get("path") == path:

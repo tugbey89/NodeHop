@@ -114,6 +114,7 @@ class SlurmJobMonitorWidget(QWidget):
         self._gone_misses: Dict[str, int] = {}  # job id -> listings missed with no sacct answer
         self._checking: set = set()  # job ids with a sacct lookup running
         self._is_refreshing = False
+        self._conn_gen = 0
 
         self._init_ui()
 
@@ -255,6 +256,7 @@ class SlurmJobMonitorWidget(QWidget):
             return
         self._checking.add(jid)
         origin = self._origin
+        gen = self._conn_gen
         cmd = f"sacct -j {shlex.quote(jid)} -X -n -P -o State,Elapsed 2>/dev/null"
 
         def work():
@@ -263,7 +265,7 @@ class SlurmJobMonitorWidget(QWidget):
 
         def done(out):
             self._checking.discard(jid)
-            if self._origin != origin or not self.conn.is_connected:
+            if gen != self._conn_gen or self._origin != origin or not self.conn.is_connected:
                 return  # disconnected or switched server meanwhile
             if jid in self._prev_jobs:
                 self._unconfirmed.pop(jid, None)
@@ -349,6 +351,8 @@ class SlurmJobMonitorWidget(QWidget):
         gone = {jid: dict(j) for jid, j in (base.get("jobs") or {}).items()
                 if isinstance(j, dict) and jid not in skip}
         since_epoch = int(float(seen_at)) - 120  # a little overlap for clock differences
+        origin = self._origin
+        gen = self._conn_gen
         # Format the start time in the cluster's own clock/time zone, then ask sacct
         cmd = (f"S=$(date -d @{since_epoch} +%Y-%m-%dT%H:%M:%S 2>/dev/null) || exit 3; echo \"SINCE=$S\"; "
                f"sacct -u \"$USER\" -X -n -P -S \"$S\" -o JobID,JobName%200,State,Elapsed,End,WorkDir 2>/dev/null "
@@ -359,6 +363,8 @@ class SlurmJobMonitorWidget(QWidget):
             return out
 
         def done(out):
+            if gen != self._conn_gen or origin != self._origin or not self.conn.is_connected:
+                return
             since = ""
             for line in out.splitlines():
                 line = line.strip()
@@ -388,7 +394,7 @@ class SlurmJobMonitorWidget(QWidget):
             finish(gone)
 
         def finish(jobs: Dict[str, Dict[str, Any]]):
-            if not self.conn.is_connected:
+            if gen != self._conn_gen or origin != self._origin or not self.conn.is_connected:
                 return
             if not jobs:
                 self._save_active(self._prev_jobs)
@@ -462,6 +468,9 @@ class SlurmJobMonitorWidget(QWidget):
         self.btn_clear_finished.setEnabled(bool(self._finished))
 
     def set_connected_state(self, connected: bool):
+        self._conn_gen += 1
+        self._is_refreshing = False
+        self.btn_refresh.setEnabled(True)
         if connected:
             self._load_finished()
             self._active = []
@@ -479,6 +488,7 @@ class SlurmJobMonitorWidget(QWidget):
             self._finished = {}
             self._unconfirmed = {}
             self._gone_misses = {}
+            self._checking.clear()
             self._origin = ""
             self._update_clear_button()
 
@@ -498,6 +508,8 @@ class SlurmJobMonitorWidget(QWidget):
 
         self._is_refreshing = True
         self.btn_refresh.setEnabled(False)
+        gen = self._conn_gen
+        origin = self._origin
 
         cmd = "squeue -u $USER -o '%i|%j|%P|%u|%T|%M|%D|%R|%Z' 2>&1"
 
@@ -506,12 +518,16 @@ class SlurmJobMonitorWidget(QWidget):
             return code, out.strip(), err.strip()
 
         def done(res):
+            if gen != self._conn_gen or origin != self._origin or not self.conn.is_connected:
+                return
             self._is_refreshing = False
             self.btn_refresh.setEnabled(True)
             code, out, err = res
             self._parse_and_display_jobs(out, exit_code=code)
 
         def failed(msg):
+            if gen != self._conn_gen or origin != self._origin or not self.conn.is_connected:
+                return
             self._is_refreshing = False
             self.btn_refresh.setEnabled(True)
             self.lbl_status.setText(f"SLURM Jobs: Error querying cluster ({msg})")
@@ -714,8 +730,11 @@ class SlurmJobMonitorWidget(QWidget):
             QMessageBox.information(self, "No selection", "Please select a SLURM job first.")
             return
 
-        job_id = self.table.item(row, 0).text()
-        cmd = f"scontrol show job {job_id} 2>&1"
+        item = self.table.item(row, 0)
+        if item is None:
+            return
+        job_id = item.text()
+        cmd = f"scontrol show job {shlex.quote(job_id)} 2>&1"
 
         def work():
             _code, out, _err = self.conn.exec_command(cmd, timeout=8)

@@ -55,7 +55,7 @@ _PATHS: Dict[str, str] = {
     "import": '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M5 21h14"/>',
 }
 
-_cache: Dict[Tuple[str, str, int], QIcon] = {}
+_cache: Dict[Tuple[str, str, str, int, float], QIcon] = {}
 
 
 def _svg(name: str, color: str, stroke: float = 2.0) -> bytes:
@@ -82,17 +82,21 @@ def pixmap(name: str, color: str, size: int = 18) -> QPixmap:
 
 
 def icon(name: str, color: Optional[str] = None, size: int = 18) -> QIcon:
+    from PyQt6.QtWidgets import QApplication
+    from filecan.ui import theme
+    pal = theme.current()
     if color is None:
-        from filecan.ui import theme
-        color = theme.current()["text_muted"]
-    key = (name, color, size)
+        color = pal["text_muted"]
+    disabled_color = pal["text_faint"]
+    app = QApplication.instance()
+    dpr = app.devicePixelRatio() if app else 1.0
+    key = (name, color, disabled_color, size, dpr)
     cached = _cache.get(key)
     if cached is not None:
         return cached
-    from filecan.ui import theme
     ic = QIcon()
     ic.addPixmap(pixmap(name, color, size), QIcon.Mode.Normal)
-    ic.addPixmap(pixmap(name, theme.current()["text_faint"], size), QIcon.Mode.Disabled)
+    ic.addPixmap(pixmap(name, disabled_color, size), QIcon.Mode.Disabled)
     _cache[key] = ic
     return ic
 

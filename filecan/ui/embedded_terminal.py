@@ -1,6 +1,5 @@
 import codecs
 import errno
-import fcntl
 import getpass
 import os
 import select
@@ -8,8 +7,16 @@ import shutil
 import signal
 import socket
 import struct
-import termios
 import threading
+
+try:
+    import fcntl
+    import termios
+    _POSIX_PTY = hasattr(os, "openpty")
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
+    termios = None  # type: ignore[assignment]
+    _POSIX_PTY = False
 import re
 import json
 import shlex
@@ -245,6 +252,7 @@ class EmbeddedTerminalWidget(QWidget):
         self.side = side  # pane this terminal belongs to: "Remote" (right) or "Left" (other computer)
         self.remote_pane = None  # the pane of the same computer in this tab (set by Session)
         self._starting = False
+        self._shell_gen = 0
         self._pending_dir: Optional[str] = None
         self.channel = None
         self.reader_thread: Optional[TerminalReaderThread] = None
@@ -343,10 +351,17 @@ class EmbeddedTerminalWidget(QWidget):
         self._ensure_view()
         self._starting = True
         self._pending_dir = None
+        gen = self._shell_gen
         self.lbl_status.setText(f"💻 <b>{self.TITLE}:</b> Starting shell…")
         self.btn_connect_term.setEnabled(False)
 
         def done(channel):
+            if gen != self._shell_gen:
+                try:
+                    channel.close()
+                except Exception:
+                    pass
+                return
             self._starting = False
             self.btn_connect_term.setEnabled(True)
             if not self.conn.is_connected:
@@ -369,6 +384,8 @@ class EmbeddedTerminalWidget(QWidget):
             self._fit_terminal()  # report the real size to the PTY
 
         def failed(msg):
+            if gen != self._shell_gen:
+                return
             self._starting = False
             self.btn_connect_term.setEnabled(True)
             self.lbl_status.setText(f"💻 <b>{self.TITLE}:</b> Disconnected")
@@ -430,6 +447,10 @@ class EmbeddedTerminalWidget(QWidget):
                 self._write_output(f"\r\nCould not change directory: {e}\r\n")
 
     def close_shell(self):
+        self._shell_gen += 1
+        self._starting = False
+        self._pending_dir = None
+        self.btn_connect_term.setEnabled(True)
         reader, self.reader_thread = self.reader_thread, None
         if reader:
             try:
@@ -555,6 +576,8 @@ class LocalPtyChannel:
     API the terminal uses (send, recv, resize_pty, ...)."""
 
     def __init__(self, cwd: str, cols: int = 120, rows: int = 32):
+        if not _POSIX_PTY:
+            raise RuntimeError("Local terminal PTY is only supported on POSIX systems (Linux/macOS).")
         shell = os.environ.get("SHELL") or "/bin/bash"
         if not os.access(shell, os.X_OK):
             shell = "/bin/sh"
@@ -608,7 +631,7 @@ class LocalPtyChannel:
         return self.proc.poll() is not None if hasattr(self, "proc") else False
 
     def resize_pty(self, width: int = 80, height: int = 24):
-        if not self.closed:
+        if not self.closed and _POSIX_PTY:
             fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
 
     def cwd(self) -> str:
@@ -628,7 +651,10 @@ class LocalPtyChannel:
             pass
         proc = self.proc
         try:
-            os.killpg(proc.pid, signal.SIGHUP)  # the shell leads its own session / process group
+            if hasattr(os, "killpg") and hasattr(signal, "SIGHUP"):
+                os.killpg(proc.pid, signal.SIGHUP)  # the shell leads its own session / process group
+            else:
+                proc.terminate()
         except OSError:
             pass
 
@@ -637,7 +663,10 @@ class LocalPtyChannel:
                 proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 try:
-                    os.killpg(proc.pid, signal.SIGKILL)
+                    if hasattr(os, "killpg") and hasattr(signal, "SIGKILL"):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    else:
+                        proc.kill()
                 except OSError:
                     pass
                 proc.wait()

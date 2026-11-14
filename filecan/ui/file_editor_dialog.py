@@ -1,4 +1,5 @@
 import os
+import posixpath
 import stat
 import time
 from typing import Optional
@@ -139,11 +140,16 @@ class CodeEditor(QPlainTextEdit):
 
 
 MAX_EDIT_SIZE = 20 * 1024 * 1024  # refuse to open files bigger than this in the editor
-ENCODINGS = ("utf-8", "utf-8-sig", "cp1254", "latin-1")
+ENCODINGS = ("utf-8", "cp1254")
 
 
 def decode_bytes(raw: bytes):
     """Returns (text, encoding_name, lossy)."""
+    if raw.startswith(b"\xef\xbb\xbf"):
+        try:
+            return raw.decode("utf-8-sig"), "utf-8-sig", False
+        except UnicodeDecodeError:
+            pass
     for enc in ENCODINGS:
         try:
             return raw.decode(enc), enc, False
@@ -161,14 +167,18 @@ def _remote_read(conn, path: str) -> bytes:
         raise RuntimeError("Not connected to remote server.")
     sftp = conn.acquire_sftp()
     shared = sftp is None
+    broken = False
     try:
         if shared:
             with conn._lock:
                 return _read_from(conn.sftp, path)
         return _read_from(sftp, path)
+    except BaseException:
+        broken = True
+        raise
     finally:
         if not shared:
-            conn.release_sftp(sftp)
+            conn.release_sftp(sftp, broken=broken)
 
 
 def _read_from(sftp, path: str) -> bytes:
@@ -185,15 +195,19 @@ def _remote_write(conn, path: str, data: bytes):
         raise RuntimeError("Not connected to remote server.")
     sftp = conn.acquire_sftp()
     shared = sftp is None
+    broken = False
     try:
         if shared:
             with conn._lock:
                 _write_to(conn.sftp, path, data)
         else:
             _write_to(sftp, path, data)
+    except BaseException:
+        broken = True
+        raise
     finally:
         if not shared:
-            conn.release_sftp(sftp)
+            conn.release_sftp(sftp, broken=broken)
 
 
 def _write_to(sftp, path: str, data: bytes):
@@ -239,11 +253,15 @@ class FileEditorDialog(QDialog):
         self.file_path = file_path
         self.is_remote = is_remote
         self.conn = sftp_conn
-        self.filename = os.path.basename(file_path.rstrip("/")) or file_path
+        if is_remote:
+            self.filename = posixpath.basename(file_path.rstrip("/")) or file_path
+        else:
+            self.filename = os.path.basename(file_path.rstrip(os.sep + "/")) or file_path
         self.is_modified = False
         self.original_content = ""
         self.encoding = "utf-8"
         self._busy = False
+        self._pending_save_callbacks = []
 
         prefix = "[Remote]" if is_remote else "[Local]"
         self.setWindowTitle(f"{prefix} {self.filename} - NodeHop Editor")
@@ -351,8 +369,9 @@ class FileEditorDialog(QDialog):
         self.editor.cursorPositionChanged.connect(self._update_cursor_pos)
 
         ext = os.path.splitext(self.filename)[1]
-        is_dark = self.palette().base().color().lightness() < 128
+        is_dark = theme.current().get("name") == "dark"
         self.highlighter = CodeHighlighter(self.editor.document(), file_extension=ext, is_dark=is_dark)
+        theme.manager.changed.connect(lambda pal: self.highlighter.set_palette(pal.get("name") == "dark"))
 
         layout.addWidget(self.editor)
 
@@ -510,7 +529,11 @@ class FileEditorDialog(QDialog):
         self._load_file()
 
     def save_file(self, on_done_callback=None):
-        if self._busy or self.editor.isReadOnly():
+        if self.editor.isReadOnly():
+            return
+        if self._busy:
+            if on_done_callback is not None:
+                self._pending_save_callbacks.append(on_done_callback)
             return
         if not self.is_modified:
             if on_done_callback:
@@ -528,16 +551,20 @@ class FileEditorDialog(QDialog):
         self._status_color("accent")
         self.btn_save.setEnabled(False)
         self._busy = True
+        if on_done_callback is not None:
+            self._pending_save_callbacks.append(on_done_callback)
 
         def ok(_=None):
             self._busy = False
             self.btn_save.setEnabled(True)
             self._on_save_success(content)
-            if on_done_callback:
-                on_done_callback()
+            callbacks, self._pending_save_callbacks = self._pending_save_callbacks, []
+            for cb in callbacks:
+                cb()
 
         def fail(err):
             self._busy = False
+            self._pending_save_callbacks.clear()
             self.btn_save.setEnabled(True)
             self.lbl_status.setText("Save failed")
             self._status_color("danger")

@@ -79,7 +79,7 @@ class Toast(QFrame):
             btn = QPushButton(action_text or "Show")
             btn.setObjectName("toastAction")
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.clicked.connect(lambda: (action(), self.dismiss()))
+            btn.clicked.connect(lambda: (self.dismiss(), action()))
             row.addWidget(btn)
             col.addLayout(row)
         root.addLayout(col, 1)

@@ -63,6 +63,8 @@ class CodeHighlighter(QSyntaxHighlighter):
 
     def _build_rules(self):
         self.highlighting_rules.clear()
+        self._comment_rules = []
+        self._string_rules = []
         ext = self.file_extension
         self.current_lang = "generic"
 
@@ -91,8 +93,8 @@ class CodeHighlighter(QSyntaxHighlighter):
             ]
             types = ["true", "false"]
             comment_chars = ["#"]
-            # SBATCH / PBS directives highlighting
-            self.highlighting_rules.append((
+            # SBATCH / PBS directives highlighting (handled at comment priority so `#` does not overwrite it)
+            self._comment_rules.append((
                 QRegularExpression(r"#SBATCH[^\n]*|#PBS[^\n]*"),
                 self.fmt_directive
             ))
@@ -152,25 +154,32 @@ class CodeHighlighter(QSyntaxHighlighter):
         ))
 
         # 4. String literals (double and single quotes)
-        self.highlighting_rules.append((
+        self._string_rules.append((
             QRegularExpression(r'"[^"\\]*(\\.[^"\\]*)*"'),
             self.fmt_string
         ))
-        self.highlighting_rules.append((
+        self._string_rules.append((
             QRegularExpression(r"'[^'\\]*(\\.[^'\\]*)*'"),
             self.fmt_string
         ))
 
         # 5. Comments
+        seen_c = set()
         for c in comment_chars:
             if c in ("#", "!"):
-                self.highlighting_rules.append((
+                self._comment_rules.append((
                     QRegularExpression(rf"{c}[^\n]*"),
                     self.fmt_comment
                 ))
             elif c == "//":
-                self.highlighting_rules.append((
+                self._comment_rules.append((
                     QRegularExpression(r"//[^\n]*"),
+                    self.fmt_comment
+                ))
+            elif c in ("c", "C") and "col0_c" not in seen_c:
+                seen_c.add("col0_c")
+                self._comment_rules.append((
+                    QRegularExpression(r"^[cC*][^\n]*"),
                     self.fmt_comment
                 ))
 
@@ -180,3 +189,34 @@ class CodeHighlighter(QSyntaxHighlighter):
             while match_iterator.hasNext():
                 match = match_iterator.next()
                 self.setFormat(match.capturedStart(), match.capturedLength(), fmt)
+
+        # Resolve strings vs single-line comments left-to-right so neither corrupts the other
+        pos = 0
+        n = len(text)
+        while pos < n:
+            best_start = n
+            best_len = 0
+            best_fmt = None
+            is_comment = False
+            for pattern, fmt in self._string_rules:
+                m = pattern.match(text, pos)
+                if m.hasMatch() and m.capturedStart() < best_start:
+                    best_start = m.capturedStart()
+                    best_len = m.capturedLength()
+                    best_fmt = fmt
+                    is_comment = False
+            for pattern, fmt in self._comment_rules:
+                m = pattern.match(text, pos)
+                if m.hasMatch():
+                    ms = m.capturedStart()
+                    if ms < best_start or (ms == best_start and fmt is self.fmt_directive):
+                        best_start = ms
+                        best_len = m.capturedLength()
+                        best_fmt = fmt
+                        is_comment = True
+            if best_fmt is None or best_len <= 0:
+                break
+            self.setFormat(best_start, best_len, best_fmt)
+            if is_comment:
+                break
+            pos = best_start + best_len

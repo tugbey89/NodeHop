@@ -1,5 +1,7 @@
-import os
 import csv
+import math
+import os
+import posixpath
 from typing import Optional
 
 from PyQt6.QtWidgets import (
@@ -49,7 +51,10 @@ class ImagePreviewDialog(QDialog):
         self.file_path = file_path
         self.is_remote = is_remote
         self.conn = sftp_conn
-        self.filename = os.path.basename(file_path.rstrip("/")) or file_path
+        if is_remote:
+            self.filename = posixpath.basename(file_path.rstrip("/")) or file_path
+        else:
+            self.filename = os.path.basename(file_path.rstrip(os.sep + "/")) or file_path
         self.scale_factor = 1.0
         self.original_pixmap = QPixmap()
 
@@ -160,6 +165,17 @@ class ImagePreviewDialog(QDialog):
         self.lbl_image.resize(scaled.size())
 
 
+class _SortableTableItem(QTableWidgetItem):
+    """Table item that sorts finite numeric values numerically while preserving display text."""
+
+    def __lt__(self, other: "QTableWidgetItem") -> bool:
+        a = self.data(Qt.ItemDataRole.UserRole)
+        b = other.data(Qt.ItemDataRole.UserRole)
+        key_a = (0, a) if isinstance(a, float) else (1, self.text())
+        key_b = (0, b) if isinstance(b, float) else (1, other.text())
+        return key_a < key_b
+
+
 class DataTableDialog(QDialog):
     """
     Spreadsheet / Tabular Data viewer for CSV, TSV, and whitespace-delimited scientific data files.
@@ -169,7 +185,10 @@ class DataTableDialog(QDialog):
         self.file_path = file_path
         self.is_remote = is_remote
         self.conn = sftp_conn
-        self.filename = os.path.basename(file_path.rstrip("/")) or file_path
+        if is_remote:
+            self.filename = posixpath.basename(file_path.rstrip("/")) or file_path
+        else:
+            self.filename = os.path.basename(file_path.rstrip(os.sep + "/")) or file_path
         self.all_rows = []
 
         prefix = "[Remote]" if is_remote else "[Local]"
@@ -279,11 +298,12 @@ class DataTableDialog(QDialog):
         for r_idx, row in enumerate(data):
             for c_idx, val in enumerate(row):
                 if c_idx < len(header):
-                    item = QTableWidgetItem(str(val))
-                    # Attempt numeric sort
+                    item = _SortableTableItem(str(val))
+                    # Attempt numeric sort (only finite floats preserve strict weak ordering)
                     try:
                         fval = float(val)
-                        item.setData(Qt.ItemDataRole.UserRole, fval)
+                        if math.isfinite(fval):
+                            item.setData(Qt.ItemDataRole.UserRole, fval)
                     except ValueError:
                         pass
                     self.table.setItem(r_idx, c_idx, item)
@@ -308,5 +328,11 @@ class DataTableDialog(QDialog):
         selected = self.table.selectedItems()
         if not selected:
             return
-        text = "\t".join(i.text() for i in selected)
-        QApplication.clipboard().setText(text)
+        by_row = {}
+        for item in selected:
+            by_row.setdefault(item.row(), []).append((item.column(), item.text()))
+        lines = [
+            "\t".join(text for _col, text in sorted(cells))
+            for _row, cells in sorted(by_row.items())
+        ]
+        QApplication.clipboard().setText("\n".join(lines))

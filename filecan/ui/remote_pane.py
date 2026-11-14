@@ -6,7 +6,7 @@ import shlex
 import time
 from typing import Any, Dict, List, Optional
 
-from PyQt6.QtCore import QMimeData, pyqtSignal
+from PyQt6.QtCore import QMimeData, Qt, pyqtSignal
 from PyQt6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox
 
 from filecan.ui import icons, theme
@@ -379,15 +379,18 @@ class RemotePane(BrowserPane):
         ext = posixpath.splitext(path)[1].lower()
         if ext in (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".svg", ".webp", ".ico"):
             dlg = ImagePreviewDialog(path, is_remote=True, sftp_conn=self.conn, parent=self.window())
+            dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
             dlg.show()
         elif ext in (".csv", ".tsv", ".dat"):
             dlg = DataTableDialog(path, is_remote=True, sftp_conn=self.conn, parent=self.window())
+            dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
             dlg.show()
         else:
             self.open_file_editor(path)
 
     def open_live_log(self, remote_path: str):
         dlg = LiveLogDialog(remote_path, self.conn, parent=self.window())
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         dlg.show()
 
     def _compress_selected_remote(self, fmt: str = "tar.gz"):
@@ -427,16 +430,18 @@ class RemotePane(BrowserPane):
         archive_name = archive_name.strip()
         if not ok or not archive_name:
             return
+        if "/" in archive_name or archive_name in (".", ".."):
+            QMessageBox.warning(self, "Invalid name", "Archive name cannot contain '/' or be '.' / '..'.")
+            return
         if not archive_name.endswith(ext):
             archive_name += ext
 
-        dest_archive = posixpath.join(self.current_path, archive_name)
         item_names = " ".join(shlex.quote(e["name"]) for e in selected)
 
         if tar_flag:
-            cmd = f"cd {shlex.quote(self.current_path)} && tar {tar_flag} {shlex.quote(archive_name)} {item_names}"
+            cmd = f"cd {shlex.quote(self.current_path)} && tar {tar_flag} {shlex.quote(archive_name)} -- {item_names}"
         else:
-            cmd = f"cd {shlex.quote(self.current_path)} && zip -qr {shlex.quote(archive_name)} {item_names}"
+            cmd = f"cd {shlex.quote(self.current_path)} && zip -qr -- {shlex.quote(archive_name)} {item_names}"
 
         def work():
             # big result folders on a cluster take a while: 5 minutes used to abort them
@@ -501,6 +506,19 @@ class RemotePane(BrowserPane):
         jump_auth_type = site.get("jump_auth_type", "password")
         jump_key_path = site.get("jump_key_path", "") if jump_auth_type == "key" else ""
 
+        terminal_specs = [
+            ("gnome-terminal", ["--"]),
+            ("kgx", ["-e"]),
+            ("konsole", ["-e"]),
+            ("xfce4-terminal", ["-e"]),
+            ("x-terminal-emulator", ["-e"]),
+            ("xterm", ["-e"]),
+        ]
+        available_terms = [(bin_name, flags) for bin_name, flags in terminal_specs if shutil.which(bin_name) is not None]
+        if not available_terms:
+            QMessageBox.information(self, "Terminal", "No supported terminal emulator was found on this system.")
+            return
+
         has_sshpass = bool(shutil.which("sshpass"))
         target = f"{username}@{host}" if username else host
 
@@ -509,6 +527,7 @@ class RemotePane(BrowserPane):
             "# NodeHop SSH Terminal Launcher",
         ]
         cleanup = ['"$0"']
+        temp_files = []
 
         proxy_clause = ""
         if use_jump and jump_host:
@@ -518,12 +537,13 @@ class RemotePane(BrowserPane):
                 pfd, pass_file = tempfile.mkstemp(prefix="nodehop_jp_")
                 with os.fdopen(pfd, "w") as pf:
                     pf.write(jump_pass)
+                temp_files.append(pass_file)
                 cleanup.append(shlex.quote(pass_file))
                 proxy_cmd = (f"sshpass -f {shlex.quote(pass_file)} ssh -W %h:%p -p {jump_port} "
-                             f"-o StrictHostKeyChecking=accept-new {jump_target}")
+                             f"-o StrictHostKeyChecking=accept-new {shlex.quote(jump_target)}")
             else:
                 key_arg = f"-i {shlex.quote(jump_key_path)}" if jump_key_path else ""
-                proxy_cmd = f"ssh -W %h:%p -p {jump_port} {key_arg} -o StrictHostKeyChecking=accept-new {jump_target}"
+                proxy_cmd = f"ssh -W %h:%p -p {jump_port} {key_arg} -o StrictHostKeyChecking=accept-new {shlex.quote(jump_target)}"
             proxy_clause = f"-o ProxyCommand={shlex.quote(proxy_cmd)}"
 
         ssh_parts = ["ssh", "-t", "-o", "StrictHostKeyChecking=accept-new"]
@@ -534,7 +554,7 @@ class RemotePane(BrowserPane):
         if proxy_clause:
             ssh_parts.append(proxy_clause)
 
-        ssh_parts.append(target)
+        ssh_parts.append(shlex.quote(target))
         start_dir = path or self.current_path
         # the user's own login shell on the server (zsh / tcsh users too); sshd always sets
         # $SHELL, and plain "$SHELL" (no ${:-}) also parses in csh-family shells
@@ -561,25 +581,21 @@ class RemotePane(BrowserPane):
         with os.fdopen(fd, "w") as f:
             f.write(script_content)
         os.chmod(script_path, stat.S_IRWXU)
+        temp_files.append(script_path)
 
-        terminals = [
-            ["gnome-terminal", "--", script_path],
-            ["kgx", "-e", script_path],
-            ["konsole", "-e", script_path],
-            ["xfce4-terminal", "-e", script_path],
-            ["x-terminal-emulator", "-e", script_path],
-            ["xterm", "-e", script_path],
-        ]
+        for bin_name, flags in available_terms:
+            try:
+                subprocess.Popen([bin_name, *flags, script_path], start_new_session=True)
+                self.status_message_requested.emit(f"Launched SSH terminal to {start_dir}")
+                return
+            except OSError:
+                continue
 
-        for term in terminals:
-            if shutil.which(term[0]) is not None:
-                try:
-                    subprocess.Popen(term, start_new_session=True)
-                    self.status_message_requested.emit(f"Launched SSH terminal to {start_dir}")
-                    return
-                except OSError:
-                    continue
-
+        for tmp_path in temp_files:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
         QMessageBox.information(self, "Terminal", "No supported terminal emulator was found on this system.")
 
     def open_file_editor(self, remote_path: str):

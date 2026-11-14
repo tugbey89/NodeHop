@@ -1209,8 +1209,8 @@ class MainWindow(QMainWindow):
         def finished(res):
             ok, message = res
             if s.closed or gen != s.host_gen:
-                if ok:
-                    s.host_conn.close_async()  # cancelled or replaced meanwhile
+                if ok and (s.closed or (not s.host_connecting and s.host_site is None)):
+                    s.host_conn.close_async()  # cancelled or closed meanwhile
                 return
             s.host_connecting = False
             if ok:

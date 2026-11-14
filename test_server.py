@@ -97,9 +97,12 @@ class CustomSFTPServer(paramiko.SFTPServer):
 
 class StubSftpHandle(paramiko.SFTPHandle):
     def stat(self):
+        f = self.readfile or self.writefile
+        if f is None:
+            return paramiko.SFTP_FAILURE
         try:
-            return paramiko.SFTPAttributes.from_stat(os.fstat(self.readfile.fileno()))
-        except AssertionError:
+            return paramiko.SFTPAttributes.from_stat(os.fstat(f.fileno()))
+        except OSError:
             return paramiko.SFTPAttributes()
 
 class StubSFTPInterface(paramiko.SFTPServerInterface):
@@ -143,13 +146,26 @@ class StubSFTPInterface(paramiko.SFTPServerInterface):
     def open(self, path, flags, attr):
         rpath = self._real_path(path)
         try:
-            imode = "rb" if (flags & os.O_WRONLY == 0 and flags & os.O_RDWR == 0) else "wb+"
-            f = open(rpath, imode)
+            mode = (attr.st_mode & 0o777) if (attr and attr.st_mode) else 0o644
+            fd = os.open(rpath, flags, mode)
+            if flags & os.O_RDWR:
+                pymode = "ab+" if (flags & os.O_APPEND) else "r+b"
+            elif flags & os.O_WRONLY:
+                pymode = "ab" if (flags & os.O_APPEND) else "wb"
+            else:
+                pymode = "rb"
+            try:
+                f = os.fdopen(fd, pymode)
+            except Exception:
+                os.close(fd)
+                raise
             fobj = StubSftpHandle(flags)
             fobj.filename = rpath
-            fobj.readfile = f
-            fobj.writefile = f
+            fobj.readfile = f if (flags & os.O_WRONLY == 0) else None
+            fobj.writefile = f if (flags & (os.O_WRONLY | os.O_RDWR)) else None
             return fobj
+        except OSError as e:
+            return paramiko.SFTPServer.convert_errno(e.errno)
         except Exception:
             return paramiko.SFTP_PERMISSION_DENIED
 

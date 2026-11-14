@@ -4,7 +4,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PyQt6.QtCore import QFile, QFileSystemWatcher, QMimeData, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QFile, QFileSystemWatcher, QMimeData, QTimer, Qt, QUrl, pyqtSignal
 from PyQt6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox
 
 from filecan.ui import theme
@@ -64,7 +64,7 @@ def _copy_local_items(paths: List[str], dest_dir: str) -> List[str]:
     errors = []
     dest_real = os.path.realpath(dest_dir)
     for src in paths:
-        name = os.path.basename(src.rstrip("/")) or src
+        name = os.path.basename(src.rstrip(os.sep + "/")) or src
         try:
             is_dir = os.path.isdir(src) and not os.path.islink(src)
             if is_dir:
@@ -264,11 +264,11 @@ class LocalPane(BrowserPane):
             QMessageBox.warning(self, "Paste", f"This folder is not writable:\n{dest}")
             return
         self.set_busy(f"Copying {len(paths)} item(s)…")
-        first = os.path.basename(paths[0].rstrip("/"))
+        first = os.path.basename(paths[0].rstrip(os.sep + "/"))
 
         def done(errors):
             self.set_busy("")
-            if self.current_path == dest and os.path.dirname(paths[0].rstrip("/")) != dest:
+            if self.current_path == dest and os.path.dirname(paths[0].rstrip(os.sep + "/")) != dest:
                 self._reveal_name = first
             self.refresh()
             if errors:
@@ -339,9 +339,11 @@ class LocalPane(BrowserPane):
         ext = os.path.splitext(path)[1].lower()
         if ext in (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".svg", ".webp", ".ico"):
             dlg = ImagePreviewDialog(path, is_remote=False, parent=self.window())
+            dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
             dlg.show()
         elif ext in (".csv", ".tsv", ".dat"):
             dlg = DataTableDialog(path, is_remote=False, parent=self.window())
+            dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
             dlg.show()
         else:
             self.open_file_editor(path)
@@ -378,7 +380,7 @@ class LocalPane(BrowserPane):
         open their folder with those items highlighted (FileManager1 D-Bus API; Nautilus, Nemo,
         Dolphin, Caja, Thunar...), falling back to just opening the folder."""
         if select:
-            fallback = os.path.dirname(select[0].rstrip("/")) or self.current_path
+            fallback = os.path.dirname(select[0].rstrip(os.sep + "/")) or self.current_path
         else:
             fallback = folder or self.current_path
 

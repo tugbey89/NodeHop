@@ -797,7 +797,7 @@ class BrowserPane(QFrame):
         if not self.current_path:
             return
         from PyQt6.QtWidgets import QInputDialog
-        default_name = os.path.basename(self.current_path.rstrip("/")) or self.current_path
+        default_name = os.path.basename(self.current_path.rstrip(os.sep + "/")) or self.current_path
         name, ok = QInputDialog.getText(self, "Add Bookmark", "Bookmark Name:", text=default_name)
         if ok and name.strip():
             from filecan.config import ConfigManager

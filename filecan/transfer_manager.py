@@ -30,6 +30,10 @@ QUEUED, RUNNING, COMPLETED, FAILED, CANCELLED = "Queued", "Running", "Completed"
 FINISHED_STATES = (COMPLETED, FAILED, CANCELLED)
 
 
+def _local_basename(path: str) -> str:
+    return os.path.basename(path.rstrip(os.sep + "/")) or path
+
+
 class TransferCancelled(Exception):
     pass
 
@@ -42,7 +46,10 @@ class TransferTask:
         self.type = task_type  # 'upload', 'download', 'push' or 'pull' (see RELAY_TYPES)
         self.src_path = src_path
         self.dst_path = dst_path  # destination directory (or full path)
-        self.filename = os.path.basename(src_path.rstrip("/")) or src_path
+        if task_type == "upload":
+            self.filename = _local_basename(src_path)
+        else:
+            self.filename = posixpath.basename(src_path.rstrip("/")) or src_path
         self.total_size = max(0, int(size or 0))
         self.transferred_size = 0
         self.status = QUEUED
@@ -550,6 +557,8 @@ class TransferWorker(QObject):
                 and task.total_size - resume_offset >= direct_copy.DIRECT_MIN_SIZE):
             resume_offset = self._try_direct(task, src_conn, dst_conn, src_path, part_path,
                                              resume_offset, dst_sftp, cb)
+        if task.cancel_requested or not self.is_running:
+            raise TransferCancelled()
         if resume_offset < task.total_size:  # (the direct copy may have sent it all)
             with src_sftp.open(src_path, "rb") as rf:
                 rf.seek(resume_offset)
@@ -588,10 +597,16 @@ class TransferWorker(QObject):
         if mode is None:
             return offset
         task.direct = True
+
+        def check_cancelled():
+            if task.cancel_requested or not self.is_running:
+                raise TransferCancelled()
+
         try:
             direct_copy.copy_direct(mode, src_conn, dst_conn, src_path, part_path, offset,
                                     lambda: dst_sftp.stat(part_path).st_size or 0,
-                                    lambda size: cb(size, task.total_size))
+                                    lambda size: cb(size, task.total_size),
+                                    check_cancelled=check_cancelled)
         except direct_copy.DirectUnavailable as e:
             task.direct = False
             self.log_event.emit("WARNING", f"Direct copy of '{task.filename}' stopped ({e}); "
@@ -609,7 +624,8 @@ class TransferWorker(QObject):
     def _expand_directory_safe(self, task_type: str, src: str, dst: str):
         try:
             count = self._expand_directory(task_type, src, dst, visited=set(), depth=0)
-            self.log_event.emit("INFO", f"Queued folder '{os.path.basename(src.rstrip('/')) or src}' ({count} file(s)).")
+            label = _local_basename(src) if task_type == "upload" else (posixpath.basename(src.rstrip("/")) or src)
+            self.log_event.emit("INFO", f"Queued folder '{label}' ({count} file(s)).")
         except Exception as e:  # noqa: BLE001
             self.log_event.emit("ERROR", f"Could not queue folder '{src}': {e}")
 
@@ -621,7 +637,7 @@ class TransferWorker(QObject):
         if task_type in RELAY_TYPES:
             return self._expand_relay_directory(task_type, src, dst, visited, depth)
         if task_type == "upload":
-            dir_name = os.path.basename(src.rstrip("/"))
+            dir_name = _local_basename(src)
             target_remote_dir = dst.rstrip("/") + "/" + dir_name
             self._remote_mkdir(target_remote_dir)
 
@@ -650,7 +666,7 @@ class TransferWorker(QObject):
                 return 0
             visited.add(real)
 
-            dir_name = os.path.basename(src.rstrip("/"))
+            dir_name = posixpath.basename(src.rstrip("/")) or src
             target_local_dir = os.path.join(dst, dir_name)
             os.makedirs(target_local_dir, exist_ok=True)
 
@@ -706,15 +722,14 @@ class TransferWorker(QObject):
                 raise ConnectionError("Not connected to server.")
             try:
                 conn.sftp.mkdir(path)
-            except IOError:
+            except IOError as mkdir_err:
                 # Most likely "already exists" - verify it really is a directory
                 try:
-                    if not stat.S_ISDIR(conn.sftp.stat(path).st_mode):
-                        raise IOError(f"Remote path exists and is not a folder: {path}")
-                except IOError as e:
-                    if "not a folder" in str(e):
-                        raise
-                    self.log_event.emit("WARNING", f"Could not create remote folder '{path}': {e}")
+                    st = conn.sftp.stat(path)
+                except IOError:
+                    raise IOError(f"Could not create remote folder '{path}': {mkdir_err}") from mkdir_err
+                if not stat.S_ISDIR(st.st_mode):
+                    raise IOError(f"Remote path exists and is not a folder: {path}")
 
 
 @contextmanager

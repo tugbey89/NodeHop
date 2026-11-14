@@ -2,6 +2,7 @@ import os
 import stat
 import time
 import socket
+import tempfile
 import threading
 import shlex
 import subprocess
@@ -10,6 +11,121 @@ from pathlib import Path
 
 import paramiko
 from filecan.utils.formatters import format_permissions
+
+_HOST_KEYS_LOCK = threading.Lock()
+
+
+def _app_known_hosts_path() -> Path:
+    cfg_dir = Path(os.environ.get("NODEHOP_CONFIG_DIR") or (Path.home() / ".config" / "filecan"))
+    return cfg_dir / "known_hosts"
+
+
+def _kh_host_label(host: str, port: int) -> str:
+    p = int(port or 22)
+    return host if p == 22 else f"[{host}]:{p}"
+
+
+def _load_host_keys_file(path: Path) -> paramiko.HostKeys:
+    hk = paramiko.HostKeys()
+    if path.is_file():
+        try:
+            hk.load(str(path))
+        except Exception:
+            pass
+    return hk
+
+
+def _lookup_known_host_keys(host: str, port: int) -> Dict[str, paramiko.PKey]:
+    label = _kh_host_label(host, port)
+    found: Dict[str, paramiko.PKey] = {}
+    for kh_path in (Path.home() / ".ssh" / "known_hosts", _app_known_hosts_path()):
+        entry = _load_host_keys_file(kh_path).lookup(label)
+        if entry:
+            for ktype in entry.keys():
+                found[ktype] = entry[ktype]
+    return found
+
+
+def _trust_host_key(host: str, port: int, remote_key: paramiko.PKey) -> None:
+    label = _kh_host_label(host, port)
+    kh_path = _app_known_hosts_path()
+    kh_path.parent.mkdir(parents=True, exist_ok=True)
+    hk = _load_host_keys_file(kh_path)
+    hk.add(label, remote_key.get_name(), remote_key)
+    fd, tmp = tempfile.mkstemp(prefix="known_hosts.", suffix=".tmp", dir=str(kh_path.parent))
+    try:
+        os.close(fd)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        hk.save(tmp)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, kh_path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _verify_or_trust_host_key(host: str, port: int, remote_key: paramiko.PKey) -> None:
+    label = _kh_host_label(host, port)
+    with _HOST_KEYS_LOCK:
+        known = _lookup_known_host_keys(host, port)
+        if known:
+            expected = known.get(remote_key.get_name())
+            if expected != remote_key:
+                if expected is None:
+                    expected = next(iter(known.values()))
+                raise paramiko.BadHostKeyException(label, remote_key, expected)
+            return
+        _trust_host_key(host, port, remote_key)
+
+
+def _prefer_known_key_types(transport: paramiko.Transport, host: str, port: int) -> None:
+    with _HOST_KEYS_LOCK:
+        known = _lookup_known_host_keys(host, port)
+    if not known:
+        return
+    keytype = next(iter(known.keys()))
+    sec_opts = transport.get_security_options()
+    if keytype == "ssh-rsa":
+        if "rsa-sha2-512" in sec_opts.key_types:
+            keytype = "rsa-sha2-512"
+        elif "rsa-sha2-256" in sec_opts.key_types:
+            keytype = "rsa-sha2-256"
+    sec_opts.key_types = [keytype] + [k for k in sec_opts.key_types if k != keytype]
+
+
+class _TrustOnFirstUsePolicy(paramiko.MissingHostKeyPolicy):
+    """Verify server keys against known_hosts; trust & pin on first connection."""
+
+    def __init__(self, host: str, port: int):
+        self.host = host
+        self.port = port
+
+    def missing_host_key(self, client, hostname, key):
+        _verify_or_trust_host_key(self.host, self.port, key)
+        client.get_host_keys().add(hostname, key.get_name(), key)
+
+
+def _configure_ssh_client_host_keys(client: paramiko.SSHClient, host: str, port: int) -> None:
+    try:
+        client.load_system_host_keys()
+    except Exception:
+        pass
+    app_kh = _app_known_hosts_path()
+    if app_kh.is_file():
+        try:
+            client.load_host_keys(str(app_kh))
+        except Exception:
+            pass
+    client.set_missing_host_key_policy(_TrustOnFirstUsePolicy(host, port))
 
 def replace_remote_file(sftp: paramiko.SFTPClient, src: str, dst: str):
     """Moves ``src`` over ``dst`` on the server, replacing it atomically when possible.
@@ -101,7 +217,7 @@ class SftpConnection:
 
                 # Step 1: Connect to Jump Host
                 self.jump_client = paramiko.SSHClient()
-                self.jump_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+                _configure_ssh_client_host_keys(self.jump_client, jump_host, jump_port)
                 
                 jump_pkey = None
                 if jump_auth == "key" and jump_key and os.path.exists(jump_key):
@@ -135,7 +251,11 @@ class SftpConnection:
 
                 # Step 3: Connect SSH Transport over the channel
                 self.target_transport = paramiko.Transport(channel)
+                _prefer_known_key_types(self.target_transport, target_host, target_port)
                 self.target_transport.start_client(timeout=15)
+                _verify_or_trust_host_key(
+                    target_host, target_port, self.target_transport.get_remote_server_key()
+                )
 
                 target_pkey = None
                 if target_auth == "key" and target_key and os.path.exists(target_key):
@@ -165,7 +285,7 @@ class SftpConnection:
             else:
                 # Direct Connection
                 self.ssh_client = paramiko.SSHClient()
-                self.ssh_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+                _configure_ssh_client_host_keys(self.ssh_client, target_host, target_port)
 
                 target_pkey = None
                 if target_auth == "key" and target_key and os.path.exists(target_key):
@@ -203,6 +323,13 @@ class SftpConnection:
                 msg += f" (via Jump Host: {jump_host})"
             return True, msg
 
+        except paramiko.BadHostKeyException as e:
+            self.close()
+            return False, (
+                f"SSH host key verification failed for {e.hostname}! The server key changed "
+                f"(got {e.key.get_name()}, expected {e.expected_key.get_name()}). "
+                f"If this is expected, remove the old entry from known_hosts."
+            )
         except paramiko.ChannelException as e:
             self.close()
             return False, (f"Jump host could not open a tunnel to {target_host}:{target_port} "
@@ -602,10 +729,10 @@ class SftpConnection:
 
         # Also inspect local GNOME terminal window titles for host match
         try:
-            target_user = self.current_site_info.get("username", "")
-            target_host = self.current_site_info.get("host", "")
+            target_user = (self.current_site_info.get("username") or "").strip()
+            target_host = (self.current_site_info.get("host") or "").strip()
             w_out = subprocess.check_output(['xprop', '-root', '_NET_CLIENT_LIST'], text=True, timeout=2, stderr=subprocess.DEVNULL)
-            if '#' in w_out:
+            if '#' in w_out and (target_user or target_host):
                 win_ids = w_out.split('#')[1].strip().split(',')
                 for wid in win_ids:
                     wid = wid.strip()
@@ -614,10 +741,12 @@ class SftpConnection:
                         if 'terminal' in w_class:
                             w_name = subprocess.check_output(['xprop', '-id', wid, '_NET_WM_NAME'], text=True, timeout=2, stderr=subprocess.DEVNULL).strip()
                             # Title format: username@host:path
-                            if ':' in w_name and (target_user in w_name or target_host in w_name):
+                            matches_user = bool(target_user) and target_user in w_name
+                            matches_host = bool(target_host) and target_host in w_name
+                            if ':' in w_name and (matches_user or matches_host):
                                 raw_path = w_name.split(':')[-1].strip().strip('"')
                                 if raw_path.startswith('~'):
-                                    home = self.get_home_dir()
+                                    home = self.get_home_dir() or "/"
                                     resolved = home.rstrip('/') + raw_path[1:]
                                     if resolved not in cwds:
                                         cwds.append(resolved)

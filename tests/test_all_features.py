@@ -694,5 +694,570 @@ class TestNodeHopComprehensive(unittest.TestCase):
         dlg.close()
 
 
+class TestBugFixRegressions(unittest.TestCase):
+    def test_host_key_tofu_pins_verifies_and_rejects_mismatch(self):
+        import paramiko
+        from filecan import sftp_engine
+
+        key1 = paramiko.RSAKey.generate(1024)
+        key2 = paramiko.RSAKey.generate(1024)
+        with tempfile.TemporaryDirectory() as td:
+            old_dir = os.environ.get("NODEHOP_CONFIG_DIR")
+            os.environ["NODEHOP_CONFIG_DIR"] = td
+            try:
+                host = "unit-test-host.invalid"
+                port = 22229
+                # Isolate from user's ~/.ssh/known_hosts while exercising _app_known_hosts_path
+                fake_home = os.path.join(td, "fakehome")
+                os.makedirs(fake_home, exist_ok=True)
+                with patch("filecan.sftp_engine.Path.home", return_value=sftp_engine.Path(fake_home)):
+                    sftp_engine._verify_or_trust_host_key(host, port, key1)
+                    kh = sftp_engine._app_known_hosts_path()
+                    self.assertTrue(kh.is_file())
+                    if os.name == "posix":
+                        self.assertEqual(os.stat(kh).st_mode & 0o777, 0o600)
+                    # Same key passes
+                    sftp_engine._verify_or_trust_host_key(host, port, key1)
+                    # Different key raises BadHostKeyException
+                    with self.assertRaises(paramiko.BadHostKeyException):
+                        sftp_engine._verify_or_trust_host_key(host, port, key2)
+                    # Policy enforces the same rule
+                    client = paramiko.SSHClient()
+                    policy = sftp_engine._TrustOnFirstUsePolicy(host, port)
+                    with self.assertRaises(paramiko.BadHostKeyException):
+                        policy.missing_host_key(client, host, key2)
+                    client.close()
+            finally:
+                if old_dir is None:
+                    os.environ.pop("NODEHOP_CONFIG_DIR", None)
+                else:
+                    os.environ["NODEHOP_CONFIG_DIR"] = old_dir
+
+    def test_terminal_cwd_detection_guards_empty_user_host_and_home(self):
+        conn = SftpConnection()
+        conn.is_connected = True
+        conn.ssh_client = MagicMock()
+        conn.current_site_info = {"username": "", "host": ""}
+        conn.get_home_dir = MagicMock(return_value="")
+        conn.exec_command = MagicMock(return_value=(0, "", ""))
+
+        def fake_xprop(args, **_kwargs):
+            if "_NET_CLIENT_LIST" in args:
+                return "_NET_CLIENT_LIST(WINDOW): window id # 0x123"
+            if "WM_CLASS" in args:
+                return 'WM_CLASS(STRING) = "gnome-terminal", "gnome-terminal"'
+            if "_NET_WM_NAME" in args:
+                return '_NET_WM_NAME(UTF8_STRING) = "alice@cluster:~/sub"'
+            return ""
+
+        with patch("filecan.sftp_engine.subprocess.check_output", side_effect=fake_xprop):
+            cwds = conn.get_active_terminal_cwds()
+        self.assertEqual(cwds, [])
+
+        # Empty home fallback uses "/" rather than TypeError
+        conn.current_site_info = {"username": "alice", "host": "cluster"}
+        with patch("filecan.sftp_engine.subprocess.check_output", side_effect=fake_xprop):
+            cwds2 = conn.get_active_terminal_cwds()
+        self.assertEqual(cwds2, ["/sub"])
+
+    def test_direct_routes_weakref_non_collision_and_cancel(self):
+        from filecan.direct_copy import DirectRoutes, copy_direct
+
+        routes = DirectRoutes()
+
+        class DummyTransport:
+            pass
+
+        t1 = DummyTransport()
+        tid1 = routes._tid(t1)
+        del t1
+        t2 = DummyTransport()
+        tid2 = routes._tid(t2)
+        self.assertNotEqual(tid1, tid2)
+
+        closed_conn = MagicMock()
+        closed_conn.get_transport.return_value = None
+        mode, reason = routes.route(closed_conn, closed_conn, lambda *_a: None)
+        self.assertIsNone(mode)
+        self.assertEqual(reason, "connection closed")
+
+        import paramiko
+        src_conn = MagicMock()
+        dst_conn = MagicMock()
+        src_conn.current_site_info = {"host": "src.example", "username": "u", "port": 22}
+        dst_conn.current_site_info = {"host": "dst.example", "username": "u", "port": 22}
+        dst_trans = MagicMock()
+        dst_trans.get_remote_server_key.return_value = paramiko.RSAKey.generate(1024)
+        dst_conn.get_transport.return_value = dst_trans
+        chan = MagicMock()
+        chan.exit_status_ready.return_value = False
+        chan.recv_ready.return_value = False
+        chan.recv_stderr_ready.return_value = False
+        src_trans = MagicMock()
+        src_trans.is_active.return_value = True
+        src_trans.open_session.return_value = chan
+        src_conn.get_transport.return_value = src_trans
+
+        def cancelled():
+            raise InterruptedError("cancelled")
+
+        with patch("filecan.direct_copy.paramiko.agent.AgentRequestHandler"):
+            with self.assertRaises(InterruptedError):
+                copy_direct(
+                    "push", src_conn, dst_conn, "/src/file", "/dst/file.part", 0,
+                    lambda: 0, lambda _n: None, check_cancelled=cancelled,
+                )
+        chan.close.assert_called()
+
+    def test_transfer_remote_mkdir_raises_and_trailing_slash_basename(self):
+        import threading
+
+        t = TransferTask("upload", "/tmp/myfolder/", "/remote/")
+        self.assertEqual(t.filename, "myfolder")
+
+        conn = MagicMock()
+        sftp = MagicMock()
+        sftp.mkdir.side_effect = PermissionError("denied")
+        sftp.stat.side_effect = FileNotFoundError("missing")
+        conn.sftp = sftp
+        conn.acquire_sftp.return_value = sftp
+        conn._lock = threading.RLock()
+
+        worker = TransferWorker(conn)
+        worker.add_task = MagicMock()
+        worker.stats_updated = MagicMock()
+        with self.assertRaises(IOError):
+            worker._remote_mkdir("/no/perm/dir", conn=conn)
+
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = os.path.join(td, "sub")
+            os.makedirs(src_dir)
+            with open(os.path.join(src_dir, "a.txt"), "w") as f:
+                f.write("hi")
+            worker.conn = conn
+            enqueued = []
+            worker._enqueue = lambda *a, **kw: enqueued.append((a, kw))
+            worker._remote_mkdir = MagicMock()
+            worker._expand_directory_safe("upload", src_dir + os.sep, "/remote")
+            self.assertEqual(len(enqueued), 1)
+            self.assertEqual(enqueued[0][0][2], "/remote/sub")
+
+    def test_config_filezilla_crypt_bad_port_and_default_sites_isolation(self):
+        from filecan import config as cfg_mod
+
+        xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<FileZilla3><Servers>\n'
+            '  <Server><Host>h.example</Host><Port>notaport</Port><Protocol>1</Protocol>'
+            '<Name>A</Name><User>u</User><Pass encoding="crypt">ciphertxt</Pass></Server>\n'
+            '  <Server><Host>h.example</Host><Port>2222</Port><Protocol>1</Protocol>'
+            '<Name>B</Name><User>u</User><Pass encoding="base64">dG9w</Pass></Server>\n'
+            '</Servers></FileZilla3>\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            fz_path = os.path.join(td, "sitemanager.xml")
+            with open(fz_path, "w", encoding="utf-8") as f:
+                f.write(xml)
+            with patch.object(cfg_mod.Path, "home", return_value=cfg_mod.Path(td)), \
+                 patch.dict(os.environ, {"APPDATA": td}), \
+                 patch("sys.platform", "linux"):
+                os.makedirs(os.path.join(td, ".config", "filezilla"), exist_ok=True)
+                shutil.copyfile(fz_path, os.path.join(td, ".config", "filezilla", "sitemanager.xml"))
+                parsed = cfg_mod.parse_filezilla_sites()
+            self.assertEqual(len(parsed), 2)
+            self.assertEqual(parsed[0]["port"], 22)
+            self.assertEqual(parsed[0]["password"], "")
+            self.assertEqual(parsed[1]["port"], 2222)
+            self.assertEqual(parsed[1]["password"], "top")
+            self.assertNotEqual(parsed[0]["id"], parsed[1]["id"])
+
+        cm = ConfigManager()
+        before_default_name = cfg_mod.DEFAULT_SITES[0]["name"]
+        cm.sites[0]["name"] = "MUTATED_IN_INSTANCE"
+        self.assertEqual(cfg_mod.DEFAULT_SITES[0]["name"], before_default_name)
+
+        cm.add_bookmark("local", "/tmp/work" + os.sep)
+        self.assertEqual(cm.get_bookmarks("local")[-1]["name"], "work")
+
+    def test_path_bar_focus_out_reverts_and_windows_segments(self):
+        import ntpath
+        from PyQt6.QtGui import QFocusEvent
+        from PyQt6.QtCore import QEvent
+        from PyQt6.QtWidgets import QLineEdit
+        from filecan.ui.path_bar import PathBar
+
+        edit = QLineEdit()
+        bar = PathBar(edit, posix=True, home_fn=lambda: "/home/alice", accepts_drop=lambda _m: False)
+        edit.setText("/home/alice/work")
+        bar.resize(400, 32)
+        bar.show()
+        app.processEvents()
+
+        bar.start_edit()
+        edit.setText("/uncommitted/junk")
+        QApplication.sendEvent(edit, QFocusEvent(QEvent.Type.FocusOut))
+        app.processEvents()
+        self.assertEqual(edit.text(), "/home/alice/work")
+        self.assertEqual(bar._shown_path, "/home/alice/work")
+        bar.close()
+
+        win_edit = QLineEdit()
+        win_bar = PathBar(win_edit, posix=False, home_fn=lambda: r"C:\Users\alice", accepts_drop=lambda _m: False)
+        with patch("filecan.ui.path_bar.os.path", ntpath), patch("filecan.ui.path_bar.os.sep", "\\"):
+            segs_home = win_bar._segments(r"C:\Users\alice\Docs")
+            self.assertEqual(
+                segs_home,
+                [("Home", r"C:\Users\alice", "home"), ("Docs", r"C:\Users\alice\Docs", None)],
+            )
+            segs_other = win_bar._segments(r"D:\Data\sub")
+            self.assertEqual(
+                segs_other,
+                [("D:", "D:\\", "laptop"), ("Data", r"D:\Data", None), ("sub", r"D:\Data\sub", None)],
+            )
+            self.assertTrue(win_bar._is_ancestor_or_same("c:\\users\\alice", r"C:\Users\alice\Docs"))
+        win_bar.close()
+
+    def test_file_editor_decode_bytes_bom_and_lossy(self):
+        from filecan.ui.file_editor_dialog import decode_bytes
+
+        text, enc, lossy = decode_bytes(b"\xef\xbb\xbfhello")
+        self.assertEqual((text, enc, lossy), ("hello", "utf-8-sig", False))
+
+        # 0x81, 0x8d are undefined in cp1254 and invalid UTF-8
+        text2, enc2, lossy2 = decode_bytes(b"\x81\x8d\xff")
+        self.assertTrue(lossy2)
+        self.assertEqual(enc2, "utf-8")
+        self.assertIn("\ufffd", text2)
+
+    def test_syntax_highlighter_strings_comments_and_sbatch(self):
+        from PyQt6.QtGui import QTextDocument
+
+        doc_py = QTextDocument()
+        doc_py.setPlainText("x = '# keep' # drop 'quote'")
+        hl_py = CodeHighlighter(doc_py, ".py", is_dark=True)
+        app.processEvents()
+        block_py = doc_py.firstBlock()
+        formats_py = block_py.layout().formats()
+        hash_in_str_pos = block_py.text().index("# keep")
+        quote_in_cmt_pos = block_py.text().index("'quote'")
+        for r in formats_py:
+            if r.start <= hash_in_str_pos < r.start + r.length:
+                self.assertEqual(r.format.foreground().color(), hl_py.fmt_string.foreground().color())
+            if r.start <= quote_in_cmt_pos < r.start + r.length:
+                self.assertEqual(r.format.foreground().color(), hl_py.fmt_comment.foreground().color())
+
+        doc_sh = QTextDocument()
+        doc_sh.setPlainText('#SBATCH --job-name="myjob"')
+        hl_sh = CodeHighlighter(doc_sh, ".sh", is_dark=True)
+        app.processEvents()
+        block_sh = doc_sh.firstBlock()
+        dir_fmts = [r for r in block_sh.layout().formats()
+                    if r.start == 0 and r.format.foreground().color() == hl_sh.fmt_directive.foreground().color()]
+        self.assertTrue(dir_fmts)
+
+        doc_f = QTextDocument()
+        doc_f.setPlainText("c old style fortran comment")
+        hl_f = CodeHighlighter(doc_f, ".f", is_dark=True)
+        app.processEvents()
+        block_f = doc_f.firstBlock()
+        cmt_fmts = [r for r in block_f.layout().formats()
+                    if r.start == 0 and r.format.foreground().color() == hl_f.fmt_comment.foreground().color()]
+        self.assertTrue(cmt_fmts)
+
+    def test_data_table_numeric_sort_and_tsv_copy(self):
+        from filecan.ui.quick_look_dialog import _SortableTableItem
+
+        items = []
+        for raw, num in [("10", 10.0), ("2", 2.0), ("-5.5", -5.5), ("abc", None)]:
+            it = _SortableTableItem(raw)
+            if num is not None:
+                it.setData(Qt.ItemDataRole.UserRole, num)
+            items.append(it)
+        ordered = [it.text() for it in sorted(items)]
+        self.assertEqual(ordered, ["-5.5", "2", "10", "abc"])
+
+        with tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False) as tf:
+            tf.write("k,v\na,1\nb,2\n")
+            csv_path = tf.name
+        try:
+            dlg = DataTableDialog(csv_path, is_remote=False)
+            self.assertTrue(wait_until(lambda: dlg.table.rowCount() == 2))
+            dlg.table.selectAll()
+            dlg._copy_selected()
+            clip = QApplication.clipboard().text()
+            self.assertEqual(clip, "a\t1\nb\t2")
+            dlg.close()
+        finally:
+            os.unlink(csv_path)
+
+    def test_site_manager_empty_clear_key_passphrase_and_group_delete(self):
+        from PyQt6.QtWidgets import QMessageBox
+        from filecan.ui.site_manager_dialog import SiteManagerDialog
+
+        with tempfile.TemporaryDirectory() as td:
+            old_dir = os.environ.get("NODEHOP_CONFIG_DIR")
+            os.environ["NODEHOP_CONFIG_DIR"] = td
+            try:
+                cfg = ConfigManager()
+                cfg.sites = [
+                    {
+                        "id": "s_grp", "name": "ClusterNode", "host": "h1", "port": 22,
+                        "user": "u", "auth_type": "password", "password": "pw",
+                        "key_path": "/id_ed25519", "folder": " Compute ",
+                        "local_dir": "", "remote_dir": "",
+                    },
+                    {
+                        "id": "s_keep", "name": "OutsideNode", "host": "h2", "port": 22,
+                        "user": "u", "auth_type": "password", "password": "pw",
+                        "key_path": "", "folder": "",
+                        "local_dir": "", "remote_dir": "",
+                    },
+                ]
+                cfg.settings["site_groups"] = ["Compute"]
+                cfg.save_sites(cfg.sites)
+
+                dlg = SiteManagerDialog(cfg)
+                app.processEvents()
+                dlg.edit_key.setText("/tmp/my_key")
+                dlg.combo_auth.setCurrentIndex(1)  # SSH Key
+                app.processEvents()
+                self.assertTrue(dlg.edit_pass.isEnabled())
+                self.assertEqual(dlg.lbl_pass.text(), "Key Passphrase:")
+                self.assertEqual(dlg.edit_key.text(), "/tmp/my_key")
+
+                # Select group and delete it -> removes group + sites within it atomically
+                grp_item = None
+                for i in range(dlg.site_tree.topLevelItemCount()):
+                    it = dlg.site_tree.topLevelItem(i)
+                    if it.data(0, Qt.ItemDataRole.UserRole) == "Compute":
+                        grp_item = it
+                        break
+                self.assertIsNotNone(grp_item)
+                dlg.site_tree.setCurrentItem(grp_item)
+                with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+                    dlg._delete_current()
+                self.assertNotIn("Compute", cfg.settings.get("site_groups", []))
+                self.assertEqual([s["id"] for s in cfg.sites], ["s_keep"])
+                dlg.close()
+
+                # Empty sites clears form cleanly
+                cfg2 = ConfigManager()
+                cfg2.sites = []
+                cfg2.settings["site_groups"] = []
+                dlg2 = SiteManagerDialog(cfg2)
+                dlg2._clear_form_fields()
+                self.assertEqual(dlg2.edit_name.text(), "")
+                self.assertFalse(dlg2.btn_save.isEnabled())
+                dlg2.close()
+            finally:
+                if old_dir is None:
+                    os.environ.pop("NODEHOP_CONFIG_DIR", None)
+                else:
+                    os.environ["NODEHOP_CONFIG_DIR"] = old_dir
+
+    def test_slurm_monitor_conn_gen_and_quoted_job_id(self):
+        from filecan.ui.slurm_monitor import SlurmJobMonitorWidget
+
+        conn = MagicMock()
+        conn.is_connected = True
+        conn.current_site_info = {"host": "hpc", "port": 22, "user": "u"}
+        conn.exec_command.return_value = (0, "JobState=COMPLETED", "")
+        mon = SlurmJobMonitorWidget(conn)
+
+        captured_callbacks = []
+
+        def fake_run_async(fn, on_result=None, on_error=None, owner=None):
+            captured_callbacks.append((fn, on_result, on_error))
+
+        with patch("filecan.ui.slurm_monitor.run_async", side_effect=fake_run_async):
+            mon.refresh_jobs()
+            self.assertTrue(mon._is_refreshing)
+            mon.set_connected_state(False)
+            self.assertFalse(mon._is_refreshing)
+            # Simulate late result arriving after disconnect
+            _, on_result, _ = captured_callbacks[0]
+            on_result((0, "JOBID|STATE\n999|RUNNING\n", ""))
+            self.assertEqual(mon._active, [])
+
+        # Check job_id quoting in _show_selected_details
+        row_item = MagicMock()
+        row_item.text.return_value = "12345;rm -rf /"
+        mon.table.currentRow = MagicMock(return_value=0)
+        mon.table.item = MagicMock(return_value=row_item)
+        with patch("filecan.ui.slurm_monitor.run_async", side_effect=fake_run_async):
+            mon._show_selected_details()
+            work_fn, _, _ = captured_callbacks[-1]
+            work_fn()
+            sent_cmd = conn.exec_command.call_args[0][0]
+            self.assertIn("'12345;rm -rf /'", sent_cmd)
+        mon.close()
+
+    def test_embedded_terminal_shell_gen_drops_stale_callback(self):
+        from filecan.ui.embedded_terminal import EmbeddedTerminalWidget
+
+        conn = MagicMock()
+        conn.is_connected = True
+        conn.current_site_info = {"host": "hpc", "user": "u"}
+        term = EmbeddedTerminalWidget(conn)
+
+        captured = []
+        with patch("filecan.ui.embedded_terminal.run_async",
+                   side_effect=lambda fn, on_result=None, on_error=None, owner=None: captured.append((fn, on_result, on_error))):
+            term.start_shell("/work")
+            self.assertTrue(term._starting)
+            term.close_shell()
+            self.assertFalse(term._starting)
+            _, on_result, _ = captured[0]
+            fake_chan = MagicMock()
+            on_result(fake_chan)
+            fake_chan.close.assert_called_once()
+            self.assertIsNone(term.channel)
+        term.close()
+
+    def test_main_window_host_connect_stale_gen_guard(self):
+        from filecan.ui.main_window import MainWindow
+
+        win = MainWindow()
+        s = win.session
+        s.host_conn = MagicMock()
+        s.host_connecting = True
+        s.host_gen = 1
+
+        captured = []
+        with patch("filecan.ui.main_window.run_async",
+                   side_effect=lambda fn, *args, on_result=None, on_error=None, owner=None: captured.append(on_result)):
+            win.connect_host({"id": "h1", "name": "H1", "host": "h1", "port": 22, "user": "u"}, s, auto=True)
+            stale_cb = captured[0]
+            # Simulate a newer attempt now in progress (host_connecting=True, host_gen bumped)
+            s.host_gen += 1
+            s.host_connecting = True
+            s.host_site = None
+            stale_cb((True, "OK"))
+            s.host_conn.close_async.assert_not_called()
+
+            # Now simulate cancellation (not connecting, host_site=None)
+            s.host_connecting = False
+            s.host_site = None
+            stale_cb((True, "OK"))
+            s.host_conn.close_async.assert_called_once()
+        win.close()
+
+    def test_remote_pane_missing_terminal_cleans_temp_and_compress_validates(self):
+        from PyQt6.QtWidgets import QInputDialog, QMessageBox
+
+        conn = MagicMock()
+        conn.is_connected = True
+        conn.current_site_info = {
+            "host": "hpc", "port": 22, "username": "u", "auth_type": "password", "password": "pw",
+            "use_jump": True, "jump_host": "jump", "jump_port": 22, "jump_user": "ju",
+            "jump_auth_type": "password", "jump_password": "jpw",
+        }
+        pane = RemotePane(conn)
+        pane.current_path = "/home/u"
+
+        pane.get_selected_entries = MagicMock(return_value=[{"name": "f.txt", "path": "/home/u/f.txt", "is_dir": False}])
+        with patch.object(QInputDialog, "getText", return_value=("bad/name", True)), \
+             patch.object(QMessageBox, "warning") as warn_mock:
+            pane._compress_selected_remote("tar.gz")
+            warn_mock.assert_called_once()
+            conn.exec_command.assert_not_called()
+
+        before = set(os.listdir(tempfile.gettempdir()))
+        # Case 1: no terminal emulator -> early return with info dialog, no temp files
+        with patch("filecan.ui.remote_pane.shutil.which", return_value=None), \
+             patch.object(QMessageBox, "information") as info_mock:
+            pane.open_ssh_terminal_here("/home/u")
+            info_mock.assert_called_once()
+        after_none = set(os.listdir(tempfile.gettempdir()))
+        self.assertEqual({p for p in (after_none - before) if "nodehop" in p}, set())
+
+        # Case 2: terminal found in which, sshpass present, Popen raises -> temp files cleaned
+        with patch("filecan.ui.remote_pane.shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("xterm", "sshpass") else None), \
+             patch("filecan.ui.remote_pane.subprocess.Popen", side_effect=OSError("spawn failed")), \
+             patch.object(QMessageBox, "information") as info_mock:
+            pane.open_ssh_terminal_here("/home/u")
+            info_mock.assert_called_once()
+        after_fail = set(os.listdir(tempfile.gettempdir()))
+        self.assertEqual({p for p in (after_fail - before) if "nodehop" in p}, set())
+
+        # Live Log and Quick Look dialogs open cleanly without NameError (Qt import)
+        conn.get_transport.return_value = None
+        conn.acquire_sftp.return_value.open.return_value.__enter__.return_value.read.return_value = b""
+        pane.open_live_log("/var/log/slurm.out")
+        pane.open_quick_look({"name": "plot.png", "path": "/home/u/plot.png", "is_dir": False})
+        pane.open_quick_look({"name": "data.csv", "path": "/home/u/data.csv", "is_dir": False})
+        for dlg in pane.window().findChildren(ImagePreviewDialog) + pane.window().findChildren(DataTableDialog) + pane.window().findChildren(LiveLogDialog):
+            self.assertTrue(dlg.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose))
+            dlg.close()
+
+        with tempfile.TemporaryDirectory() as td:
+            lp = LocalPane()
+            img_p = os.path.join(td, "a.png")
+            csv_p = os.path.join(td, "b.csv")
+            with open(img_p, "wb") as f:
+                f.write(b"")
+            with open(csv_p, "w") as f:
+                f.write("a,b\n1,2\n")
+            lp.open_quick_look({"name": "a.png", "path": img_p, "is_dir": False})
+            lp.open_quick_look({"name": "b.csv", "path": csv_p, "is_dir": False})
+            for dlg in lp.window().findChildren(ImagePreviewDialog) + lp.window().findChildren(DataTableDialog):
+                self.assertTrue(dlg.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose))
+                dlg.close()
+            app.processEvents()
+            lp.close()
+        from filecan.ui.async_utils import wait_for_all
+        from filecan.ui.live_log_dialog import _live_workers
+        wait_for_all(1500)
+        for w in list(_live_workers):
+            w.wait(500)
+        app.processEvents()
+        pane.close()
+
+    def test_stub_sftp_open_does_not_truncate_without_o_trunc(self):
+        import test_server
+
+        with tempfile.TemporaryDirectory() as td:
+            sample = os.path.join(td, "resume.bin")
+            with open(sample, "wb") as f:
+                f.write(b"HELLO_WORLD")
+            iface = test_server.StubSFTPInterface(server=MagicMock())
+            with patch.object(test_server, "ROOT_DIR", td):
+                handle = iface.open("/resume.bin", os.O_RDWR | os.O_CREAT, None)
+                try:
+                    self.assertNotIsInstance(handle, int)
+                    self.assertEqual(handle.readfile.read(5), b"HELLO")
+                finally:
+                    handle.close()
+
+    def test_toast_action_dismisses_first_and_icon_cache_key(self):
+        from PyQt6.QtWidgets import QPushButton, QWidget
+        from filecan.ui.toast import Toast
+        from filecan.ui import icons, theme
+
+        order = []
+        host_w = QWidget()
+        mgr = MagicMock()
+        mgr.host = host_w
+        mgr._remove = MagicMock(side_effect=lambda _t: order.append("dismiss"))
+        toast = Toast(mgr, "Title", "hello", "info", "Go", lambda: order.append("action"), 0)
+        btn = toast.findChild(QPushButton, "toastAction")
+        self.assertIsNotNone(btn)
+        btn.click()
+        self.assertEqual(order, ["dismiss", "action"])
+        toast.close()
+        host_w.close()
+
+        icons._cache.clear()
+        orig = theme.current()["name"]
+        try:
+            theme.manager.apply("dark")
+            ic_dark = icons.icon("folder", color="#123456", size=18)
+            theme.manager.apply("light")
+            ic_light = icons.icon("folder", color="#123456", size=18)
+            self.assertIsNot(ic_dark, ic_light)
+        finally:
+            theme.manager.apply(orig)
+
+
 if __name__ == "__main__":
     unittest.main()

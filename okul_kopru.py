@@ -78,10 +78,13 @@ def watch_inbox():
             files = [f for f in INBOX_DIR.iterdir() if f.is_file() and not f.name.endswith(".part") and not f.name.startswith(".")]
             for f in files:
                 # Wait until file size is stable (finished copying)
-                size1 = f.stat().st_size
-                time.sleep(1)
-                size2 = f.stat().st_size
-                if size1 == size2 and size1 > 0:
+                try:
+                    size1 = f.stat().st_size
+                    time.sleep(1)
+                    size2 = f.stat().st_size
+                except OSError:
+                    continue
+                if size1 == size2:
                     upload_to_cluster(f)
 
             time.sleep(2)

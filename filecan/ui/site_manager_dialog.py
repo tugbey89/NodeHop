@@ -436,6 +436,7 @@ class SiteManagerDialog(QDialog):
         form_gen.addRow("Username:", self.edit_user)
         form_gen.addRow("Logon Type:", self.combo_auth)
         form_gen.addRow("Password:", self.edit_pass)
+        self.lbl_pass = form_gen.labelForField(self.edit_pass)
         form_gen.addRow("SSH Key:", key_widget)
         form_gen.addRow("Remote directory:", self.edit_remote_dir)
         form_gen.addRow("Local directory:", local_widget)
@@ -493,6 +494,7 @@ class SiteManagerDialog(QDialog):
         grp_layout.addRow("Jump Username:", self.edit_jump_user)
         grp_layout.addRow("Jump Logon Type:", self.combo_jump_auth)
         grp_layout.addRow("Jump Password:", self.edit_jump_pass)
+        self.lbl_jump_pass = grp_layout.labelForField(self.edit_jump_pass)
         grp_layout.addRow("Jump SSH Key:", jump_key_w)
 
         form_jump.addWidget(self.grp_jump)
@@ -608,6 +610,8 @@ class SiteManagerDialog(QDialog):
         self._apply_filter(self.site_filter.text())
         if first_site_item:
             self.site_tree.setCurrentItem(first_site_item)
+        else:
+            self._on_tree_selection_changed()
 
     def _populate_tree(self) -> Optional[QTreeWidgetItem]:
         self.site_tree.clear()
@@ -661,6 +665,7 @@ class SiteManagerDialog(QDialog):
             self.btn_test.setEnabled(False)
             self.btn_duplicate.setEnabled(False)
             self.btn_delete.setEnabled(False)
+            self._clear_form_fields()
             self.lbl_status.setText("")
             return
 
@@ -904,14 +909,35 @@ class SiteManagerDialog(QDialog):
         self.edit_name.setFocus()
         self.edit_name.selectAll()
 
+    def _clear_form_fields(self):
+        self.edit_name.clear()
+        self.combo_folder.setCurrentText("")
+        self.edit_host.clear()
+        self.spin_port.setValue(22)
+        self.edit_user.clear()
+        self.combo_auth.setCurrentIndex(0)
+        self.edit_pass.clear()
+        self.edit_key.clear()
+        self.edit_remote_dir.clear()
+        self.edit_local_dir.clear()
+        self.check_startup.setChecked(False)
+        self.check_use_jump.setChecked(False)
+        self.edit_jump_host.clear()
+        self.spin_jump_port.setValue(22)
+        self.edit_jump_user.clear()
+        self.combo_jump_auth.setCurrentIndex(0)
+        self.edit_jump_pass.clear()
+        self.edit_jump_key.clear()
+
     def _toggle_auth_fields(self):
         is_key = (self.combo_auth.currentIndex() == 1)
-        self.edit_pass.setEnabled(not is_key)
+        self.edit_pass.setEnabled(True)
+        if self.lbl_pass is not None:
+            self.lbl_pass.setText("Key Passphrase:" if is_key else "Password:")
+        self.edit_pass.setPlaceholderText("Optional passphrase for encrypted key" if is_key else "")
         self.edit_key.setEnabled(is_key)
         self.btn_browse_key.setEnabled(is_key)
-        self.btn_clear_key.setEnabled(True)
-        if not is_key and self.edit_key.text():
-            self.edit_key.clear()
+        self.btn_clear_key.setEnabled(is_key)
 
     def _toggle_jump_fields(self):
         enabled = self.check_use_jump.isChecked()
@@ -919,12 +945,13 @@ class SiteManagerDialog(QDialog):
 
     def _toggle_jump_auth_fields(self):
         is_key = (self.combo_jump_auth.currentIndex() == 1)
-        self.edit_jump_pass.setEnabled(not is_key)
+        self.edit_jump_pass.setEnabled(True)
+        if self.lbl_jump_pass is not None:
+            self.lbl_jump_pass.setText("Jump Key Passphrase:" if is_key else "Jump Password:")
+        self.edit_jump_pass.setPlaceholderText("Optional passphrase for encrypted jump key" if is_key else "")
         self.edit_jump_key.setEnabled(is_key)
         self.btn_jump_key_browse.setEnabled(is_key)
-        self.btn_jump_key_clear.setEnabled(True)
-        if not is_key and self.edit_jump_key.text():
-            self.edit_jump_key.clear()
+        self.btn_jump_key_clear.setEnabled(is_key)
 
     def _get_form_site_data(self) -> Dict[str, Any]:
         site_id = self.selected_site.get("id") if self.selected_site else str(uuid.uuid4())[:8]
@@ -1105,14 +1132,16 @@ class SiteManagerDialog(QDialog):
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
             )
             if reply == QMessageBox.StandardButton.Yes:
-                to_delete = [s.get("id") for s in self.cfg.sites if s.get("folder") == group_name]
-                for s_id in to_delete:
-                    self.cfg.delete_site(s_id)
                 groups = self.cfg.settings.get("site_groups", [])
                 if group_name in groups:
                     groups.remove(group_name)
                     self.cfg.settings["site_groups"] = groups
                     self.cfg.save_settings()
+                remaining = [
+                    s for s in self.cfg.sites
+                    if (s.get("folder") or "").strip() != group_name
+                ]
+                self.cfg.save_sites(remaining)
                 self._load_sites_list()
 
     def _restore_from_backup(self):
