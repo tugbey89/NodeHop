@@ -304,7 +304,7 @@ class FileEditorDialog(QDialog):
         self.btn_save = QPushButton("Save")
         self.btn_save.setObjectName("primaryBtn")
         self.btn_save.setToolTip("Save changes in-place (Ctrl+S)")
-        self.btn_save.clicked.connect(self.save_file)
+        self.btn_save.clicked.connect(lambda: self.save_file())
         header.addWidget(self.btn_save)
 
         self.btn_find = QPushButton("Find")
@@ -532,11 +532,11 @@ class FileEditorDialog(QDialog):
         if self.editor.isReadOnly():
             return
         if self._busy:
-            if on_done_callback is not None:
+            if callable(on_done_callback):
                 self._pending_save_callbacks.append(on_done_callback)
             return
         if not self.is_modified:
-            if on_done_callback:
+            if callable(on_done_callback):
                 on_done_callback()
             return
 
@@ -551,7 +551,7 @@ class FileEditorDialog(QDialog):
         self._status_color("accent")
         self.btn_save.setEnabled(False)
         self._busy = True
-        if on_done_callback is not None:
+        if callable(on_done_callback):
             self._pending_save_callbacks.append(on_done_callback)
 
         def ok(_=None):
