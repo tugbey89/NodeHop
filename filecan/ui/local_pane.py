@@ -342,9 +342,10 @@ class LocalPane(BrowserPane):
             dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
             dlg.show()
         elif ext in (".csv", ".tsv", ".dat"):
-            dlg = DataTableDialog(path, is_remote=False, parent=self.window())
+            # Shows itself once parsed; opens the text editor instead if it is not a table.
+            dlg = DataTableDialog(path, is_remote=False, parent=self.window(),
+                                  on_not_tabular=self.open_file_editor)
             dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
-            dlg.show()
         else:
             self.open_file_editor(path)
 

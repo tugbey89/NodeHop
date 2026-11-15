@@ -1,5 +1,6 @@
 import csv
 import math
+from collections import Counter
 import os
 import posixpath
 from typing import Optional
@@ -180,16 +181,21 @@ class DataTableDialog(QDialog):
     """
     Spreadsheet / Tabular Data viewer for CSV, TSV, and whitespace-delimited scientific data files.
     """
-    def __init__(self, file_path: str, is_remote: bool, sftp_conn=None, parent=None):
+    def __init__(self, file_path: str, is_remote: bool, sftp_conn=None, parent=None, on_not_tabular=None):
+        """The dialog shows itself once the file is parsed. If the file is not tabular
+        (a log that happens to end in .dat, say), it calls on_not_tabular(file_path)
+        instead and deletes itself without ever appearing."""
         super().__init__(parent)
         self.file_path = file_path
         self.is_remote = is_remote
         self.conn = sftp_conn
+        self.on_not_tabular = on_not_tabular
         if is_remote:
             self.filename = posixpath.basename(file_path.rstrip("/")) or file_path
         else:
             self.filename = os.path.basename(file_path.rstrip(os.sep + "/")) or file_path
         self.all_rows = []
+        self.header = []
 
         prefix = "[Remote]" if is_remote else "[Local]"
         self.setWindowTitle(f"📊 {prefix} {self.filename} - Data Table")
@@ -241,51 +247,94 @@ class DataTableDialog(QDialog):
         def work():
             return self._parse(reader().decode("utf-8", errors="replace"))
 
-        def done(rows):
-            if not rows:
-                self.lbl_stats.setText("Empty file")
+        def done(parsed):
+            if parsed is None and self.on_not_tabular is not None:
+                self.on_not_tabular(self.file_path)
+                self.deleteLater()
                 return
-            self.all_rows = rows
-            self._populate_table(self.all_rows)
+            self.show()
+            if not parsed:
+                self.lbl_stats.setText("Empty file" if parsed == () else "Not a table")
+                return
+            self.header, self.all_rows = parsed
+            self._populate_table(self.header, self.all_rows)
 
         def failed(msg):
+            self.show()
             self.lbl_stats.setText(f"<span style='color: red;'>Error: {msg}</span>")
 
         run_async(work, on_result=done, on_error=failed, owner=self)
 
+    COMMENT_PREFIXES = ("#", "%", "!", "//")
+    MAX_ROWS = 5000  # keeps the UI smooth
+
     @staticmethod
-    def _parse(text: str):
-        lines = [l.strip() for l in text.splitlines() if l.strip()]
-        if not lines:
-            return []
+    def _split(line: str, delim):
+        if delim is None:
+            return line.split()
+        return [c.strip() for c in next(csv.reader([line], delimiter=delim), [])]
 
-        # Detect delimiter
-        delim = ","
-        if "\t" in lines[0]:
-            delim = "\t"
-        elif ";" in lines[0] and lines[0].count(";") > lines[0].count(","):
-            delim = ";"
-        elif "," in lines[0]:
-            delim = ","
+    @classmethod
+    def _parse(cls, text: str):
+        """Returns (header, rows), () for an empty file, or None when the text is not tabular.
+
+        Comment lines (#, %, !, //) are skipped; the last one right before the data is
+        used as the header when it has the right number of fields. The delimiter is
+        the one that splits most lines into the same number (>= 2) of fields.
+        """
+        header_comment = None
+        data = []
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            if line.startswith(cls.COMMENT_PREFIXES):
+                if not data:
+                    header_comment = line.lstrip("#%!/ ").strip()
+                continue
+            data.append(line)
+            if len(data) > cls.MAX_ROWS:
+                break
+        if not data:
+            return ()
+
+        sample = data[:200]
+        best = None  # (score, ncols, delim)
+        for delim in ("\t", ",", ";", None):
+            if delim is not None and not any(delim in l for l in sample):
+                continue
+            counts = Counter(len(cls._split(l, delim)) for l in sample)
+            ncols, hits = counts.most_common(1)[0]
+            if ncols < 2:
+                continue
+            score = hits / len(sample)
+            if best is None or score > best[0]:
+                best = (score, ncols, delim)
+        if best is None or best[0] < 0.8:
+            return None
+        _score, ncols, delim = best
+
+        rows = [cls._split(l, delim) for l in data[:cls.MAX_ROWS + 1]]
+        first = rows[0]
+
+        def numeric(cell):
+            try:
+                float(cell)
+                return True
+            except ValueError:
+                return False
+
+        if len(first) == ncols and not any(numeric(c) for c in first) and len(rows) > 1:
+            header, rows = first, rows[1:]
+        elif header_comment and len(cls._split(header_comment, delim)) == ncols:
+            header = cls._split(header_comment, delim)
         else:
-            # Whitespace separated (e.g. scientific column data)
-            delim = None
+            header = [f"Col {i + 1}" for i in range(ncols)]
+        width = max(len(header), max(len(r) for r in rows))
+        header = header + [f"Col {i + 1}" for i in range(len(header), width)]
+        return header, rows[:cls.MAX_ROWS]
 
-        parsed_rows = []
-        for line in lines[:5000]:  # Up to 5000 rows for smooth UI
-            if delim is None:
-                row = line.split()
-            else:
-                row = next(csv.reader([line], delimiter=delim), [])
-            parsed_rows.append(row)
-        return parsed_rows
-
-    def _populate_table(self, rows):
-        if not rows:
-            return
-
-        header = rows[0]
-        data = rows[1:]
+    def _populate_table(self, header, data):
 
         hh = self.table.horizontalHeader()
         hh.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
