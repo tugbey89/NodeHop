@@ -158,8 +158,34 @@ def decode_bytes(raw: bytes):
     return raw.decode("utf-8", errors="replace"), "utf-8", True
 
 
+_TEXT_CONTROLS = {8, 9, 10, 12, 13, 27}  # backspace, tab, LF, FF, CR, ESC (ANSI colors)
+
+
 def looks_binary(raw: bytes) -> bool:
-    return b"\x00" in raw[:8192]
+    """Guess whether raw is binary from its first 8 KB.
+
+    A NUL byte alone is not enough: job output on cluster filesystems (Lustre/NFS)
+    often carries runs of NUL bytes while it is being written, yet is plain text.
+    """
+    sample = raw[:8192]
+    if b"\x00" not in sample:
+        return False
+    if sample.startswith((b"\xff\xfe", b"\xfe\xff")):  # UTF-16 BOM
+        return False
+    rest = sample.replace(b"\x00", b"")
+    if not rest:
+        return True
+    controls = sum(1 for b in rest if b < 32 and b not in _TEXT_CONTROLS)
+    if controls / len(rest) > 0.05:
+        return True
+    high = sum(1 for b in rest if b >= 0x80)
+    if high / len(rest) > 0.3:
+        try:
+            rest.decode("utf-8")
+        except UnicodeDecodeError as e:
+            # a cut-off multibyte character at the end of the sample is fine
+            return e.start < len(rest) - 4
+    return False
 
 
 def _remote_read(conn, path: str) -> bytes:
@@ -490,6 +516,11 @@ class FileEditorDialog(QDialog):
         text, enc, lossy = decode_bytes(raw)
         self.encoding = enc
         self.lbl_encoding.setText(enc.upper() + (" (lossy)" if lossy else ""))
+        if "\x00" in text:
+            # Show NUL bytes as a visible symbol; read-only so saving can't drop them.
+            text = text.replace("\x00", "\u2400")
+            lossy = True
+            self.lbl_encoding.setText(enc.upper() + " (NUL bytes, read-only)")
         if lossy:
             self.editor.setReadOnly(True)
             self.btn_save.setEnabled(False)
