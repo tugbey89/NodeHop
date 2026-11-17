@@ -73,8 +73,8 @@ def main():
     app.setOrganizationName("NodeHopApp")
     app.setStyle("Fusion")  # consistent base for the custom theme on every desktop
 
-    # Every size in one QIcon so the window manager picks the text-free icon for
-    # the taskbar / title bar (<= 32 px) and the "NodeHop" one for bigger sizes.
+    # Every size in one QIcon so the window manager picks a crisp one for each place
+    # (the main window recolors it to the accent once it is up).
     app_icon = QIcon()
     icons_dir = os.path.join(BASE_DIR, "assets", "icons")
     for size in (16, 22, 24, 32, 48, 64, 128, 256, 512):

@@ -1,0 +1,12 @@
+{
+  "_note": "B4 icon daily palettes. Weekday 0 = Monday. dark = back page, main = middle page + prompt, light = folded corner. Background #1c1917 and front page #ffffff stay fixed.",
+  "days": [
+    {"day": "Monday",    "name": "rose",    "dark": "#9f1239", "main": "#e11d48", "light": "#fda4af"},
+    {"day": "Tuesday",   "name": "orange",  "dark": "#9a3412", "main": "#ea580c", "light": "#fdba74"},
+    {"day": "Wednesday", "name": "amber",   "dark": "#92400e", "main": "#d97706", "light": "#fcd34d"},
+    {"day": "Thursday",  "name": "sky",     "dark": "#075985", "main": "#0284c7", "light": "#7dd3fc"},
+    {"day": "Friday",    "name": "emerald", "dark": "#065f46", "main": "#059669", "light": "#6ee7b7"},
+    {"day": "Saturday",  "name": "violet",  "dark": "#5b21b6", "main": "#7c3aed", "light": "#c4b5fd"},
+    {"day": "Sunday",    "name": "pink",    "dark": "#a21d55", "main": "#db2777", "light": "#f9a8d4"}
+  ]
+}

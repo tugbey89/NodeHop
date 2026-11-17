@@ -1,10 +1,12 @@
 """
 The NodeHop logo, recolored to the active accent color.
 
-The brand SVGs in assets/brand are drawn in red (#e11d48 tile and arrow, with
-#fda4af / #fecdd3 for the ghost trail). Here those colors are swapped for the
-current accent so the header logo, the window/taskbar icon and the installed launcher
-(app grid, dock) follow View > Accent color.
+The icon (assets/brand/icon.svg) is a stack of files with a ">_" prompt on a dark
+tile, drawn in red: #9f1239 back file, #e11d48 middle file and prompt, #fda4af
+folded corner. Here those colors are swapped for the current accent so the header
+logo, the window/taskbar icon and the installed launcher (app grid, dock) follow
+View > Accent color, and so change every day with "Different every day". The dark
+tile and the white front file stay the same in every color.
 """
 import os
 from pathlib import Path
@@ -17,8 +19,8 @@ from PyQt6.QtSvg import QSvgRenderer
 from filecan.ui import theme
 
 BRAND_DIR = Path(__file__).resolve().parents[2] / "assets" / "brand"
-_SOURCES = {"small": "icon-small.svg", "full": "icon.svg"}  # full = with "NodeHop" inside
-_BASE_TILE, _BASE_TRAIL, _BASE_TRAIL_LIGHT = "#e11d48", "#fda4af", "#fecdd3"
+_SOURCES = {"small": "icon.svg", "full": "icon.svg"}  # the icon has no text, so one drawing fits all sizes
+_BASE_DARK, _BASE_MAIN, _BASE_LIGHT = "#9f1239", "#e11d48", "#fda4af"
 _svg_cache: Dict[str, str] = {}
 
 
@@ -30,13 +32,13 @@ def _mix(color: str, other: str, t: float) -> str:
 
 
 def logo_colors(palette: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-    """Tile color = the accent's light-theme shade, which stays strong enough to carry
-    the white file in both themes (the dark-theme accent is too pale for that)."""
+    """Three shades of the accent: main = the light-theme accent (600), light = the
+    dark-theme hover shade (300), dark = between the 600 and 900 shades (~800)."""
     pal = palette or theme.current()
-    _label, light, _dark = theme.ACCENTS.get(pal.get("accent_name", theme.DEFAULT_ACCENT),
-                                              theme.ACCENTS[theme.DEFAULT_ACCENT])
-    tile = light["accent"]
-    return {"tile": tile, "trail": _mix(tile, "#ffffff", 0.55), "trail_light": _mix(tile, "#ffffff", 0.75)}
+    _label, light, dark = theme.ACCENTS.get(pal.get("accent_name", theme.DEFAULT_ACCENT),
+                                             theme.ACCENTS[theme.DEFAULT_ACCENT])
+    main = light["accent"]
+    return {"main": main, "light": dark["accent_hover"], "dark": _mix(main, light["selection_text"], 0.65)}
 
 
 def logo_svg(kind: str = "small", palette: Optional[Dict[str, str]] = None) -> bytes:
@@ -45,8 +47,8 @@ def logo_svg(kind: str = "small", palette: Optional[Dict[str, str]] = None) -> b
         _svg_cache[name] = (BRAND_DIR / name).read_text(encoding="utf-8")
     c = logo_colors(palette)
     svg = (_svg_cache[name]
-           .replace(_BASE_TILE, "@TILE@").replace(_BASE_TRAIL, "@TRAIL@").replace(_BASE_TRAIL_LIGHT, "@LIGHT@")
-           .replace("@TILE@", c["tile"]).replace("@TRAIL@", c["trail"]).replace("@LIGHT@", c["trail_light"]))
+           .replace(_BASE_DARK, "@DARK@").replace(_BASE_MAIN, "@MAIN@").replace(_BASE_LIGHT, "@LIGHT@")
+           .replace("@DARK@", c["dark"]).replace("@MAIN@", c["main"]).replace("@LIGHT@", c["light"]))
     return svg.encode("utf-8")
 
 
@@ -65,10 +67,10 @@ def logo_pixmap(size: int, kind: str = "small", palette: Optional[Dict[str, str]
 
 
 def app_icon(palette: Optional[Dict[str, str]] = None) -> QIcon:
-    """Window / taskbar icon: text-free up to 32 px, with "NodeHop" from 48 px."""
+    """Window / taskbar icon, rendered per size so small ones stay crisp."""
     icon = QIcon()
     for size in (16, 22, 24, 32, 48, 64, 128, 256):
-        icon.addPixmap(logo_pixmap(size, "small" if size <= 32 else "full", palette))
+        icon.addPixmap(logo_pixmap(size, "full", palette))
     return icon
 
 

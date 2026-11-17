@@ -100,15 +100,15 @@ ACCENTS = {
 }
 DEFAULT_ACCENT = "red"
 
-# Accent setting "daily" (the default) shows another accent each day, in this order; the
-# order alternates warm and cool hues so consecutive days look clearly different.
+# Accent setting "daily" (the default) gives each weekday its own accent, Monday first,
+# so a given day always has the same color (Friday is green).
 DAILY_ACCENT = "daily"
-DAILY_ACCENTS = ("red", "blue", "amber", "violet", "green", "pink", "teal", "orange", "indigo")
+DAILY_ACCENTS = ("red", "orange", "amber", "blue", "green", "violet", "pink")
 
 
 def daily_accent(day: Optional[date] = None) -> str:
     """Today's accent for "Different every day"."""
-    return DAILY_ACCENTS[(day or date.today()).toordinal() % len(DAILY_ACCENTS)]
+    return DAILY_ACCENTS[(day or date.today()).weekday()]
 
 
 def resolve_accent(setting: Optional[str]) -> str:
