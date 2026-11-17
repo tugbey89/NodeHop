@@ -41,6 +41,9 @@ def _port(value: int = 22) -> PortEdit:
     return PortEdit(value)
 
 
+BRAND_LOGO_SIZE = 40  # header logo, px
+
+
 def _swatch_icon(color: str, size: int = 16) -> QIcon:
     pm = QPixmap(size, size)
     pm.fill(Qt.GlobalColor.transparent)
@@ -424,7 +427,7 @@ class MainWindow(QMainWindow):
         bb.setContentsMargins(0, 0, 0, 0)
         bb.setSpacing(8)
         self.brand_logo = QLabel()
-        self.brand_logo.setFixedSize(30, 30)
+        self.brand_logo.setFixedSize(BRAND_LOGO_SIZE, BRAND_LOGO_SIZE)
         self.brand_name = QLabel()
         self.brand_name.setObjectName("brandTitle")
         self.brand_name.setTextFormat(Qt.TextFormat.RichText)
@@ -646,7 +649,7 @@ class MainWindow(QMainWindow):
 
     def _update_brand(self, pal):
         dpr = self.devicePixelRatioF() if self.isVisible() else 2.0
-        self.brand_logo.setPixmap(brand.logo_pixmap(30, "small", pal, dpr))
+        self.brand_logo.setPixmap(brand.logo_pixmap(BRAND_LOGO_SIZE, "small", pal, dpr))
         self.brand_name.setText(brand.wordmark_html(pal))
         app = QApplication.instance()
         if app is not None:

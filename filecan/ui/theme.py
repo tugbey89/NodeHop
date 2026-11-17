@@ -196,7 +196,7 @@ QFrame#appHeader {{
     border-bottom: 1px solid {p['border']};
 }}
 QLabel#brandTitle {{
-    font-size: 16px;
+    font-size: 18px;
     font-weight: 700;
     color: {p['text']};
 }}
