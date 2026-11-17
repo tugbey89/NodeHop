@@ -2,8 +2,9 @@
 Builds the NodeHop brand assets from the sources in assets/brand/src.
 
 Text is converted to outlines (Noto Sans Bold) so the SVGs look identical on
-every machine, then PNGs are rendered for the app / launcher icon sizes from
-the (text-free) icon.
+every machine, then PNGs are rendered for the app / launcher icon sizes:
+16-32 px use the text-free icon (text is unreadable that small), 48 px and up
+use the icon with "NodeHop" inside.
 
     .venv/bin/python assets/brand/build_brand.py
 """
@@ -22,7 +23,8 @@ FONT_FILE = "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"
 # Extra outline (in 1/1000 em) drawn around the glyphs to make Noto Sans Bold heavier.
 EMBOLDEN = 45
 
-ICON_SIZES = (16, 22, 24, 32, 48, 64, 128, 256, 512)
+SMALL_SIZES = (16, 22, 24, 32)
+LARGE_SIZES = (48, 64, 128, 256, 512)
 
 TEXT_RE = re.compile(r'<text x="([\d.]+)" y="([\d.]+)"[^>]*font-size="([\d.]+)"(?: data-embolden="(\d+)")? fill="([^"]+)">(.*?)</text>')
 SPAN_RE = re.compile(r'([^<]*)<tspan fill="([^"]+)">([^<]*)</tspan>')
@@ -92,7 +94,7 @@ def main():
         sys.exit(f"Could not load {FONT_FILE}")
     family = QFontDatabase.applicationFontFamilies(fid)[0]
 
-    for name in ("icon", "logo-light", "logo-dark"):
+    for name in ("icon", "icon-small", "logo-light", "logo-dark"):
         with open(os.path.join(HERE, "src", f"{name}.svg"), encoding="utf-8") as f:
             svg = outline_text(f.read(), family)
         with open(os.path.join(HERE, f"{name}.svg"), "w", encoding="utf-8") as f:
@@ -100,7 +102,9 @@ def main():
 
     icons_dir = os.path.join(ASSETS, "icons")
     os.makedirs(icons_dir, exist_ok=True)
-    for s in ICON_SIZES:
+    for s in SMALL_SIZES:
+        render_png(os.path.join(HERE, "icon-small.svg"), s, os.path.join(icons_dir, f"nodehop-{s}.png"))
+    for s in LARGE_SIZES:
         render_png(os.path.join(HERE, "icon.svg"), s, os.path.join(icons_dir, f"nodehop-{s}.png"))
 
     render_png(os.path.join(HERE, "icon.svg"), 512, os.path.join(ASSETS, "icon.png"))

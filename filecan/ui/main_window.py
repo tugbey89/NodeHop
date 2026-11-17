@@ -99,8 +99,8 @@ class MainWindow(QMainWindow):
         self._accent_day_timer = QTimer(self, interval=60_000)
         self._accent_day_timer.timeout.connect(self._check_daily_accent)
         self._accent_day_timer.start()
-        if self._accent_setting() == theme.DAILY_ACCENT:
-            QTimer.singleShot(0, brand.update_launcher_icon)  # dock / app grid: today's colour
+        # Dock / app grid: today's colour, and the current icon design after an update
+        QTimer.singleShot(0, brand.update_launcher_icon)
         self._restore_window_state()
         # Saved sites marked "Open at startup" connect by themselves, each in its own tab
         QTimer.singleShot(250, self._open_startup_sites)

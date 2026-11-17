@@ -1,13 +1,14 @@
 """
 The NodeHop logo, recolored to the active accent color.
 
-The icon (assets/brand/icon.svg) is a stack of files with a ">_" prompt on a dark
-tile, drawn in red: #9f1239 back file, #e11d48 middle file and prompt, #fda4af
+The icon (assets/brand/icon-small.svg; icon.svg adds "NodeHop" below) is a stack of
+files with a ">_" prompt on a dark tile, drawn in red: #9f1239 back file, #e11d48 middle file and prompt, #fda4af
 folded corner. Here those colors are swapped for the current accent so the header
 logo, the window/taskbar icon and the installed launcher (app grid, dock) follow
 View > Accent color, and so change every day with "Different every day". The dark
 tile and the white front file stay the same in every color.
 """
+import hashlib
 import os
 from pathlib import Path
 from typing import Dict, Optional
@@ -19,7 +20,7 @@ from PyQt6.QtSvg import QSvgRenderer
 from filecan.ui import theme
 
 BRAND_DIR = Path(__file__).resolve().parents[2] / "assets" / "brand"
-_SOURCES = {"small": "icon.svg", "full": "icon.svg"}  # the icon has no text, so one drawing fits all sizes
+_SOURCES = {"small": "icon-small.svg", "full": "icon.svg"}  # full = with "NodeHop" under the files
 _BASE_DARK, _BASE_MAIN, _BASE_LIGHT = "#9f1239", "#e11d48", "#fda4af"
 _svg_cache: Dict[str, str] = {}
 
@@ -67,10 +68,10 @@ def logo_pixmap(size: int, kind: str = "small", palette: Optional[Dict[str, str]
 
 
 def app_icon(palette: Optional[Dict[str, str]] = None) -> QIcon:
-    """Window / taskbar icon, rendered per size so small ones stay crisp."""
+    """Window / taskbar icon: text-free up to 32 px, with "NodeHop" from 48 px."""
     icon = QIcon()
     for size in (16, 22, 24, 32, 48, 64, 128, 256):
-        icon.addPixmap(logo_pixmap(size, "full", palette))
+        icon.addPixmap(logo_pixmap(size, "small" if size <= 32 else "full", palette))
     return icon
 
 
@@ -92,20 +93,22 @@ def update_launcher_icon(palette: Optional[Dict[str, str]] = None) -> bool:
 
     The launcher points straight at an SVG file, one per accent. With an icon *name*, GNOME
     Shell looked the new name up before its icon theme had noticed the new files and showed
-    the generic gear for a few seconds; a file path is loaded at once, and a new path per
-    accent avoids the cached old image. Returns False when no launcher is installed or it
+    the generic gear for a few seconds; a file path is loaded at once. The shell caches the
+    image per path, so the name carries a hash of the SVG: a new accent or a redesigned icon
+    gets a new path and is shown at once. Returns False when no launcher is installed or it
     could not be updated."""
     desktop = _DATA_HOME / "applications" / "nodehop.desktop"
     if not desktop.is_file():
         return False
     pal = palette or theme.current()
     accent = pal.get("accent_name", theme.DEFAULT_ACCENT)
-    icon_path = _LAUNCHER_ICON_DIR / f"nodehop-{accent}.svg"
+    svg = logo_svg("full", pal)
+    icon_path = _LAUNCHER_ICON_DIR / f"nodehop-{accent}-{hashlib.sha1(svg).hexdigest()[:8]}.svg"
     try:
         text = desktop.read_text(encoding="utf-8")
         _LAUNCHER_ICON_DIR.mkdir(parents=True, exist_ok=True)
         tmp_icon = icon_path.with_suffix(".svg.tmp")
-        tmp_icon.write_bytes(logo_svg("full", pal))
+        tmp_icon.write_bytes(svg)
         os.replace(tmp_icon, icon_path)  # the file is complete before the launcher names it
 
         lines = text.splitlines()
