@@ -12,11 +12,11 @@ from typing import Any, Dict, Optional, Tuple
 from PyQt6.QtCore import QByteArray, Qt, QTimer
 from PyQt6.QtWidgets import QSplitter, QStackedWidget, QVBoxLayout, QWidget
 
-from filecan.sftp_engine import SftpConnection
-from filecan.transfer_manager import TransferWorker
-from filecan.ui.local_pane import LocalPane
-from filecan.ui.remote_pane import HostPane, RemotePane
-from filecan.ui.transfer_widget import TransferWidget
+from nodehop.sftp_engine import SftpConnection
+from nodehop.transfer_manager import TransferWorker
+from nodehop.ui.local_pane import LocalPane
+from nodehop.ui.remote_pane import HostPane, RemotePane
+from nodehop.ui.transfer_widget import TransferWidget
 
 
 class Session:

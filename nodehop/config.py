@@ -9,7 +9,38 @@ from pathlib import Path
 from typing import Dict, List, Optional, Any
 
 # NODEHOP_CONFIG_DIR lets tests use a throw-away folder instead of the real settings and sites
-CONFIG_DIR = Path(os.environ.get("NODEHOP_CONFIG_DIR") or (Path.home() / ".config" / "filecan"))
+DEFAULT_CONFIG_DIR = Path.home() / ".config" / "nodehop"
+# The app used to be called "filecan" and kept its settings there
+LEGACY_CONFIG_DIR = Path.home() / ".config" / "filecan"
+
+
+def _migrate_legacy_config_dir() -> None:
+    """Move ~/.config/filecan to ~/.config/nodehop once, so saved sites and settings carry over."""
+    if DEFAULT_CONFIG_DIR.exists() or not LEGACY_CONFIG_DIR.is_dir():
+        return
+    try:
+        DEFAULT_CONFIG_DIR.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(LEGACY_CONFIG_DIR, DEFAULT_CONFIG_DIR)
+    except OSError:
+        pass
+
+
+if not os.environ.get("NODEHOP_CONFIG_DIR"):
+    _migrate_legacy_config_dir()
+
+
+def config_dir() -> Path:
+    """The settings folder, read fresh each call so tests can point NODEHOP_CONFIG_DIR elsewhere."""
+    env = os.environ.get("NODEHOP_CONFIG_DIR")
+    if env:
+        return Path(env)
+    # fall back to the old folder only if the one-time move above failed
+    if not DEFAULT_CONFIG_DIR.exists() and LEGACY_CONFIG_DIR.is_dir():
+        return LEGACY_CONFIG_DIR
+    return DEFAULT_CONFIG_DIR
+
+
+CONFIG_DIR = config_dir()
 CONFIG_FILE = CONFIG_DIR / "config.json"
 SITES_FILE = CONFIG_DIR / "sites.json"
 BACKUP_DIR = CONFIG_DIR / "backups"
@@ -207,7 +238,7 @@ class ConfigManager:
     def _load_settings(self) -> Dict[str, Any]:
         default_settings = {
             "theme": "light",  # Default theme set to light
-            "accent": "daily",  # "daily" or one of filecan.ui.theme.ACCENTS
+            "accent": "daily",  # "daily" or one of nodehop.ui.theme.ACCENTS
             "show_hidden_files": False,
             "max_concurrent_transfers": 4,
             "direct_server_copy": True,  # relay copies: servers send to each other (agent forwarding)

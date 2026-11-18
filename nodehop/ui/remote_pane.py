@@ -9,17 +9,17 @@ from typing import Any, Dict, List, Optional
 from PyQt6.QtCore import QMimeData, Qt, pyqtSignal
 from PyQt6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox
 
-from filecan.ui import icons, theme
-from filecan.ui.async_utils import run_async
-from filecan.ui.file_editor_dialog import FileEditorDialog
-from filecan.ui.quick_look_dialog import ImagePreviewDialog, DataTableDialog
-from filecan.ui.live_log_dialog import LiveLogDialog
-from filecan.ui.file_table import (
+from nodehop.ui import icons, theme
+from nodehop.ui.async_utils import run_async
+from nodehop.ui.file_editor_dialog import FileEditorDialog
+from nodehop.ui.quick_look_dialog import ImagePreviewDialog, DataTableDialog
+from nodehop.ui.live_log_dialog import LiveLogDialog
+from nodehop.ui.file_table import (
     AUTO_REFRESH_MS,
     MIME_HOST, MIME_LOCAL, MIME_REMOTE, MIME_REMOTE_ORIGIN, BrowserPane, decode_entries, encode_entries,
     make_icon_button, urls_to_paths
 )
-from filecan.ui.local_pane import unique_copy_name
+from nodehop.ui.local_pane import unique_copy_name
 
 
 def _is_archive(filename: str) -> bool:

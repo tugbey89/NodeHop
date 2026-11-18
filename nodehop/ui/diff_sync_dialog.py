@@ -9,8 +9,8 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor
 
-from filecan.ui.async_utils import run_async
-from filecan.utils.formatters import format_size, format_time
+from nodehop.ui.async_utils import run_async
+from nodehop.utils.formatters import format_size, format_time
 
 class DirectoryDiffDialog(QDialog):
     """

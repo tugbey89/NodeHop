@@ -15,9 +15,9 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QKeySequence, QShortcut
 
-from filecan.config import CONFIG_DIR, _atomic_write_json
-from filecan.ui import icons, theme
-from filecan.ui.async_utils import run_async
+from nodehop.config import CONFIG_DIR, _atomic_write_json
+from nodehop.ui import icons, theme
+from nodehop.ui.async_utils import run_async
 
 # Jobs that left squeue stay listed until the user removes them (kept per server, across restarts)
 FINISHED_JOBS_FILE = CONFIG_DIR / "slurm_finished_jobs.json"

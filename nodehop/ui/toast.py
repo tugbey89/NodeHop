@@ -17,8 +17,8 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtGui import QColor
 
-from filecan.config import CONFIG_DIR, _atomic_write_json
-from filecan.ui import icons, theme
+from nodehop.config import CONFIG_DIR, _atomic_write_json
+from nodehop.ui import icons, theme
 
 MARGIN = 16
 SPACING = 8

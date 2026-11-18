@@ -15,10 +15,10 @@ from PyQt6.QtGui import (
     QTextCursor, QTextDocument, QKeySequence, QShortcut
 )
 
-from filecan.utils.formatters import format_size
-from filecan.ui.syntax_highlighter import CodeHighlighter
-from filecan.ui import theme
-from filecan.ui.async_utils import run_async
+from nodehop.utils.formatters import format_size
+from nodehop.ui.syntax_highlighter import CodeHighlighter
+from nodehop.ui import theme
+from nodehop.ui.async_utils import run_async
 
 class LineNumberArea(QWidget):
     """Line numbers sidebar widget for CodeEditor."""
@@ -239,7 +239,7 @@ def _remote_write(conn, path: str, data: bytes):
 def _write_to(sftp, path: str, data: bytes):
     """Writes next to the file and swaps it in when complete: a dropped connection while
     saving used to leave the remote file truncated (its old content lost)."""
-    from filecan.sftp_engine import replace_remote_file
+    from nodehop.sftp_engine import replace_remote_file
     mode = None
     try:
         mode = stat.S_IMODE(sftp.stat(path).st_mode)

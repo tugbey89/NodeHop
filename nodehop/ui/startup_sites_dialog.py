@@ -4,7 +4,7 @@ from PyQt6.QtWidgets import (
     QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton, QVBoxLayout
 )
 
-from filecan.ui import icons, theme
+from nodehop.ui import icons, theme
 
 
 class StartupSitesDialog(QDialog):

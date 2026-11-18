@@ -1,7 +1,7 @@
 @echo off
 REM NodeHop launcher for Windows (not tested yet)
 setlocal
-REM The shared code (main.py, filecan\) lives two levels up, at the repo root
+REM The shared code (main.py, nodehop\) lives two levels up, at the repo root
 cd /d "%~dp0..\.."
 
 if exist ".venv\Scripts\python.exe" goto :start

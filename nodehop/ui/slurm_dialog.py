@@ -6,8 +6,8 @@ from PyQt6.QtWidgets import (
     QDialog, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QTextEdit, QVBoxLayout
 )
 
-from filecan.ui import icons, theme
-from filecan.ui.async_utils import run_async
+from nodehop.ui import icons, theme
+from nodehop.ui.async_utils import run_async
 
 QUICK_COMMANDS = [
     ("My jobs", "squeue -u $USER", "list"),

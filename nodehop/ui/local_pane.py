@@ -7,15 +7,15 @@ from typing import Any, Dict, List, Optional
 from PyQt6.QtCore import QFile, QFileSystemWatcher, QMimeData, QTimer, Qt, QUrl, pyqtSignal
 from PyQt6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox
 
-from filecan.ui import theme
-from filecan.ui.async_utils import run_async
-from filecan.ui.file_editor_dialog import FileEditorDialog
-from filecan.ui.quick_look_dialog import ImagePreviewDialog, DataTableDialog
-from filecan.ui.file_table import (
+from nodehop.ui import theme
+from nodehop.ui.async_utils import run_async
+from nodehop.ui.file_editor_dialog import FileEditorDialog
+from nodehop.ui.quick_look_dialog import ImagePreviewDialog, DataTableDialog
+from nodehop.ui.file_table import (
     MIME_GNOME_COPIED, MIME_LOCAL, MIME_REMOTE, MIME_REMOTE_ORIGIN, BrowserPane, decode_entries,
     make_icon_button, paths_to_urls, urls_to_paths
 )
-from filecan.utils.formatters import get_open_file_manager_dirs
+from nodehop.utils.formatters import get_open_file_manager_dirs
 
 
 def _scan_local_dir(path: str, show_hidden: bool) -> List[Dict[str, Any]]:

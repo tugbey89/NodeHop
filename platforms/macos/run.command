@@ -2,7 +2,7 @@
 # NodeHop launcher for macOS (not tested yet). Double-click in Finder or run from Terminal.
 set -e
 
-# The shared code (main.py, filecan/) lives two levels up, at the repo root
+# The shared code (main.py, nodehop/) lives two levels up, at the repo root
 ROOT="$( cd "$( dirname "${BASH_SOURCE[0]}" )/../.." >/dev/null 2>&1 && pwd )"
 cd "$ROOT"
 

@@ -15,10 +15,10 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal, QPoint, QPointF, QSize
 from PyQt6.QtGui import QColor, QDropEvent, QTextLayout, QTextOption
 
-from filecan.sftp_engine import SftpConnection
-from filecan.ui import icons, theme
-from filecan.ui.async_utils import run_async
-from filecan.ui.widgets import PortEdit
+from nodehop.sftp_engine import SftpConnection
+from nodehop.ui import icons, theme
+from nodehop.ui.async_utils import run_async
+from nodehop.ui.widgets import PortEdit
 
 
 def _test_connection_job(site_data: Dict[str, Any]):
@@ -1145,7 +1145,7 @@ class SiteManagerDialog(QDialog):
                 self._load_sites_list()
 
     def _restore_from_backup(self):
-        from filecan.config import list_backups
+        from nodehop.config import list_backups
         backups = list_backups()
         if not backups:
             QMessageBox.information(self, "No backups",
@@ -1173,7 +1173,7 @@ class SiteManagerDialog(QDialog):
         QMessageBox.information(self, "Restored", f"Sites and groups restored from {b['saved_at']}.")
 
     def _import_from_filezilla(self):
-        from filecan.config import parse_filezilla_sites
+        from nodehop.config import parse_filezilla_sites
         fz_sites = parse_filezilla_sites()
         if not fz_sites:
             QMessageBox.information(self, "Notice", "FileZilla sitemanager.xml file was not found.")

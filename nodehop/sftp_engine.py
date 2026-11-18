@@ -10,14 +10,14 @@ from typing import List, Dict, Optional, Callable, Tuple, Any
 from pathlib import Path
 
 import paramiko
-from filecan.utils.formatters import format_permissions
+from nodehop.utils.formatters import format_permissions
 
 _HOST_KEYS_LOCK = threading.Lock()
 
 
 def _app_known_hosts_path() -> Path:
-    cfg_dir = Path(os.environ.get("NODEHOP_CONFIG_DIR") or (Path.home() / ".config" / "filecan"))
-    return cfg_dir / "known_hosts"
+    from nodehop.config import config_dir
+    return config_dir() / "known_hosts"
 
 
 def _kh_host_label(host: str, port: int) -> str:

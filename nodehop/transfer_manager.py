@@ -12,9 +12,9 @@ from typing import Dict, List, Optional, Tuple
 import paramiko
 from PyQt6.QtCore import QObject, pyqtSignal
 
-from filecan import direct_copy
-from filecan.sftp_engine import replace_remote_file
-from filecan.utils.formatters import format_size
+from nodehop import direct_copy
+from nodehop.sftp_engine import replace_remote_file
+from nodehop.utils.formatters import format_size
 
 LARGE_FILE_THRESHOLD = 100 * 1024 * 1024  # 100 MB
 MAX_CONCURRENT_SMALL = 4                 # Parallel transfers for small files (one SSH connection is shared)
@@ -522,7 +522,7 @@ class TransferWorker(QObject):
     def _exec_relay(self, task: TransferTask, src_sftp: paramiko.SFTPClient, dst_sftp: paramiko.SFTPClient,
                     src_conn=None, dst_conn=None):
         """Server-to-server copy: directly between the servers when they can reach each other
-        (see filecan.direct_copy), else streamed through this computer (nothing is written to
+        (see nodehop.direct_copy), else streamed through this computer (nothing is written to
         its disk)."""
         src_path = task.src_path
         dst_path = task.dst_path

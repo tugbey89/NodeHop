@@ -1,5 +1,5 @@
 import os
-# Never touch the user's real ~/.config/filecan (sites, groups, settings)
+# Never touch the user's real ~/.config/nodehop (sites, groups, settings)
 import tempfile as _tempfile
 os.environ["NODEHOP_CONFIG_DIR"] = _tempfile.mkdtemp(prefix="nodehop_cfg_")
 
@@ -32,21 +32,21 @@ def wait_until(cond, timeout=5.0):
         time.sleep(0.01)
     return cond()
 
-from filecan.config import ConfigManager
-from filecan.sftp_engine import SftpConnection
-from filecan.transfer_manager import TransferWorker, TransferTask, QUEUED, RUNNING, COMPLETED
-from filecan.ui.file_table import FileTable, BrowserPane
-from filecan.ui.local_pane import LocalPane
-from filecan.ui.remote_pane import RemotePane, _is_archive
-from filecan.ui.syntax_highlighter import CodeHighlighter
-from filecan.ui.file_editor_dialog import FileEditorDialog, CodeEditor
-from filecan.ui.quick_look_dialog import ImagePreviewDialog, DataTableDialog
-from filecan.ui.live_log_dialog import LiveLogDialog, TailWorker
-from filecan.ui.diff_sync_dialog import DirectoryDiffDialog
-from filecan.ui.embedded_terminal import EmbeddedTerminalWidget
-from filecan.ui.slurm_monitor import SlurmJobMonitorWidget
-from filecan.ui.site_manager_dialog import SiteManagerDialog
-from filecan.ui.main_window import MainWindow
+from nodehop.config import ConfigManager
+from nodehop.sftp_engine import SftpConnection
+from nodehop.transfer_manager import TransferWorker, TransferTask, QUEUED, RUNNING, COMPLETED
+from nodehop.ui.file_table import FileTable, BrowserPane
+from nodehop.ui.local_pane import LocalPane
+from nodehop.ui.remote_pane import RemotePane, _is_archive
+from nodehop.ui.syntax_highlighter import CodeHighlighter
+from nodehop.ui.file_editor_dialog import FileEditorDialog, CodeEditor
+from nodehop.ui.quick_look_dialog import ImagePreviewDialog, DataTableDialog
+from nodehop.ui.live_log_dialog import LiveLogDialog, TailWorker
+from nodehop.ui.diff_sync_dialog import DirectoryDiffDialog
+from nodehop.ui.embedded_terminal import EmbeddedTerminalWidget
+from nodehop.ui.slurm_monitor import SlurmJobMonitorWidget
+from nodehop.ui.site_manager_dialog import SiteManagerDialog
+from nodehop.ui.main_window import MainWindow
 
 
 class TestNodeHopComprehensive(unittest.TestCase):
@@ -105,7 +105,7 @@ class TestNodeHopComprehensive(unittest.TestCase):
     # Automatic backups of sites + groups
     # -------------------------------------------------------------------------
     def test_sites_backup_and_restore(self):
-        import filecan.config as C
+        import nodehop.config as C
         cfg = ConfigManager()
         cfg.settings["site_groups"] = ["GroupA"]
         cfg.save_sites([{"id": "a", "name": "Keep me", "host": "a.example", "folder": "GroupA"}])
@@ -134,7 +134,7 @@ class TestNodeHopComprehensive(unittest.TestCase):
         self.assertEqual(C.list_backups()[0]["sites"][0]["name"], f"s{C.MAX_BACKUPS + 4}")
 
         # Restore dialog lists and previews them
-        from filecan.ui.site_manager_dialog import RestoreBackupDialog
+        from nodehop.ui.site_manager_dialog import RestoreBackupDialog
         dlg = RestoreBackupDialog(C.list_backups())
         self.assertEqual(dlg.list.count(), C.MAX_BACKUPS)
         self.assertIn("s%d" % (C.MAX_BACKUPS + 4), dlg.preview.toPlainText())
@@ -386,7 +386,7 @@ class TestNodeHopComprehensive(unittest.TestCase):
     # 9. Site Manager Grouping / Folders
     # -------------------------------------------------------------------------
     def test_site_manager_groups(self):
-        from filecan.ui.site_manager_dialog import SiteManagerDialog
+        from nodehop.ui.site_manager_dialog import SiteManagerDialog
         cfg = ConfigManager()
         cfg.sites = [
             {"id": "uhem_1", "name": "UHeM User1", "folder": "UHeM", "host": "uhem.itu.edu.tr", "username": "user1", "auth_type": "password"},
@@ -457,7 +457,7 @@ class TestNodeHopComprehensive(unittest.TestCase):
     # 11. Site Duplication
     # -------------------------------------------------------------------------
     def test_site_duplication(self):
-        from filecan.ui.site_manager_dialog import SiteManagerDialog
+        from nodehop.ui.site_manager_dialog import SiteManagerDialog
         cfg = ConfigManager()
         cfg.sites = [
             {"id": "s1", "name": "Cluster Node", "folder": "UHeM", "host": "10.0.0.1", "port": 22,
@@ -491,7 +491,7 @@ class TestNodeHopComprehensive(unittest.TestCase):
     # 12. Site Tree Drag and Drop: In/Out of Groups and Reordering
     # -------------------------------------------------------------------------
     def test_site_tree_drag_drop_move(self):
-        from filecan.ui.site_manager_dialog import SiteManagerDialog
+        from nodehop.ui.site_manager_dialog import SiteManagerDialog
         from PyQt6.QtWidgets import QAbstractItemView
 
         cfg = ConfigManager()
@@ -697,7 +697,7 @@ class TestNodeHopComprehensive(unittest.TestCase):
 class TestBugFixRegressions(unittest.TestCase):
     def test_host_key_tofu_pins_verifies_and_rejects_mismatch(self):
         import paramiko
-        from filecan import sftp_engine
+        from nodehop import sftp_engine
 
         key1 = paramiko.RSAKey.generate(1024)
         key2 = paramiko.RSAKey.generate(1024)
@@ -710,7 +710,7 @@ class TestBugFixRegressions(unittest.TestCase):
                 # Isolate from user's ~/.ssh/known_hosts while exercising _app_known_hosts_path
                 fake_home = os.path.join(td, "fakehome")
                 os.makedirs(fake_home, exist_ok=True)
-                with patch("filecan.sftp_engine.Path.home", return_value=sftp_engine.Path(fake_home)):
+                with patch("nodehop.sftp_engine.Path.home", return_value=sftp_engine.Path(fake_home)):
                     sftp_engine._verify_or_trust_host_key(host, port, key1)
                     kh = sftp_engine._app_known_hosts_path()
                     self.assertTrue(kh.is_file())
@@ -750,18 +750,18 @@ class TestBugFixRegressions(unittest.TestCase):
                 return '_NET_WM_NAME(UTF8_STRING) = "alice@cluster:~/sub"'
             return ""
 
-        with patch("filecan.sftp_engine.subprocess.check_output", side_effect=fake_xprop):
+        with patch("nodehop.sftp_engine.subprocess.check_output", side_effect=fake_xprop):
             cwds = conn.get_active_terminal_cwds()
         self.assertEqual(cwds, [])
 
         # Empty home fallback uses "/" rather than TypeError
         conn.current_site_info = {"username": "alice", "host": "cluster"}
-        with patch("filecan.sftp_engine.subprocess.check_output", side_effect=fake_xprop):
+        with patch("nodehop.sftp_engine.subprocess.check_output", side_effect=fake_xprop):
             cwds2 = conn.get_active_terminal_cwds()
         self.assertEqual(cwds2, ["/sub"])
 
     def test_direct_routes_weakref_non_collision_and_cancel(self):
-        from filecan.direct_copy import DirectRoutes, copy_direct
+        from nodehop.direct_copy import DirectRoutes, copy_direct
 
         routes = DirectRoutes()
 
@@ -801,7 +801,7 @@ class TestBugFixRegressions(unittest.TestCase):
         def cancelled():
             raise InterruptedError("cancelled")
 
-        with patch("filecan.direct_copy.paramiko.agent.AgentRequestHandler"):
+        with patch("nodehop.direct_copy.paramiko.agent.AgentRequestHandler"):
             with self.assertRaises(InterruptedError):
                 copy_direct(
                     "push", src_conn, dst_conn, "/src/file", "/dst/file.part", 0,
@@ -843,7 +843,7 @@ class TestBugFixRegressions(unittest.TestCase):
             self.assertEqual(enqueued[0][0][2], "/remote/sub")
 
     def test_config_filezilla_crypt_bad_port_and_default_sites_isolation(self):
-        from filecan import config as cfg_mod
+        from nodehop import config as cfg_mod
 
         xml = (
             '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -884,7 +884,7 @@ class TestBugFixRegressions(unittest.TestCase):
         from PyQt6.QtGui import QFocusEvent
         from PyQt6.QtCore import QEvent
         from PyQt6.QtWidgets import QLineEdit
-        from filecan.ui.path_bar import PathBar
+        from nodehop.ui.path_bar import PathBar
 
         edit = QLineEdit()
         bar = PathBar(edit, posix=True, home_fn=lambda: "/home/alice", accepts_drop=lambda _m: False)
@@ -903,7 +903,7 @@ class TestBugFixRegressions(unittest.TestCase):
 
         win_edit = QLineEdit()
         win_bar = PathBar(win_edit, posix=False, home_fn=lambda: r"C:\Users\alice", accepts_drop=lambda _m: False)
-        with patch("filecan.ui.path_bar.os.path", ntpath), patch("filecan.ui.path_bar.os.sep", "\\"):
+        with patch("nodehop.ui.path_bar.os.path", ntpath), patch("nodehop.ui.path_bar.os.sep", "\\"):
             segs_home = win_bar._segments(r"C:\Users\alice\Docs")
             self.assertEqual(
                 segs_home,
@@ -918,7 +918,7 @@ class TestBugFixRegressions(unittest.TestCase):
         win_bar.close()
 
     def test_file_editor_decode_bytes_bom_and_lossy(self):
-        from filecan.ui.file_editor_dialog import decode_bytes
+        from nodehop.ui.file_editor_dialog import decode_bytes
 
         text, enc, lossy = decode_bytes(b"\xef\xbb\xbfhello")
         self.assertEqual((text, enc, lossy), ("hello", "utf-8-sig", False))
@@ -965,7 +965,7 @@ class TestBugFixRegressions(unittest.TestCase):
         self.assertTrue(cmt_fmts)
 
     def test_data_table_numeric_sort_and_tsv_copy(self):
-        from filecan.ui.quick_look_dialog import _SortableTableItem
+        from nodehop.ui.quick_look_dialog import _SortableTableItem
 
         items = []
         for raw, num in [("10", 10.0), ("2", 2.0), ("-5.5", -5.5), ("abc", None)]:
@@ -992,7 +992,7 @@ class TestBugFixRegressions(unittest.TestCase):
 
     def test_site_manager_empty_clear_key_passphrase_and_group_delete(self):
         from PyQt6.QtWidgets import QMessageBox
-        from filecan.ui.site_manager_dialog import SiteManagerDialog
+        from nodehop.ui.site_manager_dialog import SiteManagerDialog
 
         with tempfile.TemporaryDirectory() as td:
             old_dir = os.environ.get("NODEHOP_CONFIG_DIR")
@@ -1056,7 +1056,7 @@ class TestBugFixRegressions(unittest.TestCase):
                     os.environ["NODEHOP_CONFIG_DIR"] = old_dir
 
     def test_slurm_monitor_conn_gen_and_quoted_job_id(self):
-        from filecan.ui.slurm_monitor import SlurmJobMonitorWidget
+        from nodehop.ui.slurm_monitor import SlurmJobMonitorWidget
 
         conn = MagicMock()
         conn.is_connected = True
@@ -1069,7 +1069,7 @@ class TestBugFixRegressions(unittest.TestCase):
         def fake_run_async(fn, on_result=None, on_error=None, owner=None):
             captured_callbacks.append((fn, on_result, on_error))
 
-        with patch("filecan.ui.slurm_monitor.run_async", side_effect=fake_run_async):
+        with patch("nodehop.ui.slurm_monitor.run_async", side_effect=fake_run_async):
             mon.refresh_jobs()
             self.assertTrue(mon._is_refreshing)
             mon.set_connected_state(False)
@@ -1084,7 +1084,7 @@ class TestBugFixRegressions(unittest.TestCase):
         row_item.text.return_value = "12345;rm -rf /"
         mon.table.currentRow = MagicMock(return_value=0)
         mon.table.item = MagicMock(return_value=row_item)
-        with patch("filecan.ui.slurm_monitor.run_async", side_effect=fake_run_async):
+        with patch("nodehop.ui.slurm_monitor.run_async", side_effect=fake_run_async):
             mon._show_selected_details()
             work_fn, _, _ = captured_callbacks[-1]
             work_fn()
@@ -1098,7 +1098,7 @@ class TestBugFixRegressions(unittest.TestCase):
         'last seen' time is later than the job's end (so sacct -S no longer lists it)."""
         import json as _json
         from pathlib import Path
-        from filecan.ui import slurm_monitor as sm
+        from nodehop.ui import slurm_monitor as sm
 
         cfg = tempfile.mkdtemp(prefix="slurm_cfg_")
         squeue = {"out": "777|calc|short|u|RUNNING|1:00|1|n01|/w\n"}
@@ -1140,7 +1140,7 @@ class TestBugFixRegressions(unittest.TestCase):
         shutil.rmtree(cfg, ignore_errors=True)
 
     def test_embedded_terminal_shell_gen_drops_stale_callback(self):
-        from filecan.ui.embedded_terminal import EmbeddedTerminalWidget
+        from nodehop.ui.embedded_terminal import EmbeddedTerminalWidget
 
         conn = MagicMock()
         conn.is_connected = True
@@ -1148,7 +1148,7 @@ class TestBugFixRegressions(unittest.TestCase):
         term = EmbeddedTerminalWidget(conn)
 
         captured = []
-        with patch("filecan.ui.embedded_terminal.run_async",
+        with patch("nodehop.ui.embedded_terminal.run_async",
                    side_effect=lambda fn, on_result=None, on_error=None, owner=None: captured.append((fn, on_result, on_error))):
             term.start_shell("/work")
             self.assertTrue(term._starting)
@@ -1162,7 +1162,7 @@ class TestBugFixRegressions(unittest.TestCase):
         term.close()
 
     def test_main_window_host_connect_stale_gen_guard(self):
-        from filecan.ui.main_window import MainWindow
+        from nodehop.ui.main_window import MainWindow
 
         win = MainWindow()
         s = win.session
@@ -1171,7 +1171,7 @@ class TestBugFixRegressions(unittest.TestCase):
         s.host_gen = 1
 
         captured = []
-        with patch("filecan.ui.main_window.run_async",
+        with patch("nodehop.ui.main_window.run_async",
                    side_effect=lambda fn, *args, on_result=None, on_error=None, owner=None: captured.append(on_result)):
             win.connect_host({"id": "h1", "name": "H1", "host": "h1", "port": 22, "user": "u"}, s, auto=True)
             stale_cb = captured[0]
@@ -1211,7 +1211,7 @@ class TestBugFixRegressions(unittest.TestCase):
 
         before = set(os.listdir(tempfile.gettempdir()))
         # Case 1: no terminal emulator -> early return with info dialog, no temp files
-        with patch("filecan.ui.remote_pane.shutil.which", return_value=None), \
+        with patch("nodehop.ui.remote_pane.shutil.which", return_value=None), \
              patch.object(QMessageBox, "information") as info_mock:
             pane.open_ssh_terminal_here("/home/u")
             info_mock.assert_called_once()
@@ -1219,8 +1219,8 @@ class TestBugFixRegressions(unittest.TestCase):
         self.assertEqual({p for p in (after_none - before) if "nodehop" in p}, set())
 
         # Case 2: terminal found in which, sshpass present, Popen raises -> temp files cleaned
-        with patch("filecan.ui.remote_pane.shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("xterm", "sshpass") else None), \
-             patch("filecan.ui.remote_pane.subprocess.Popen", side_effect=OSError("spawn failed")), \
+        with patch("nodehop.ui.remote_pane.shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("xterm", "sshpass") else None), \
+             patch("nodehop.ui.remote_pane.subprocess.Popen", side_effect=OSError("spawn failed")), \
              patch.object(QMessageBox, "information") as info_mock:
             pane.open_ssh_terminal_here("/home/u")
             info_mock.assert_called_once()
@@ -1252,8 +1252,8 @@ class TestBugFixRegressions(unittest.TestCase):
                 dlg.close()
             app.processEvents()
             lp.close()
-        from filecan.ui.async_utils import wait_for_all
-        from filecan.ui.live_log_dialog import _live_workers
+        from nodehop.ui.async_utils import wait_for_all
+        from nodehop.ui.live_log_dialog import _live_workers
         wait_for_all(1500)
         for w in list(_live_workers):
             w.wait(500)
@@ -1278,8 +1278,8 @@ class TestBugFixRegressions(unittest.TestCase):
 
     def test_toast_action_dismisses_first_and_icon_cache_key(self):
         from PyQt6.QtWidgets import QPushButton, QWidget
-        from filecan.ui.toast import Toast
-        from filecan.ui import icons, theme
+        from nodehop.ui.toast import Toast
+        from nodehop.ui import icons, theme
 
         order = []
         host_w = QWidget()

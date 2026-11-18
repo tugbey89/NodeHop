@@ -10,15 +10,15 @@ from PyQt6.QtWidgets import (
     QVBoxLayout, QWidget
 )
 
-from filecan.config import ConfigManager
-from filecan.ui import brand, icons, theme
-from filecan.ui.async_utils import run_async, wait_for_all
-from filecan.ui.file_table import make_icon_button, retint_buttons
-from filecan.ui.widgets import PortEdit
-from filecan.ui.session import Session
-from filecan.ui.toast import NotificationHistoryPopup, ToastManager
-from filecan.ui.site_manager_dialog import SiteManagerDialog
-from filecan.ui.slurm_dialog import HpcToolsDialog
+from nodehop.config import ConfigManager
+from nodehop.ui import brand, icons, theme
+from nodehop.ui.async_utils import run_async, wait_for_all
+from nodehop.ui.file_table import make_icon_button, retint_buttons
+from nodehop.ui.widgets import PortEdit
+from nodehop.ui.session import Session
+from nodehop.ui.toast import NotificationHistoryPopup, ToastManager
+from nodehop.ui.site_manager_dialog import SiteManagerDialog
+from nodehop.ui.slurm_dialog import HpcToolsDialog
 
 APP_VERSION = "1.1.0"
 BASE_DIR = Path(__file__).resolve().parents[2]
@@ -114,7 +114,7 @@ class MainWindow(QMainWindow):
         view (QtWebEngine) is created on first use; adding the first such view to a window
         already on screen made Qt destroy and recreate the whole window (it vanished and came
         back). A hidden 1x1 OpenGL widget costs one small GL context, not a Chromium start."""
-        from filecan.ui.embedded_terminal import WEBENGINE_AVAILABLE
+        from nodehop.ui.embedded_terminal import WEBENGINE_AVAILABLE
         if not WEBENGINE_AVAILABLE:
             return
         try:
@@ -370,7 +370,7 @@ class MainWindow(QMainWindow):
             self.accent_actions[key] = act
 
         # Terminal colours are chosen on their own (also the "Colors" button in the terminal)
-        from filecan.ui.embedded_terminal import fill_scheme_menu
+        from nodehop.ui.embedded_terminal import fill_scheme_menu
         term_colors_menu = view_menu.addMenu("Terminal colors")
         term_colors_menu.aboutToShow.connect(lambda m=term_colors_menu: fill_scheme_menu(m))
 
@@ -851,7 +851,7 @@ class MainWindow(QMainWindow):
             self.connect_to_site(dlg.target_site_to_connect)
 
     def open_startup_sites(self):
-        from filecan.ui.startup_sites_dialog import StartupSitesDialog
+        from nodehop.ui.startup_sites_dialog import StartupSitesDialog
         dlg = StartupSitesDialog(self.cfg, self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             n = len(dlg.selected_ids())
@@ -882,7 +882,7 @@ class MainWindow(QMainWindow):
         if not self.conn.is_connected:
             QMessageBox.information(self, "Directory Comparison & Sync", "Please connect to a remote server/cluster first.")
             return
-        from filecan.ui.diff_sync_dialog import DirectoryDiffDialog
+        from nodehop.ui.diff_sync_dialog import DirectoryDiffDialog
         dlg = DirectoryDiffDialog(
             local_dir=self.local_pane.current_path,
             remote_dir=self.remote_pane.current_path,
@@ -1453,7 +1453,7 @@ class MainWindow(QMainWindow):
             x.shutdown()
         # Stream threads (Live Log, SSH terminal) notice a stop within ~0.2 s; let them end
         # before Python tears down their QThread objects
-        from filecan.ui import embedded_terminal, live_log_dialog
+        from nodehop.ui import embedded_terminal, live_log_dialog
         threads = list(live_log_dialog._live_workers) + list(embedded_terminal._live_readers)
         for w in list(live_log_dialog._live_workers):
             w.stop()

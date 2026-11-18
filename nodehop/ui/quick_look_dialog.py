@@ -13,8 +13,8 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, QSize
 from PyQt6.QtGui import QPixmap, QImage, QKeySequence, QShortcut
 
-from filecan.ui.async_utils import run_async
-from filecan.utils.formatters import format_size
+from nodehop.ui.async_utils import run_async
+from nodehop.utils.formatters import format_size
 
 MAX_PREVIEW_BYTES = 64 * 1024 * 1024  # images larger than this are not previewed
 

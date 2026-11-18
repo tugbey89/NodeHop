@@ -17,7 +17,7 @@ from PyQt6.QtCore import QByteArray, QRectF, Qt
 from PyQt6.QtGui import QColor, QIcon, QImage, QPainter, QPixmap
 from PyQt6.QtSvg import QSvgRenderer
 
-from filecan.ui import theme
+from nodehop.ui import theme
 
 BRAND_DIR = Path(__file__).resolve().parents[2] / "assets" / "brand"
 _SOURCES = {"small": "icon-small.svg", "full": "icon.svg"}  # full = with "NodeHop" under the files

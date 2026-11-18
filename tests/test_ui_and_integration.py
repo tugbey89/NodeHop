@@ -1,5 +1,5 @@
 import os
-# Never touch the user's real ~/.config/filecan (sites, groups, settings)
+# Never touch the user's real ~/.config/nodehop (sites, groups, settings)
 import tempfile as _tempfile
 os.environ["NODEHOP_CONFIG_DIR"] = _tempfile.mkdtemp(prefix="nodehop_cfg_")
 
@@ -21,15 +21,15 @@ from PyQt6.QtCore import Qt
 
 app = QApplication.instance() or QApplication(sys.argv)
 
-from filecan.config import ConfigManager
-from filecan.sftp_engine import SftpConnection
-from filecan.transfer_manager import TransferWorker, TransferTask
-from filecan.ui.main_window import MainWindow
-from filecan.ui.local_pane import LocalPane
-from filecan.ui.remote_pane import RemotePane
-from filecan.ui.transfer_widget import TransferWidget
-from filecan.ui.live_log_dialog import LiveLogDialog
-from filecan.ui.diff_sync_dialog import DirectoryDiffDialog
+from nodehop.config import ConfigManager
+from nodehop.sftp_engine import SftpConnection
+from nodehop.transfer_manager import TransferWorker, TransferTask
+from nodehop.ui.main_window import MainWindow
+from nodehop.ui.local_pane import LocalPane
+from nodehop.ui.remote_pane import RemotePane
+from nodehop.ui.transfer_widget import TransferWidget
+from nodehop.ui.live_log_dialog import LiveLogDialog
+from nodehop.ui.diff_sync_dialog import DirectoryDiffDialog
 
 
 class TestUIAndIntegration(unittest.TestCase):
@@ -144,7 +144,7 @@ class TestUIAndIntegration(unittest.TestCase):
         """A theme change used to rebuild every row while columns re-measured all rows (minutes)."""
         import time
         from PyQt6.QtGui import QColor
-        from filecan.ui import theme
+        from nodehop.ui import theme
         for i in range(1500):
             open(os.path.join(self.temp_dir, f"f{i}.txt"), "w").close()
         window = MainWindow()
@@ -168,7 +168,7 @@ class TestUIAndIntegration(unittest.TestCase):
             window.close()
 
     def test_notification_history(self):
-        from filecan.ui.toast import NotificationHistoryPopup, ToastManager
+        from nodehop.ui.toast import NotificationHistoryPopup, ToastManager
         window = MainWindow()
         window.show()
         try:

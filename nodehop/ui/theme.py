@@ -803,7 +803,7 @@ class ThemeManager(QObject):
 
     def apply(self, name: str, accent: str = None):
         """Apply light/dark mode; ``accent`` defaults to the current accent preset."""
-        from filecan.ui import icons  # local import to avoid cycles
+        from nodehop.ui import icons  # local import to avoid cycles
         self.palette = make_palette(name, accent or self.palette.get("accent_name", DEFAULT_ACCENT))
         app = QApplication.instance()
         if app is None:
@@ -811,7 +811,7 @@ class ThemeManager(QObject):
             return
         # A new stylesheet re-polishes every widget, and each file table would re-measure its
         # auto-sized columns over all rows every time: hold them until everything is restyled.
-        from filecan.ui.file_table import FileTable  # local import to avoid cycles
+        from nodehop.ui.file_table import FileTable  # local import to avoid cycles
         tables = [w for w in app.allWidgets() if isinstance(w, FileTable)]
         for t in tables:
             t.hold_auto_resize()

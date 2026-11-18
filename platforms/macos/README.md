@@ -14,13 +14,13 @@ macOS has `fcntl`, `termios` and `os.openpty`, so the app and the local shell sh
 These parts are Linux-specific and will need a macOS path:
 
 - `setsid` is not installed on macOS; the code already falls back to running the shell
-  directly (`filecan/ui/embedded_terminal.py`) — check that job control works.
-- Opening files / folders uses `xdg-open` (`filecan/ui/local_pane.py`) → `open`.
+  directly (`nodehop/ui/embedded_terminal.py`) — check that job control works.
+- Opening files / folders uses `xdg-open` (`nodehop/ui/local_pane.py`) → `open`.
 - "Open in desktop terminal" tries GNOME/KDE terminals → `open -a Terminal <folder>`.
 - `Ctrl+L` (follow the file manager) uses `xprop` and Linux file manager names → Finder via
   AppleScript (`osascript`).
-- Job-finished notifications use `notify-send` (`filecan/ui/slurm_monitor.py`) → `osascript`
+- Job-finished notifications use `notify-send` (`nodehop/ui/slurm_monitor.py`) → `osascript`
   `display notification`, or `QSystemTrayIcon`.
-- Dock icon recolouring (`filecan/ui/brand.py`) only touches a Linux `.desktop` launcher and
+- Dock icon recolouring (`nodehop/ui/brand.py`) only touches a Linux `.desktop` launcher and
   quietly does nothing on macOS. A real `.app` bundle (e.g. with PyInstaller or py2app) would
   be a later step.

@@ -19,9 +19,9 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import QMimeDatabase
 
-from filecan.ui import icons, theme
-from filecan.ui.path_bar import PathBar
-from filecan.utils.formatters import format_size, format_time
+from nodehop.ui import icons, theme
+from nodehop.ui.path_bar import PathBar
+from nodehop.utils.formatters import format_size, format_time
 
 MIME_REMOTE = "application/x-nodehop-remote"
 MIME_LOCAL = "application/x-nodehop-local"
@@ -768,7 +768,7 @@ class BrowserPane(QFrame):
         act_add.triggered.connect(self._add_current_bookmark)
         menu.addSeparator()
 
-        from filecan.config import ConfigManager
+        from nodehop.config import ConfigManager
         cfg = ConfigManager.shared()
         bookmarks = cfg.get_bookmarks(self.bookmark_kind)
         if bookmarks:
@@ -800,13 +800,13 @@ class BrowserPane(QFrame):
         default_name = os.path.basename(self.current_path.rstrip(os.sep + "/")) or self.current_path
         name, ok = QInputDialog.getText(self, "Add Bookmark", "Bookmark Name:", text=default_name)
         if ok and name.strip():
-            from filecan.config import ConfigManager
+            from nodehop.config import ConfigManager
             cfg = ConfigManager.shared()
             cfg.add_bookmark(self.bookmark_kind, self.current_path, name.strip())
             self.status_message_requested.emit(f"Bookmarked: {name.strip()} ({self.current_path})")
 
     def _remove_bookmark(self, path: str):
-        from filecan.config import ConfigManager
+        from nodehop.config import ConfigManager
         ConfigManager.shared().remove_bookmark(self.bookmark_kind, path)
         self.status_message_requested.emit(f"Bookmark removed: {path}")
 
@@ -816,7 +816,7 @@ class BrowserPane(QFrame):
                                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                 QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return
-        from filecan.config import ConfigManager
+        from nodehop.config import ConfigManager
         cfg = ConfigManager.shared()
         cfg.settings[f"{self.bookmark_kind}_bookmarks"] = []
         cfg.save_settings()

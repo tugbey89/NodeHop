@@ -14,7 +14,7 @@ from PyQt6.QtWidgets import (
     QToolButton, QWidget
 )
 
-from filecan.ui import icons, theme
+from nodehop.ui import icons, theme
 
 
 class _CrumbButton(QToolButton):

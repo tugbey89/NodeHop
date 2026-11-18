@@ -9,11 +9,11 @@ from PyQt6.QtWidgets import (
     QStyledItemDelegate, QTableView, QTabWidget, QTextEdit, QVBoxLayout, QWidget, QStyle
 )
 
-from filecan.transfer_manager import CANCELLED, COMPLETED, FAILED, QUEUED, RUNNING
-from filecan.ui import icons, theme
-from filecan.ui.embedded_terminal import EmbeddedTerminalWidget, TerminalSwitcher
-from filecan.ui.slurm_monitor import SlurmJobMonitorWidget, SlurmSwitcher
-from filecan.utils.formatters import format_eta, format_size, format_speed
+from nodehop.transfer_manager import CANCELLED, COMPLETED, FAILED, QUEUED, RUNNING
+from nodehop.ui import icons, theme
+from nodehop.ui.embedded_terminal import EmbeddedTerminalWidget, TerminalSwitcher
+from nodehop.ui.slurm_monitor import SlurmJobMonitorWidget, SlurmSwitcher
+from nodehop.utils.formatters import format_eta, format_size, format_speed
 
 COLS = ["", "File", "Size", "Progress", "Speed", "ETA", "Status"]
 COL_TYPE, COL_FILE, COL_SIZE, COL_PROGRESS, COL_SPEED, COL_ETA, COL_STATUS = range(7)
@@ -306,7 +306,7 @@ class TransferWidget(QFrame):
         return b
 
     def _on_theme_changed(self, pal):
-        from filecan.ui.file_table import retint_buttons
+        from nodehop.ui.file_table import retint_buttons
         retint_buttons(self)
         self.tabs.setTabIcon(0, icons.icon("list", pal["text_muted"], 16))
         self.tabs.setTabIcon(1, icons.icon("terminal", pal["text_muted"], 16))

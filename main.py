@@ -18,7 +18,9 @@ from PyQt6.QtCore import QSize, Qt, QTimer
 from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
-LOG_DIR = os.path.join(os.path.expanduser("~"), ".config", "filecan")
+from nodehop.config import CONFIG_DIR  # stdlib-only; also moves an old ~/.config/filecan over
+
+LOG_DIR = str(CONFIG_DIR)
 LOG_FILE = os.path.join(LOG_DIR, "nodehop.log")
 
 
@@ -85,12 +87,12 @@ def main():
         app_icon = QIcon(os.path.join(BASE_DIR, "assets", "icon.png"))
     app.setWindowIcon(app_icon)
 
-    from filecan.ui.main_window import MainWindow
+    from nodehop.ui.main_window import MainWindow
     window = MainWindow()
     window.show()
 
     # If the window ever freezes, log where the GUI thread was stuck (see nodehop.log)
-    from filecan.ui import stall_watch
+    from nodehop.ui import stall_watch
     window._stall_timer = stall_watch.start(_log_exception, window)
 
     # Let Ctrl+C in the terminal close the app

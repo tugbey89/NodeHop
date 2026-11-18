@@ -40,8 +40,8 @@ try:
 except ImportError:
     WEBENGINE_AVAILABLE = False
 
-from filecan.ui import icons, theme
-from filecan.ui.async_utils import run_async
+from nodehop.ui import icons, theme
+from nodehop.ui.async_utils import run_async
 
 ASSETS_DIR = Path(__file__).resolve().parents[2] / "assets" / "xterm"
 
@@ -80,7 +80,7 @@ scheme_notifier = _SchemeNotifier()
 
 
 def terminal_scheme_setting() -> str:
-    from filecan.config import ConfigManager
+    from nodehop.config import ConfigManager
     cfg = ConfigManager._shared  # never create one here (tests, early start)
     key = (cfg.settings.get("terminal_theme") if cfg is not None else None) or "auto"
     return key if key in TERM_SCHEMES else "auto"
@@ -90,7 +90,7 @@ def set_terminal_scheme(key: str):
     """Choose the terminal colours for every terminal and remember the choice."""
     if key not in TERM_SCHEMES:
         return
-    from filecan.config import ConfigManager
+    from nodehop.config import ConfigManager
     cfg = ConfigManager.shared()
     cfg.settings["terminal_theme"] = key
     cfg.save_settings()

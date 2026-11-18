@@ -83,7 +83,7 @@ def pixmap(name: str, color: str, size: int = 18) -> QPixmap:
 
 def icon(name: str, color: Optional[str] = None, size: int = 18) -> QIcon:
     from PyQt6.QtWidgets import QApplication
-    from filecan.ui import theme
+    from nodehop.ui import theme
     pal = theme.current()
     if color is None:
         color = pal["text_muted"]
@@ -108,7 +108,7 @@ def write_check_icon(color: str) -> str:
 
 def write_icon_file(name: str, color: str, stroke: float = 2.0) -> str:
     """Writes an icon as an SVG file (for QSS ``image: url(...)``) and returns its path."""
-    from filecan.config import CONFIG_DIR
+    from nodehop.config import CONFIG_DIR
     cache_dir = CONFIG_DIR / "cache"
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)

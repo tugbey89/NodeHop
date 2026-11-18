@@ -11,16 +11,16 @@ platforms\windows\run.bat
 
 These parts of the shared code are written for Linux and are the first places to look:
 
-- **App will not start yet:** `filecan/ui/embedded_terminal.py` imports `fcntl` and `termios`
-  at the top, and `filecan/ui/transfer_widget.py` imports that module. Neither exists on
+- **App will not start yet:** `nodehop/ui/embedded_terminal.py` imports `fcntl` and `termios`
+  at the top, and `nodehop/ui/transfer_widget.py` imports that module. Neither exists on
   Windows, so the import fails. The local shell (`LocalPtyChannel`, `os.openpty`, `setsid`)
   needs a Windows path (e.g. `pywinpty`) or has to be turned off there. The SSH terminal
   itself only uses paramiko and should work once the import is guarded.
-- Opening files / folders uses `xdg-open` (`filecan/ui/local_pane.py`) → `os.startfile`.
+- Opening files / folders uses `xdg-open` (`nodehop/ui/local_pane.py`) → `os.startfile`.
 - "Open in desktop terminal" tries GNOME/KDE terminals → `wt.exe` / `cmd.exe`.
 - `Ctrl+L` (follow the file manager) uses `xprop` and Linux file manager names
-  (`filecan/sftp_engine.py`, `filecan/utils/formatters.py`).
-- Job-finished notifications use `notify-send` (`filecan/ui/slurm_monitor.py`) →
+  (`nodehop/sftp_engine.py`, `nodehop/utils/formatters.py`).
+- Job-finished notifications use `notify-send` (`nodehop/ui/slurm_monitor.py`) →
   `QSystemTrayIcon.showMessage`.
 - Terminal font comes from `gsettings` (falls back quietly; fine to leave).
 - Agent forwarding for server-to-server copies expects an SSH agent; on Windows that is the
