@@ -397,7 +397,9 @@ class FileEditorDialog(QDialog):
         ext = os.path.splitext(self.filename)[1]
         is_dark = theme.current().get("name") == "dark"
         self.highlighter = CodeHighlighter(self.editor.document(), file_extension=ext, is_dark=is_dark)
-        theme.manager.changed.connect(lambda pal: self.highlighter.set_palette(pal.get("name") == "dark"))
+        # a bound method, not a lambda: PyQt drops it when this window is deleted (a lambda
+        # kept firing on every theme change and hit the deleted highlighter)
+        theme.manager.changed.connect(self._on_theme_changed)
 
         layout.addWidget(self.editor)
 
@@ -466,6 +468,12 @@ class FileEditorDialog(QDialog):
             self.lbl_status.setText("● Modified")
             self._status_color("warning")
         self._size_timer.start()
+
+    def _on_theme_changed(self, pal):
+        try:
+            self.highlighter.set_palette(pal.get("name") == "dark")
+        except RuntimeError:  # window already closing
+            pass
 
     def _update_cursor_pos(self):
         cursor = self.editor.textCursor()
