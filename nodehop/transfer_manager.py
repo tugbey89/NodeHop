@@ -16,14 +16,18 @@ from nodehop import direct_copy
 from nodehop.sftp_engine import replace_remote_file
 from nodehop.utils.formatters import format_size
 
-LARGE_FILE_THRESHOLD = 100 * 1024 * 1024  # 100 MB
-MAX_CONCURRENT_SMALL = 4                 # Parallel transfers for small files (one SSH connection is shared)
+LARGE_FILE_THRESHOLD = 100 * 1024 * 1024  # 100 MB: runs alone, for full single-stream speed
+SMALL_FILE_THRESHOLD = 8 * 1024 * 1024    # 8 MB: per-file setup dominates, so many run at once
+MAX_CONCURRENT_SMALL = 10                 # Parallel transfers for small files (also the overall cap)
+MAX_CONCURRENT_DEFAULT = 4                # Parallel mid-size files ("max_concurrent_transfers" setting)
 MAX_RETRIES = 2                          # Automatic retries on transient network errors
 PART_SUFFIX = ".nodehop-part"
 
 # Remote-to-remote copies between the two sides of a tab, streamed through this computer:
 # 'push' = left computer (peer) -> server, 'pull' = server -> left computer (peer)
 RELAY_TYPES = ("push", "pull")
+# File operations shown in the transfer list next to transfers (they run in the panes, not here)
+OP_TYPES = ("compress", "extract", "delete", "copy")
 
 # Statuses
 QUEUED, RUNNING, COMPLETED, FAILED, CANCELLED = "Queued", "Running", "Completed", "Failed", "Cancelled"
@@ -41,12 +45,16 @@ class TransferCancelled(Exception):
 class TransferTask:
     """Represents a single file transfer (upload or download)."""
 
-    def __init__(self, task_type: str, src_path: str, dst_path: str, size: int = 0):
+    def __init__(self, task_type: str, src_path: str, dst_path: str, size: int = 0, label: str = ""):
         self.id = uuid.uuid4().hex[:10]
-        self.type = task_type  # 'upload', 'download', 'push' or 'pull' (see RELAY_TYPES)
+        # 'upload', 'download', 'push' or 'pull' (see RELAY_TYPES), or a file operation (OP_TYPES)
+        self.type = task_type
+        self.is_op = task_type in OP_TYPES
         self.src_path = src_path
-        self.dst_path = dst_path  # destination directory (or full path)
-        if task_type == "upload":
+        self.dst_path = dst_path  # destination directory (or full path); an operation's folder
+        if label:
+            self.filename = label
+        elif task_type == "upload":
             self.filename = _local_basename(src_path)
         else:
             self.filename = posixpath.basename(src_path.rstrip("/")) or src_path
@@ -61,6 +69,8 @@ class TransferTask:
         self.attempts = 0
         self.cancel_requested = False
         self.is_large = self.total_size >= LARGE_FILE_THRESHOLD
+        # Relays open two fresh channels per file, so only plain up/downloads get the wide lane
+        self.is_small = self.total_size < SMALL_FILE_THRESHOLD and task_type not in RELAY_TYPES
         self.direct = False  # relay copy currently sent server to server (not through this computer)
 
     @property
@@ -93,7 +103,9 @@ class TransferWorker(QObject):
     """
     Background transfer queue with adaptive concurrency:
     - Files >= 100 MB run exclusively (one at a time) for maximum single-stream throughput.
-    - Smaller files run in parallel on pooled SFTP sessions.
+    - Files < 8 MB run up to ``MAX_CONCURRENT_SMALL`` (10) at once on pooled SFTP sessions.
+    - Files in between run up to ``max_concurrent`` (the setting) at once, alongside small ones.
+    If the server refuses more SFTP channels, the worker lowers its limit to what it got.
     Transient network errors are retried automatically; downloads are written to a
     temporary ``.nodehop-part`` file and only renamed when complete.
     """
@@ -106,7 +118,7 @@ class TransferWorker(QObject):
     log_event = pyqtSignal(str, str)  # level ('INFO', 'ERROR', 'SUCCESS', 'WARNING'), message
     queue_cleared = pyqtSignal()
 
-    def __init__(self, sftp_connection, max_concurrent: int = MAX_CONCURRENT_SMALL):
+    def __init__(self, sftp_connection, max_concurrent: int = MAX_CONCURRENT_DEFAULT):
         super().__init__()
         self.conn = sftp_connection
         # The other computer shown on the left of the tab (instead of this one), if any:
@@ -115,10 +127,14 @@ class TransferWorker(QObject):
         # Relay copies: let the servers send to each other when they can (agent forwarding)
         self.direct_enabled = True
         self.direct_routes = direct_copy.DirectRoutes()
-        self.max_concurrent = max(1, min(10, int(max_concurrent or MAX_CONCURRENT_SMALL)))
+        self.max_concurrent = max(1, min(MAX_CONCURRENT_SMALL, int(max_concurrent or MAX_CONCURRENT_DEFAULT)))
+        # Lowered when the server refuses another SFTP channel (OpenSSH: MaxSessions, 10 by default)
+        self.channel_cap = MAX_CONCURRENT_SMALL
+        self._cap_warned = False
         self.tasks: Dict[str, TransferTask] = {}
         self._pending: List[TransferTask] = []
         self._active: Dict[str, TransferTask] = {}
+        self.running_ops: set = set()  # ids of file operations still running (the list animates them)
         self._large_running = False
         self._lock = threading.RLock()
         self._wake = threading.Event()
@@ -137,11 +153,41 @@ class TransferWorker(QObject):
             return
         self._enqueue(task_type, src, dst, size)
 
+    def start_operation(self, kind: str, label: str, folder: str, detail: str = "") -> str:
+        """Adds a running file operation (compress, extract, delete, copy) to the list.
+        The caller does the work and reports back with ``finish_operation``."""
+        task = TransferTask(kind, detail or folder, folder, label=label)
+        task.status = RUNNING
+        task.start_time = time.time()
+        with self._lock:
+            self.tasks[task.id] = task
+            self.running_ops.add(task.id)
+            self.version += 1
+        self.task_added.emit(task)
+        return task.id
+
+    def finish_operation(self, task_id: str, error: Optional[str] = None):
+        with self._lock:
+            self.running_ops.discard(task_id)
+            task = self.tasks.get(task_id)
+            if not task or not task.is_op or task.status in FINISHED_STATES:
+                return
+            task.end_time = time.time()
+            task.status = FAILED if error else COMPLETED
+            task.error_msg = error or ""
+            self.version += 1
+        verb = {"compress": "Compressed", "extract": "Extracted", "delete": "Deleted", "copy": "Copied"}
+        if error:
+            self.log_event.emit("ERROR", f"{task.filename}: {error.strip().splitlines()[0] if error.strip() else 'failed'}")
+        else:
+            took = task.end_time - task.start_time
+            self.log_event.emit("SUCCESS", f"{verb.get(task.type, 'Done')}: {task.filename} ({took:.1f}s)")
+
     def cancel_task(self, task_id: str):
         with self._lock:
             task = self.tasks.get(task_id)
-            if not task or task.status in FINISHED_STATES:
-                return
+            if not task or task.is_op or task.status in FINISHED_STATES:
+                return  # operations run on the server / in the pane and cannot be stopped from here
             task.cancel_requested = True
             self.version += 1
             if task.status == QUEUED:
@@ -156,7 +202,7 @@ class TransferWorker(QObject):
 
     def cancel_all(self):
         with self._lock:
-            ids = [t.id for t in self.tasks.values() if t.status in (QUEUED, RUNNING)]
+            ids = [t.id for t in self.tasks.values() if t.status in (QUEUED, RUNNING) and not t.is_op]
         for tid in ids:
             self.cancel_task(tid)
         if ids:
@@ -165,7 +211,7 @@ class TransferWorker(QObject):
     def retry_task(self, task_id: str):
         with self._lock:
             task = self.tasks.get(task_id)
-            if not task or task.status not in (FAILED, CANCELLED):
+            if not task or task.is_op or task.status not in (FAILED, CANCELLED):
                 return
             task.status = QUEUED
             task.cancel_requested = False
@@ -180,7 +226,7 @@ class TransferWorker(QObject):
 
     def retry_failed(self):
         with self._lock:
-            ids = [t.id for t in self.tasks.values() if t.status == FAILED]
+            ids = [t.id for t in self.tasks.values() if t.status == FAILED and not t.is_op]
         for tid in ids:
             self.retry_task(tid)
         if ids:
@@ -194,8 +240,9 @@ class TransferWorker(QObject):
         self.queue_cleared.emit()
 
     def active_count(self) -> int:
+        """Queued or running transfers (file operations cannot be cancelled, so not counted)."""
         with self._lock:
-            return sum(1 for t in self.tasks.values() if t.status in (QUEUED, RUNNING))
+            return sum(1 for t in self.tasks.values() if t.status in (QUEUED, RUNNING) and not t.is_op)
 
     def stats(self) -> Tuple[int, int, int, float]:
         """Returns (running, queued, failed, total_speed_bytes_per_sec)."""
@@ -208,8 +255,8 @@ class TransferWorker(QObject):
                     speed += t.speed
                 elif t.status == QUEUED:
                     queued += 1
-                elif t.status == FAILED:
-                    failed += 1
+                elif t.status == FAILED and not t.is_op:
+                    failed += 1  # "N failed" offers a retry, which operations do not have
             return running, queued, failed, speed
 
     def stop(self):
@@ -243,24 +290,29 @@ class TransferWorker(QObject):
             with self._lock:
                 if not self._pending or not self.conn.is_connected:
                     continue
-                while self._pending and not self._large_running:
-                    nxt = self._pending[0]
+                limit = min(MAX_CONCURRENT_SMALL, self.channel_cap)
+                i = 0
+                while i < len(self._pending) and not self._large_running and len(self._active) < limit:
+                    nxt = self._pending[i]
                     if nxt.cancel_requested:
-                        self._pending.pop(0)
+                        self._pending.pop(i)
                         continue
                     if not all(c is not None and c.is_connected for c in self._task_conns(nxt)):
                         break  # the left computer is (re)connecting: keep the queue order
                     if nxt.is_large:
-                        if self._active:
-                            break  # wait for the small ones to drain
-                        self._pending.pop(0)
-                        self._large_running = True
-                        self._start_task(nxt)
-                        break
-                    if len(self._active) >= self.max_concurrent:
-                        break
-                    self._pending.pop(0)
+                        if not self._active:
+                            self._pending.pop(i)
+                            self._large_running = True
+                            self._start_task(nxt)
+                        break  # files queued after a large one wait for it
+                    if not nxt.is_small and self._mid_active() >= self.max_concurrent:
+                        i += 1  # mid-size lane full: small files further back may still go
+                        continue
+                    self._pending.pop(i)
                     self._start_task(nxt)
+
+    def _mid_active(self) -> int:
+        return sum(1 for t in self._active.values() if not t.is_small and not t.is_large)
 
     def _start_task(self, task: TransferTask):
         task.status = RUNNING
@@ -274,8 +326,35 @@ class TransferWorker(QObject):
             self._active.pop(task.id, None)
             if task.is_large:
                 self._large_running = False
+            if not self._active and not self._pending:
+                self.channel_cap = MAX_CONCURRENT_SMALL  # free channels may differ next time
             self.version += 1
         self._wake.set()
+
+    def _acquire_sftp(self, task: TransferTask):
+        """A dedicated SFTP session for ``task``. When the server refuses another channel
+        while other transfers run, lower the limit and wait for one of theirs, instead of
+        falling back to the shared session (which would also stall folder browsing)."""
+        sftp = self.conn.acquire_sftp()
+        if sftp is not None:
+            return sftp
+        with self._lock:
+            holding = len(self._active) - 1
+            if 0 < holding < self.channel_cap:
+                self.channel_cap = holding
+                if not self._cap_warned:
+                    self._cap_warned = True
+                    self.log_event.emit("WARNING", f"The server allows only {holding} parallel SFTP "
+                                                   f"session(s) here; transferring {holding} at a time.")
+        while True:
+            with self._lock:
+                others = len(self._active) > 1
+            if not others or task.cancel_requested or not self.conn.is_connected:
+                return self.conn.acquire_sftp()  # None: use the shared session
+            time.sleep(0.2)
+            sftp = self.conn.acquire_sftp(open_new=False)
+            if sftp is not None:
+                return sftp
 
     def _task_conns(self, task: TransferTask) -> tuple:
         """Connections a task needs: (source, destination) for relays, (server,) otherwise."""
@@ -302,7 +381,7 @@ class TransferWorker(QObject):
                             task.transferred_size = 0
                             self._exec_relay(task, src, dst, conns[0], conns[1])
                         break
-                    sftp = self.conn.acquire_sftp()
+                    sftp = self._acquire_sftp(task)
                     shared = sftp is None
                     broken = False
                     try:

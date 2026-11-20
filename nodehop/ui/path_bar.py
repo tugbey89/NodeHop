@@ -3,6 +3,8 @@ Breadcrumb path bar: every folder of the current path is a button, so a click ju
 straight to any parent (Home › Desktop › Hesaplar › CxNy). Clicking the empty part of
 the bar (or Ctrl+Shift+L) switches to a text field for typing a path; Enter or Esc
 switches back. Files can also be dropped onto a segment to copy them into that folder.
+When the path is longer than the bar, drag it sideways (or use the mouse wheel) to see
+the folders hidden at either end.
 """
 import os
 import posixpath
@@ -10,8 +12,8 @@ from typing import Callable, List, Optional, Tuple
 
 from PyQt6.QtCore import QEvent, QMimeData, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QLineEdit, QScrollArea, QSizePolicy, QStackedWidget,
-    QToolButton, QWidget
+    QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QScrollArea, QSizePolicy,
+    QStackedWidget, QToolButton, QWidget
 )
 
 from nodehop.ui import icons, theme
@@ -65,13 +67,19 @@ class PathBar(QStackedWidget):
         self._shown_path: Optional[str] = None
         self._trail: str = ""  # deepest path visited along the current branch (kept after going up)
         self._return_pending: bool = False
+        self._scroll_target: int = -1
+        self._follow: bool = True  # keep the current folder in view until the user scrolls by hand
+        self._press_x: Optional[float] = None  # global x of a left press inside the crumbs
+        self._press_scroll: int = 0
+        self._dragging: bool = False
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
         # Crumb view: a frame styled like the path field, crumbs scrolled to the right end
         self.crumb_frame = QFrame()
         self.crumb_frame.setObjectName("crumbBar")
         self.crumb_frame.setCursor(Qt.CursorShape.IBeamCursor)
-        self.crumb_frame.setToolTip("Click a folder to go there · click empty space to type a path")
+        self.crumb_frame.setToolTip("Click a folder to go there · click empty space to type a path"
+                                    " · drag sideways to see the rest of a long path")
         outer = QHBoxLayout(self.crumb_frame)
         outer.setContentsMargins(3, 1, 3, 1)
         outer.setSpacing(0)
@@ -90,6 +98,9 @@ class PathBar(QStackedWidget):
         self.scroll.viewport().installEventFilter(self)
         self.inner.installEventFilter(self)
         self.crumb_frame.installEventFilter(self)
+        # The scroll range is only known once Qt has laid the crumbs out, which happens
+        # after _rebuild returns: re-scroll whenever it changes
+        self.scroll.horizontalScrollBar().rangeChanged.connect(self._on_range_changed)
         outer.addWidget(self.scroll, 1)
 
         self.addWidget(self.crumb_frame)
@@ -151,12 +162,76 @@ class PathBar(QStackedWidget):
                 if not self._return_pending and self.path_edit.isEnabled():
                     self.path_edit.setText(self._shown_path or "")
                 self._leave_edit_soon()
-        elif et == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
-            self.start_edit()  # empty part of the bar (crumb buttons take their own clicks)
-            return True
-        elif et == QEvent.Type.Resize and obj is self.scroll.viewport():
+            return super().eventFilter(obj, event)
+        if et == QEvent.Type.Resize and obj is self.scroll.viewport():
+            self._follow = True
             QTimer.singleShot(0, self._scroll_to_end)
+        elif et == QEvent.Type.Wheel:
+            return self._on_wheel(event)
+        elif et in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseMove, QEvent.Type.MouseButtonRelease):
+            return self._on_mouse(obj, event)
         return super().eventFilter(obj, event)
+
+    # ----------------------------------------------------------- drag / wheel scrolling
+    def _on_mouse(self, obj, event) -> bool:
+        """Drag anywhere on the crumbs to slide a long path; a click without a drag
+        still opens a folder (crumb) or the text field (empty space)."""
+        et = event.type()
+        is_crumb = isinstance(obj, _CrumbButton)
+        bar = self.scroll.horizontalScrollBar()
+        if et == QEvent.Type.MouseButtonPress:
+            if event.button() != Qt.MouseButton.LeftButton:
+                return False
+            self._press_x = event.globalPosition().x()
+            self._press_scroll = bar.value()
+            self._dragging = False
+            return not is_crumb  # crumbs take their own press; empty space waits for release
+        if et == QEvent.Type.MouseMove:
+            if self._press_x is None or not (event.buttons() & Qt.MouseButton.LeftButton):
+                return False
+            dx = event.globalPosition().x() - self._press_x
+            if not self._dragging:
+                if bar.maximum() <= 0 or abs(dx) < QApplication.startDragDistance():
+                    return not is_crumb
+                self._dragging = True
+                self._follow = False
+                QApplication.setOverrideCursor(Qt.CursorShape.ClosedHandCursor)
+                if is_crumb:
+                    obj.setDown(False)  # a released, un-down button does not emit clicked
+            bar.setValue(int(self._press_scroll - dx))
+            return True  # keep the crumb from re-pressing itself under the pointer
+        # release
+        if event.button() != Qt.MouseButton.LeftButton or self._press_x is None:
+            return False
+        dragged = self._dragging
+        self._press_x = None
+        self._dragging = False
+        if dragged:
+            QApplication.restoreOverrideCursor()
+            if is_crumb:
+                obj.setDown(False)
+                return False  # let the button finish its release (it will not click)
+            return True
+        if not is_crumb:
+            self.start_edit()  # plain click on the empty part of the bar
+            return True
+        return False
+
+    def _on_wheel(self, event) -> bool:
+        bar = self.scroll.horizontalScrollBar()
+        if bar.maximum() <= 0:
+            return False
+        delta = event.pixelDelta()
+        if not delta.isNull():
+            step = delta.x() or delta.y()
+        else:
+            angle = event.angleDelta()
+            step = (angle.x() or angle.y()) / 120 * 40
+        if not step:
+            return False
+        self._follow = False
+        bar.setValue(int(bar.value() - step))
+        return True
 
     # ----------------------------------------------------------- crumbs
     def _on_text_changed(self, text: str):
@@ -258,19 +333,32 @@ class PathBar(QStackedWidget):
                     btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
             btn.clicked.connect(lambda _=False, p=full: self.navigate_requested.emit(p))
             btn.dropped.connect(self.files_dropped)
+            btn.installEventFilter(self)  # drag-to-scroll also works when starting on a crumb
             self.crumb_layout.addWidget(btn)
         self.crumb_layout.addStretch(1)
         self._scroll_target = cur_index
+        self._follow = True
         QTimer.singleShot(0, self._scroll_to_end)
 
+    def _on_range_changed(self, _lo: int, _hi: int):
+        if self._follow:
+            self._scroll_to_end()
+
     def _scroll_to_end(self):
+        if not self._follow:
+            return
+        # Lay the crumbs out now so positions and the scroll range are current
+        self.crumb_layout.activate()
         bar = self.scroll.horizontalScrollBar()
         bar.setValue(bar.maximum())  # long paths: keep the deepest folders visible
         # ...but never hide the folder we are in behind the left edge
         btns = [b for b in self.inner.findChildren(_CrumbButton) if b.parent() is self.inner]
-        idx = getattr(self, "_scroll_target", -1)
+        idx = self._scroll_target
         if 0 <= idx < len(btns):
-            self.scroll.ensureWidgetVisible(btns[idx], 8, 0)
+            btn = btns[idx]
+            left = btn.x() - 8
+            if left < bar.value():
+                bar.setValue(max(0, left))
 
     def _on_theme_changed(self, pal):
         for btn in self.inner.findChildren(_CrumbButton):

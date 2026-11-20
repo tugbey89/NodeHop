@@ -240,7 +240,7 @@ class ConfigManager:
             "theme": "light",  # Default theme set to light
             "accent": "daily",  # "daily" or one of nodehop.ui.theme.ACCENTS
             "show_hidden_files": False,
-            "max_concurrent_transfers": 4,
+            "max_concurrent_transfers": 4,  # mid-size files; small ones always run 10 at once
             "direct_server_copy": True,  # relay copies: servers send to each other (agent forwarding)
             "buffer_size": 65536,
             "keepalive_interval": 30,
@@ -253,9 +253,14 @@ class ConfigManager:
                 with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                     data = json.load(f)
                 if isinstance(data, dict):
+                    # The first builds defaulted to 2 parallel transfers and saved it; there is
+                    # no control for it, so lift that stale value to today's default once
+                    if "transfer_limits_version" not in data and data.get("max_concurrent_transfers") == 2:
+                        data["max_concurrent_transfers"] = default_settings["max_concurrent_transfers"]
                     default_settings.update(data)
             except Exception:
                 _backup_corrupt(CONFIG_FILE)
+        default_settings["transfer_limits_version"] = 2
         return default_settings
 
     def save_settings(self):

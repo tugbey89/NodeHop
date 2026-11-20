@@ -13,7 +13,7 @@ from PyQt6.QtCore import QByteArray, Qt, QTimer
 from PyQt6.QtWidgets import QSplitter, QStackedWidget, QVBoxLayout, QWidget
 
 from nodehop.sftp_engine import SftpConnection
-from nodehop.transfer_manager import TransferWorker
+from nodehop.transfer_manager import MAX_CONCURRENT_DEFAULT, TransferWorker
 from nodehop.ui.local_pane import LocalPane
 from nodehop.ui.remote_pane import HostPane, RemotePane
 from nodehop.ui.transfer_widget import TransferWidget
@@ -23,7 +23,7 @@ class Session:
     def __init__(self, settings: Dict[str, Any], timer_parent, local_start: Optional[str] = None):
         self.conn = SftpConnection()
         self.conn.keepalive_interval = int(settings.get("keepalive_interval", 30) or 30)
-        self.worker = TransferWorker(self.conn, settings.get("max_concurrent_transfers", 4))
+        self.worker = TransferWorker(self.conn, settings.get("max_concurrent_transfers", MAX_CONCURRENT_DEFAULT))
         self.worker.direct_enabled = bool(settings.get("direct_server_copy", True))
 
         show_hidden = bool(settings.get("show_hidden_files", False))
@@ -44,6 +44,8 @@ class Session:
         self.host_pane = HostPane(self.host_conn)
         self.host_pane.show_hidden = show_hidden
         self.host_pane.set_auto_refresh(auto_refresh)
+        for pane in (self.local_pane, self.remote_pane, self.host_pane):
+            pane.op_tracker = self.worker  # compress / extract / delete / copy show up in Transfers
         self.host_pane.peer_pane = self.remote_pane
         self.remote_pane.peer_pane = self.host_pane
         self.left_stack = QStackedWidget()

@@ -4,7 +4,7 @@ import subprocess
 import posixpath
 import shlex
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from PyQt6.QtCore import QMimeData, Qt, pyqtSignal
 from PyQt6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox
@@ -315,7 +315,9 @@ class RemotePane(BrowserPane):
                 raise RuntimeError("Some items could not be copied:\n\n" + "\n".join(errors[:10]))
 
         reveal = jobs[0][2] if len(jobs) == 1 else None
-        self._run_remote_op(f"Copying {len(jobs)} item(s) on the server…", work, "Paste", reveal=reveal)
+        self._run_remote_op(f"Copying {len(jobs)} item(s) on the server…", work, "Paste", reveal=reveal,
+                            op=("copy", self.op_label([j[2] for j in jobs]),
+                                "\n".join(f"{j[0]} → {j[1]}" for j in jobs[:10])))
 
     def _on_files_dropped(self, md: QMimeData, target: str):
         if not self.conn.is_connected:
@@ -365,6 +367,7 @@ class RemotePane(BrowserPane):
             self.add_clipboard_actions(menu, selected)
             menu.addSeparator()
         self.add_menu_action(menu, "New folder", "folder-plus", self.create_folder, "Ctrl+Shift+N")
+        self.add_menu_action(menu, "New file", "file-plus", self.create_file, "Ctrl+Alt+N")
         self.add_menu_action(menu, "Open SSH terminal here", "terminal", self.open_ssh_terminal_here)
         self.add_menu_action(menu, "Jump to terminal folder", "compass", self.sync_with_terminal_path, "Ctrl+G")
         self.add_menu_action(menu, "Copy current path", "copy",
@@ -451,7 +454,10 @@ class RemotePane(BrowserPane):
                 raise RuntimeError(err.strip() or out.strip() or f"Command exited with code {code}")
             return out.strip()
 
-        self._run_remote_op("Compressing archive...", work, "Compression error", reveal=archive_name)
+        names = [e["name"] for e in selected]
+        self._run_remote_op("Compressing archive...", work, "Compression error", reveal=archive_name,
+                            op=("compress", archive_name,
+                                f"{posixpath.join(self.current_path, archive_name)}\n← {self.op_label(names)}"))
 
     def _extract_remote_archive(self, entry: Dict[str, Any]):
         if not self.conn.is_connected:
@@ -479,7 +485,8 @@ class RemotePane(BrowserPane):
                 raise RuntimeError(err.strip() or out.strip() or f"Command exited with code {code}")
             return out.strip()
 
-        self._run_remote_op("Extracting archive...", work, "Extraction error")
+        self._run_remote_op("Extracting archive...", work, "Extraction error",
+                            op=("extract", name, f"{archive_path}\n→ {self.current_path}"))
 
     def open_ssh_terminal_here(self, path: Optional[str] = None):
         """Open a desktop terminal with an SSH session in ``path`` (default: this pane's folder)."""
@@ -605,17 +612,22 @@ class RemotePane(BrowserPane):
         self._track_editor(editor)
         editor.show()
 
-    def _run_remote_op(self, busy_text: str, fn, error_title: str, reveal: Optional[str] = None):
+    def _run_remote_op(self, busy_text: str, fn, error_title: str, reveal: Optional[str] = None,
+                       op: Optional[Tuple[str, str, str]] = None):
+        """``op`` = (kind, label, detail): also list it in the Transfers tab until it ends."""
         self.set_busy(busy_text)
         folder = self.current_path
+        op_id = self.op_begin(*op) if op else None
 
         def done(_):
+            self.op_end(op_id)
             self.set_busy("")
             if reveal and self.current_path == folder:
                 self._reveal_name = reveal  # show the new file once the list is refreshed
             self.refresh()
 
         def failed(msg):
+            self.op_end(op_id, msg or "failed")
             self.set_busy("")
             QMessageBox.critical(self, error_title, msg)
             self.refresh()
@@ -634,6 +646,20 @@ class RemotePane(BrowserPane):
             return
         new_path = posixpath.join(self.current_path, name)
         self._run_remote_op("Creating folder…", lambda: self.conn.mkdir(new_path), "Could not create folder",
+                            reveal=name)
+
+    def create_file(self):
+        if not self.conn.is_connected:
+            return
+        name, ok = QInputDialog.getText(self, "New file", "File name:")
+        name = name.strip()
+        if not ok or not name:
+            return
+        if "/" in name:
+            QMessageBox.warning(self, "Invalid name", "File names cannot contain '/'.")
+            return
+        new_path = posixpath.join(self.current_path, name)
+        self._run_remote_op("Creating file…", lambda: self.conn.create_file(new_path), "Could not create file",
                             reveal=name)
 
     def rename_entry(self, entry: Dict[str, Any]):
@@ -677,7 +703,9 @@ class RemotePane(BrowserPane):
             if errors:
                 raise RuntimeError("Some items could not be deleted:\n\n" + "\n".join(errors[:10]))
 
-        self._run_remote_op(f"Deleting {len(items)} item(s)…", work, "Delete")
+        self._run_remote_op(f"Deleting {len(items)} item(s)…", work, "Delete",
+                            op=("delete", self.op_label([e["name"] for e in items]),
+                                "\n".join(e["path"] for e in items[:10])))
 
 
 

@@ -265,8 +265,11 @@ class LocalPane(BrowserPane):
             return
         self.set_busy(f"Copying {len(paths)} item(s)…")
         first = os.path.basename(paths[0].rstrip(os.sep + "/"))
+        op_id = self.op_begin("copy", self.op_label([os.path.basename(p.rstrip(os.sep + "/")) or p for p in paths]),
+                              "\n".join(f"{p} → {dest}" for p in paths[:10]))
 
         def done(errors):
+            self.op_end(op_id, "\n".join(errors) if errors else None)
             self.set_busy("")
             if self.current_path == dest and os.path.dirname(paths[0].rstrip(os.sep + "/")) != dest:
                 self._reveal_name = first
@@ -277,6 +280,7 @@ class LocalPane(BrowserPane):
                 self.status_message_requested.emit(f"Pasted {len(paths)} item(s) into {dest}")
 
         def failed(msg):
+            self.op_end(op_id, msg or "failed")
             self.set_busy("")
             self.refresh()
             QMessageBox.warning(self, "Paste", msg)
@@ -319,6 +323,7 @@ class LocalPane(BrowserPane):
             self.add_clipboard_actions(menu, selected)
             menu.addSeparator()
         self.add_menu_action(menu, "New folder", "folder-plus", self.create_folder, "Ctrl+Shift+N")
+        self.add_menu_action(menu, "New file", "file-plus", self.create_file, "Ctrl+Alt+N")
         self.add_menu_action(menu, "Open this folder in file manager", "external", lambda: self.open_in_file_manager())
         self.add_menu_action(menu, "Open terminal here", "terminal", self._open_terminal_here)
         self.add_menu_action(menu, "Jump to file manager folder", "compass", self.sync_with_open_folder, "Ctrl+L")
@@ -447,6 +452,25 @@ class LocalPane(BrowserPane):
         except OSError as e:
             QMessageBox.critical(self, "Error", f"Could not create folder:\n{e}")
 
+    def create_file(self):
+        name, ok = QInputDialog.getText(self, "New file", "File name:")
+        name = name.strip()
+        if not ok or not name:
+            return
+        if "/" in name:
+            QMessageBox.warning(self, "Invalid name", "File names cannot contain '/'.")
+            return
+        try:
+            # "x" = create only; never truncate an existing file with the same name
+            with open(os.path.join(self.current_path, name), "x"):
+                pass
+            self._reveal_name = name
+            self.refresh()
+        except FileExistsError:
+            QMessageBox.warning(self, "New file", f"'{name}' already exists.")
+        except OSError as e:
+            QMessageBox.critical(self, "Error", f"Could not create file:\n{e}")
+
     def rename_entry(self, entry: Dict[str, Any]):
         old_path = entry["path"]
         old_name = os.path.basename(old_path)
@@ -482,6 +506,8 @@ class LocalPane(BrowserPane):
         to_trash = clicked is btn_trash
         paths = [e["path"] for e in entries]
         self.set_busy(f"{'Moving' if to_trash else 'Deleting'} {len(paths)} item(s)…")
+        label = self.op_label([e["name"] for e in entries])
+        op_id = self.op_begin("delete", f"{label} → Trash" if to_trash else label, "\n".join(paths[:10]))
 
         def work():
             errors = []
@@ -500,9 +526,15 @@ class LocalPane(BrowserPane):
             return errors
 
         def done(errors):
+            self.op_end(op_id, "\n".join(errors) if errors else None)
             self.set_busy("")
             self.refresh()
             if errors:
                 QMessageBox.warning(self, "Delete", "Some items could not be deleted:\n\n" + "\n".join(errors[:10]))
 
-        run_async(work, on_result=done, on_error=lambda m: (self.set_busy(""), self.refresh()), owner=self)
+        def failed(msg):
+            self.op_end(op_id, msg or "failed")
+            self.set_busy("")
+            self.refresh()
+
+        run_async(work, on_result=done, on_error=failed, owner=self)

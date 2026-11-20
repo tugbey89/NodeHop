@@ -1,4 +1,5 @@
 import os
+import posixpath
 import stat
 import time
 import socket
@@ -449,13 +450,14 @@ class SftpConnection:
                 return None
         return None
 
-    def acquire_sftp(self) -> Optional[paramiko.SFTPClient]:
-        """Returns a dedicated SFTP session (reused from the pool when possible)."""
+    def acquire_sftp(self, open_new: bool = True) -> Optional[paramiko.SFTPClient]:
+        """Returns a dedicated SFTP session (reused from the pool when possible).
+        ``open_new=False``: only a pooled one, never a new channel (None if none is free)."""
         while True:
             with self._pool_lock:
                 client = self._pool.pop() if self._pool else None
             if client is None:
-                return self.open_sftp_client()
+                return self.open_sftp_client() if open_new else None
             chan = client.get_channel()
             if chan is not None and not chan.closed and chan.get_transport().is_active():
                 return client
@@ -472,7 +474,7 @@ class SftpConnection:
             chan = client.get_channel()
             if chan is not None and not chan.closed:
                 with self._pool_lock:
-                    if len(self._pool) < 8:
+                    if len(self._pool) < 10:  # transfer_manager.MAX_CONCURRENT_SMALL
                         self._pool.append(client)
                         return
         try:
@@ -558,6 +560,21 @@ class SftpConnection:
             if not self.is_connected or not self.sftp:
                 raise RuntimeError("Not connected to server.")
             self.sftp.mkdir(remote_path)
+
+    def create_file(self, remote_path: str):
+        """Creates an empty remote file. Fails if something with that name already exists."""
+        with self._lock:
+            if not self.is_connected or not self.sftp:
+                raise RuntimeError("Not connected to server.")
+            try:
+                self.sftp.stat(remote_path)
+            except FileNotFoundError:
+                pass
+            else:
+                raise FileExistsError(f"'{posixpath.basename(remote_path)}' already exists.")
+            # "x" = O_EXCL: never truncates an existing file, even if one appeared since the check
+            with self.sftp.open(remote_path, "x"):
+                pass
 
     def remove_file(self, remote_path: str):
         """Removes a single remote file."""

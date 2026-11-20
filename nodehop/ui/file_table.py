@@ -594,6 +594,8 @@ class BrowserPane(QFrame):
         self.show_hidden = False
         self.bookmark_kind = "local"
         self._open_editors: List[QWidget] = []
+        # The tab's TransferWorker: long file operations are listed next to transfers
+        self.op_tracker = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -715,6 +717,7 @@ class BrowserPane(QFrame):
         self._shortcut("F4", lambda: self._edit_selected())
         self._shortcut("Ctrl+E", lambda: self._edit_selected())
         self._shortcut("Ctrl+Shift+N", lambda: self.create_folder())
+        self._shortcut("Ctrl+Alt+N", lambda: self.create_file())
         self._shortcut("Alt+Up", self.go_up)
         self._shortcut("Space", self._on_space_pressed, self.table)
         self._shortcut("Ctrl+B", self._show_bookmarks_menu)
@@ -849,6 +852,29 @@ class BrowserPane(QFrame):
 
     def set_busy(self, text: str = ""):
         self.busy_label.setText(text)
+
+    # ------------------------------------------------------------- operations in the transfer list
+    @staticmethod
+    def op_label(names: List[str]) -> str:
+        if len(names) == 1:
+            return names[0]
+        return f"{len(names)} items: " + ", ".join(names[:3]) + ("…" if len(names) > 3 else "")
+
+    def op_begin(self, kind: str, label: str, detail: str = "") -> Optional[str]:
+        """Lists a compress / extract / delete / copy in the Transfers tab as running."""
+        if self.op_tracker is None:
+            return None
+        try:
+            return self.op_tracker.start_operation(kind, label, self.current_path, detail)
+        except Exception:  # noqa: BLE001 - the list is a convenience; never block the operation
+            return None
+
+    def op_end(self, op_id: Optional[str], error: Optional[str] = None):
+        if op_id and self.op_tracker is not None:
+            try:
+                self.op_tracker.finish_operation(op_id, error)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _update_footer(self):
         entries = self.table.entries
@@ -1092,6 +1118,9 @@ class BrowserPane(QFrame):
         pass
 
     def create_folder(self):
+        pass
+
+    def create_file(self):
         pass
 
     def open_file_editor(self, path: str):

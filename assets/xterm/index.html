@@ -13,11 +13,18 @@
             background-color: var(--term-bg, #ffffff);
             overflow: hidden;
         }
-        #terminal-container {
+        /* The padding lives on an outer wrapper: FitAddon measures the container's
+           computed height, which would include its own padding under border-box and
+           make it fit one row too many (the bottom line got clipped). */
+        #terminal-wrap {
             width: 100%;
             height: 100%;
             padding: 6px 8px;
             box-sizing: border-box;
+        }
+        #terminal-container {
+            width: 100%;
+            height: 100%;
         }
         .xterm {
             height: 100%;
@@ -45,7 +52,7 @@
     <script src="qwebchannel.js"></script>
 </head>
 <body>
-    <div id="terminal-container"></div>
+    <div id="terminal-wrap"><div id="terminal-container"></div></div>
     <script>
         // Same look as the desktop's GNOME Terminal: theme and font come from NodeHop
         // (?theme=light|dark&font=<family>&size=<px>), the app's light/dark mode and the

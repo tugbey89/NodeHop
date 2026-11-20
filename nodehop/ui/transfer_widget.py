@@ -18,6 +18,10 @@ from nodehop.utils.formatters import format_eta, format_size, format_speed
 COLS = ["", "File", "Size", "Progress", "Speed", "ETA", "Status"]
 COL_TYPE, COL_FILE, COL_SIZE, COL_PROGRESS, COL_SPEED, COL_ETA, COL_STATUS = range(7)
 TASK_ROLE = Qt.ItemDataRole.UserRole + 10
+# File operations (compress, extract, delete, copy on the server) listed next to transfers
+OP_ICONS = {"compress": "archive", "extract": "folder", "delete": "trash", "copy": "copy"}
+OP_RUNNING = {"compress": "Compressing…", "extract": "Extracting…", "delete": "Deleting…",
+              "copy": "Copying…"}
 
 
 class TransferModel(QAbstractTableModel):
@@ -89,11 +93,16 @@ class TransferModel(QAbstractTableModel):
         if role == TASK_ROLE:
             return task
         if role == Qt.ItemDataRole.DecorationRole and col == COL_TYPE:
+            if task.is_op:
+                return icons.icon(OP_ICONS.get(task.type, "file"),
+                                  pal["danger"] if task.type == "delete" else pal["accent"], 16)
             return icons.icon("upload" if task.type in ("upload", "push") else "download", pal["accent"], 16)
         if role == Qt.ItemDataRole.ToolTipRole:
             if col == COL_STATUS and task.error_msg:
                 return task.error_msg
             if col == COL_FILE:
+                if task.is_op:
+                    return task.src_path
                 arrow = "→"
                 return f"{task.src_path}\n{arrow} {task.dst_path}"
             return None
@@ -118,8 +127,13 @@ class TransferModel(QAbstractTableModel):
         if col == COL_SPEED:
             return format_speed(task.speed) if task.status == RUNNING and task.speed > 0 else ""
         if col == COL_ETA:
+            if task.is_op:  # time taken, once done
+                done = task.status in (COMPLETED, FAILED) and task.end_time
+                return format_eta(task.end_time - task.start_time) if done else ""
             return format_eta(task.eta) if task.status == RUNNING else ""
         if col == COL_STATUS:
+            if task.status == RUNNING and task.is_op:
+                return OP_RUNNING.get(task.type, "Working…")
             if task.status == RUNNING:
                 verb = "Copying server to server" if getattr(task, "direct", False) else "Transferring"
                 return verb + (f" (try {task.attempts})" if task.attempts > 1 else "")
@@ -153,6 +167,19 @@ class ProgressDelegate(QStyledItemDelegate):
         painter.fillPath(path, QColor(pal["surface_hover"]))
 
         frac = task.progress
+        if task.is_op and task.status == RUNNING:
+            # No byte count for these: a short block sweeps along the bar while it runs
+            span = bar.width() * 0.3
+            phase = (time.monotonic() % 2.4) / 2.4
+            x = bar.left() + (bar.width() + span) * phase - span
+            seg = QRectF(max(bar.left(), x), bar.top(), 0, bar_h)
+            seg.setRight(min(bar.right(), x + span))
+            if seg.width() > 0:
+                spath = QPainterPath()
+                spath.addRoundedRect(seg, 3, 3)
+                painter.fillPath(spath, QColor(pal["accent"]))
+            painter.restore()
+            return
         color = {
             COMPLETED: pal["success"], FAILED: pal["danger"], CANCELLED: pal["text_faint"]
         }.get(task.status, pal["accent"])
@@ -355,7 +382,8 @@ class TransferWidget(QFrame):
         self._update_summary()
 
     def _tick(self):
-        running = self.worker._active  # read-only peek: a dict of the running tasks
+        # read-only peeks: running transfers, and file operations (their bar animates)
+        running = self.worker._active or self.worker.running_ops
         if not running and self.worker.version == self._seen_version:
             return  # idle and nothing changed: no repaint, no summary scan over all tasks
         self._seen_version = self.worker.version
@@ -374,7 +402,8 @@ class TransferWidget(QFrame):
         running, queued, failed, speed = self.worker.stats()
         parts = []
         if running:
-            parts.append(f"{running} active · {format_speed(speed)}")
+            # file operations have no speed: show it only while bytes are moving
+            parts.append(f"{running} active · {format_speed(speed)}" if speed > 0 else f"{running} active")
         if queued:
             parts.append(f"{queued} queued")
         if failed:
@@ -394,8 +423,8 @@ class TransferWidget(QFrame):
         menu = QMenu(self)
         pal = theme.current()
         if tasks:
-            cancellable = [t for t in tasks if t.status in (QUEUED, RUNNING)]
-            retryable = [t for t in tasks if t.status in (FAILED, CANCELLED)]
+            cancellable = [t for t in tasks if t.status in (QUEUED, RUNNING) and not t.is_op]
+            retryable = [t for t in tasks if t.status in (FAILED, CANCELLED) and not t.is_op]
             a = menu.addAction(icons.icon("x", pal["danger"]), f"Cancel ({len(cancellable)})")
             a.setEnabled(bool(cancellable))
             a.triggered.connect(lambda: [self.worker.cancel_task(t.id) for t in cancellable])
