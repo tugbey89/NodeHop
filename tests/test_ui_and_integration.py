@@ -55,8 +55,8 @@ class TestUIAndIntegration(unittest.TestCase):
         self.assertEqual(window.btn_site_manager.text(), "Site Manager")
         self.assertEqual(window.btn_sites.text(), "Site Manager")
 
-        # Check Diff button exists
-        self.assertIsNotNone(window.btn_diff)
+        # Directory Comparison & Sync is switched off for now
+        self.assertFalse(hasattr(window, "btn_diff"))
         # Check Quota label exists
         self.assertIsNotNone(window.lbl_quota)
 

@@ -635,7 +635,7 @@ class BrowserPane(QFrame):
         self.path_edit.setObjectName("pathEdit")
         self.path_edit.setPlaceholderText("Path…")
         self.path_edit.returnPressed.connect(self._on_path_entered)
-        self.btn_bookmark = make_icon_button("bookmark", "Bookmarks & Favorites (Ctrl+B)", self._show_bookmarks_menu)
+        self.btn_bookmark = make_icon_button("bookmark", "Bookmarks & Favorites (Ctrl+B)", self.show_bookmarks_menu)
         self.btn_refresh = make_icon_button("refresh", "Refresh (F5)", self.refresh)
         pathrow.addWidget(self.btn_up)
         pathrow.addWidget(self.btn_home)
@@ -720,7 +720,7 @@ class BrowserPane(QFrame):
         self._shortcut("Ctrl+Alt+N", lambda: self.create_file())
         self._shortcut("Alt+Up", self.go_up)
         self._shortcut("Space", self._on_space_pressed, self.table)
-        self._shortcut("Ctrl+B", self._show_bookmarks_menu)
+        # Ctrl+B: from anywhere in the window, see _BookmarkKey in main_window
         self._shortcut("Ctrl+F", self._toggle_filter_bar)
         self._shortcut("Ctrl+Shift+L", self.path_bar.start_edit)
         self._shortcut("Escape", self._hide_filter_bar, self.filter_edit)
@@ -765,7 +765,7 @@ class BrowserPane(QFrame):
                 table.set_row_hidden_fast(r, False)
         self._update_footer()
 
-    def _show_bookmarks_menu(self):
+    def show_bookmarks_menu(self):
         menu = QMenu(self)
         act_add = menu.addAction(icons.icon("bookmark", theme.current()["accent"]), "⭐ Bookmark current folder")
         act_add.triggered.connect(self._add_current_bookmark)

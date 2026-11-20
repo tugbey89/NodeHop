@@ -27,8 +27,6 @@
   - Right-click any remote log or output file (`.log`, `.out`, `.err`) to open a live streaming tail viewer with auto-scroll and pause/resume.
 * **Quick Look / Space Preview:**
   - Press **Space** on any file: instant preview for images (PNG, JPG, SVG, BMP) with zoom/fit, or tabular data (CSV, TSV) with interactive sorting and search.
-* **Directory Comparison & Two-Way Sync (`Ctrl + D`):**
-  - Visual directory diff tool comparing local and remote directories, color-coded differences, and selective upload/download synchronization.
 * **Embedded Interactive SSH Terminal:**
   - Dedicated interactive shell session tab right inside NodeHop's bottom panel.
 * **SLURM Job Monitor Tab:**
@@ -36,7 +34,7 @@
 * **Remote Archive & Extract:**
   - Compress selected remote files/folders to `.tar.gz` or `.zip` directly on the server, or extract archives in place with one click.
 * **Folder Bookmarks & Favorites (`Ctrl + B`):**
-  - Save frequently accessed local and remote paths for 1-click navigation.
+  - Save frequently accessed local and remote paths for 1-click navigation. `Ctrl + B` works anywhere in the window except the terminal.
 * **Instant Row Filter Bar (`Ctrl + F`):**
   - Quickly filter large file listings as you type, keeping the parent directory row pinned on top.
 * **Remote Disk Quota & Usage:**

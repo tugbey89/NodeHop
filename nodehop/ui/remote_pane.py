@@ -46,7 +46,7 @@ class RemotePane(BrowserPane):
     PEER_FORMAT = MIME_HOST  # drag format of the other remote side (HostPane)
     SEND_TEXT, SEND_ICON = "Download", "download"
     SEND_TIP = "Download selected to the local folder"
-    EMPTY_TEXT = "Not connected\n\nOpen Sites (Ctrl+S) or use the quick connect bar above."
+    EMPTY_TEXT = "Not connected\n\nOpen the Site Manager (Ctrl+S) to connect."
 
     def __init__(self, sftp_connection, parent=None):
         super().__init__(self.PANE_TITLE, self.PANE_ICON, accept_formats=self.ACCEPT_FORMATS,

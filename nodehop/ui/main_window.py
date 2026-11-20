@@ -2,10 +2,10 @@ import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PyQt6.QtCore import QByteArray, QRectF, Qt, QTimer
+from PyQt6.QtCore import QByteArray, QEvent, QObject, QRectF, Qt, QTimer
 from PyQt6.QtGui import QAction, QActionGroup, QColor, QIcon, QKeySequence, QPainter, QPixmap
 from PyQt6.QtWidgets import (
-    QApplication, QDialog, QFrame, QHBoxLayout, QSizePolicy, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
+    QApplication, QDialog, QFrame, QHBoxLayout, QSizePolicy, QLabel, QMainWindow, QMenu, QMessageBox,
     QPushButton, QStatusBar, QTabWidget, QToolButton,
     QVBoxLayout, QWidget
 )
@@ -14,7 +14,6 @@ from nodehop.config import ConfigManager
 from nodehop.ui import brand, icons, theme
 from nodehop.ui.async_utils import run_async, wait_for_all
 from nodehop.ui.file_table import make_icon_button, retint_buttons
-from nodehop.ui.widgets import PortEdit
 from nodehop.ui.session import Session
 from nodehop.ui.toast import NotificationHistoryPopup, ToastManager
 from nodehop.ui.site_manager_dialog import SiteManagerDialog
@@ -24,21 +23,58 @@ APP_VERSION = "1.1.0"
 BASE_DIR = Path(__file__).resolve().parents[2]
 
 
-def _field(placeholder: str, width: Optional[int] = None, password: bool = False) -> QLineEdit:
-    e = QLineEdit()
-    e.setPlaceholderText(placeholder)
-    e.setClearButtonEnabled(not password)
-    if width:
-        # Shrinks down to ~3/4 of its width on narrow windows instead of overlapping neighbours
-        e.setMinimumWidth(int(width * 0.74))
-        e.setMaximumWidth(width)
-    if password:
-        e.setEchoMode(QLineEdit.EchoMode.Password)
-    return e
+class _BookmarkKey(QObject):
+    """Ctrl+B opens the bookmarks of the pane in use from anywhere in the window (the pane
+    with the focus, else the one used last, else the server's), not only while a pane has
+    the focus. Inside the terminal Ctrl+B stays the shell's (cursor back / tmux)."""
 
+    def __init__(self, window: "MainWindow"):
+        super().__init__(window)
+        self.window = window
+        self._last_pane = None
+        app = QApplication.instance()
+        app.installEventFilter(self)
+        app.focusChanged.connect(self._on_focus)
 
-def _port(value: int = 22) -> PortEdit:
-    return PortEdit(value)
+    @staticmethod
+    def _pane_of(w):
+        from nodehop.ui.file_table import BrowserPane
+        while w is not None and not isinstance(w, BrowserPane):
+            w = w.parentWidget()
+        return w
+
+    @staticmethod
+    def _in_terminal(w) -> bool:
+        from nodehop.ui.embedded_terminal import EmbeddedTerminalWidget
+        while w is not None:
+            if isinstance(w, EmbeddedTerminalWidget):
+                return True
+            w = w.parentWidget()
+        return False
+
+    def _on_focus(self, _old, new):
+        pane = self._pane_of(new)
+        if pane is not None:
+            self._last_pane = pane
+
+    def eventFilter(self, obj, event):
+        if (event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_B
+                and event.modifiers() == Qt.KeyboardModifier.ControlModifier
+                and isinstance(obj, QWidget) and obj.window() is self.window
+                and not self._in_terminal(obj)):
+            self.show_menu(obj)
+            return True
+        return False
+
+    def show_menu(self, focus=None):
+        s = self.window.session
+        panes = (s.left_pane, s.remote_pane)
+        pane = self._pane_of(focus)
+        if pane not in panes:
+            pane = self._last_pane if self._last_pane in panes else None
+        if pane is None:
+            pane = s.remote_pane if s.conn.is_connected else s.left_pane
+        pane.show_bookmarks_menu()
 
 
 BRAND_LOGO_SIZE = 40  # header logo, px
@@ -59,7 +95,7 @@ def _swatch_icon(color: str, size: int = 16) -> QIcon:
 class MainWindow(QMainWindow):
     """
     Main NodeHop window:
-    - Header with quick connect (optional jump host) and shortcuts to Sites / HPC tools / theme
+    - Header with shortcuts to the Site Manager / HPC tools / notifications / theme
     - Local file card plus one remote tab per connection (several servers at once)
     - Each tab has its own transfer queue, activity log, SSH terminal and SLURM jobs
     - Connection watchdog with automatic reconnect, per tab
@@ -79,6 +115,7 @@ class MainWindow(QMainWindow):
         self._init_central_ui()
         self._init_statusbar()
         self._connect_signals()
+        self._bookmark_key = _BookmarkKey(self)
         self._prepare_gl_surface()
         self.toasts = ToastManager(self)
         self.toasts.history_changed.connect(self._update_bell)
@@ -375,10 +412,6 @@ class MainWindow(QMainWindow):
         term_colors_menu.aboutToShow.connect(lambda m=term_colors_menu: fill_scheme_menu(m))
 
         tools_menu = menubar.addMenu("&Tools")
-        act_diff = QAction("Directory Comparison && Sync…", self)
-        act_diff.setShortcut(QKeySequence("Ctrl+D"))
-        act_diff.triggered.connect(self.open_diff_dialog)
-        tools_menu.addAction(act_diff)
         act_hpc = QAction("HPC && SLURM console…", self)
         act_hpc.setShortcut(QKeySequence("Ctrl+T"))
         act_hpc.triggered.connect(self.open_hpc_dialog)
@@ -451,34 +484,7 @@ class MainWindow(QMainWindow):
         row.addWidget(self.btn_site_manager)
         row.addSpacing(12)
 
-        # Quick connect
-        self.qc_host = _field("Host (e.g. login.uhem.itu.edu.tr)")
-        self.qc_host.setMinimumWidth(130)
-        self.qc_user = _field("Username", 130)
-        self.qc_pass = _field("Password", 130, password=True)
-        self.qc_port = _port()
-        for w in (self.qc_host, self.qc_user, self.qc_pass):
-            w.returnPressed.connect(self._on_quick_connect_clicked)
-        row.addWidget(self.qc_host, 1)
-        row.addWidget(self.qc_user)
-        row.addWidget(self.qc_pass)
-        row.addWidget(self.qc_port)
-
-        self.btn_toggle_jump = QPushButton("Jump host")
-        self.btn_toggle_jump.setObjectName("ghostBtn")
-        self.btn_toggle_jump.setProperty("iconName", "route")
-        self.btn_toggle_jump.setCheckable(True)
-        self.btn_toggle_jump.setToolTip("Connect through an intermediate host (ProxyJump / bastion)")
-        self.btn_toggle_jump.toggled.connect(self._toggle_quick_jump_bar)
-        row.addWidget(self.btn_toggle_jump)
-
-        self.btn_quick_connect = QPushButton("Connect")
-        self.btn_quick_connect.setObjectName("primaryBtn")
-        self.btn_quick_connect.setProperty("iconName", "zap")
-        self.btn_quick_connect.setProperty("iconColor", "accent_text")
-        self.btn_quick_connect.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_quick_connect.clicked.connect(self._on_quick_connect_clicked)
-        row.addWidget(self.btn_quick_connect)
+        row.addStretch()
 
         self.btn_quick_disconnect = QPushButton("Disconnect")
         self.btn_quick_disconnect.setObjectName("dangerBtn")
@@ -488,9 +494,7 @@ class MainWindow(QMainWindow):
         self.btn_quick_disconnect.setVisible(False)
         row.addWidget(self.btn_quick_disconnect)
 
-        # Buttons keep their full text; the host field gives up space instead
-        for b in (self.brand_box, self.btn_site_manager, self.btn_toggle_jump,
-                  self.btn_quick_connect, self.btn_quick_disconnect):
+        for b in (self.brand_box, self.btn_site_manager, self.btn_quick_disconnect):
             b.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
 
         sep = QFrame()
@@ -501,8 +505,6 @@ class MainWindow(QMainWindow):
         row.addWidget(sep)
         row.addSpacing(4)
 
-        self.btn_diff = make_icon_button("columns", "Directory Comparison & Sync (Ctrl+D)", self.open_diff_dialog)
-        row.addWidget(self.btn_diff)
         self.btn_hpc = make_icon_button("cpu", "HPC & SLURM console (Ctrl+T)", self.open_hpc_dialog)
         row.addWidget(self.btn_hpc)
         self.btn_notifications = make_icon_button("bell", "Notification history", self.show_notification_history)
@@ -511,30 +513,6 @@ class MainWindow(QMainWindow):
         self.btn_theme = make_icon_button("moon", "Toggle light / dark theme", self._toggle_theme)
         row.addWidget(self.btn_theme)
         outer.addLayout(row)
-
-        # Jump host row
-        self.jump_bar_widget = QWidget()
-        jr = QHBoxLayout(self.jump_bar_widget)
-        jr.setContentsMargins(0, 0, 0, 0)
-        jr.setSpacing(8)
-        lbl = QLabel("Via jump host")
-        lbl.setObjectName("fieldLabel")
-        self.jump_icon = QLabel()
-        jr.addSpacing(162)
-        jr.addWidget(self.jump_icon)
-        jr.addWidget(lbl)
-        self.qc_jump_host = _field("Jump host (lab PC / Tailscale 100.x.x.x)")
-        self.qc_jump_host.setMinimumWidth(200)
-        self.qc_jump_user = _field("Jump user", 130)
-        self.qc_jump_pass = _field("Jump password", 130, password=True)
-        self.qc_jump_port = _port()
-        jr.addWidget(self.qc_jump_host, 1)
-        jr.addWidget(self.qc_jump_user)
-        jr.addWidget(self.qc_jump_pass)
-        jr.addWidget(self.qc_jump_port)
-        jr.addStretch()
-        self.jump_bar_widget.setVisible(False)
-        outer.addWidget(self.jump_bar_widget)
 
         # Put the header above the central area (below the menu bar)
         self._header_holder = self.header
@@ -661,7 +639,6 @@ class MainWindow(QMainWindow):
         retint_buttons(self.header)
         if hasattr(self, "toasts"):
             self._update_bell()
-        self.jump_icon.setPixmap(icons.pixmap("route", pal["text_muted"], 16))
         sep = self.header.findChild(QFrame, "vsep")
         if sep:
             sep.setStyleSheet(f"background-color: {pal['border']};")
@@ -798,11 +775,6 @@ class MainWindow(QMainWindow):
         s.transfer_widget.log_message("INFO", message)
 
     # ================================================================== view helpers
-    def _toggle_quick_jump_bar(self, checked: bool):
-        self.jump_bar_widget.setVisible(checked)
-        if checked:
-            self.qc_jump_host.setFocus()
-
     def _toggle_auto_refresh(self, checked: bool):
         for s in self.sessions:
             s.local_pane.set_auto_refresh(checked)
@@ -873,25 +845,6 @@ class MainWindow(QMainWindow):
         dlg = HpcToolsDialog(self.conn, self)
         dlg.exec()
 
-    def open_diff_dialog(self):
-        if self.session.uses_host:
-            QMessageBox.information(self, "Directory Comparison & Sync",
-                                    "Directory comparison works between this computer and a server. Switch the "
-                                    "left side back to this computer to use it.")
-            return
-        if not self.conn.is_connected:
-            QMessageBox.information(self, "Directory Comparison & Sync", "Please connect to a remote server/cluster first.")
-            return
-        from nodehop.ui.diff_sync_dialog import DirectoryDiffDialog
-        dlg = DirectoryDiffDialog(
-            local_dir=self.local_pane.current_path,
-            remote_dir=self.remote_pane.current_path,
-            sftp_conn=self.conn,
-            transfer_worker=self.transfer_worker,
-            parent=self
-        )
-        dlg.exec()
-
     def check_remote_quota(self, show_dialog: bool = False, s: Optional[Session] = None):
         s = s or self.session
         conn = s.conn
@@ -947,34 +900,6 @@ class MainWindow(QMainWindow):
         run_async(work, on_result=done, owner=self)
 
     # ================================================================== connection
-    def _on_quick_connect_clicked(self):
-        host = self.qc_host.text().strip()
-        user = self.qc_user.text().strip()
-        if not host or not user:
-            self._show_status_message("Enter at least a host and a username to connect.")
-            (self.qc_host if not host else self.qc_user).setFocus()
-            return
-        use_jump = self.btn_toggle_jump.isChecked()
-        if use_jump and (not self.qc_jump_host.text().strip() or not self.qc_jump_user.text().strip()):
-            self._show_status_message("Jump host is enabled: enter the jump host and its username.")
-            self.qc_jump_host.setFocus()
-            return
-        site_config = {
-            "name": f"{user}@{host}",
-            "host": host,
-            "port": self.qc_port.value(),
-            "username": user,
-            "auth_type": "password",
-            "password": self.qc_pass.text(),
-            "use_jump": use_jump,
-            "jump_host": self.qc_jump_host.text().strip() if use_jump else "",
-            "jump_port": self.qc_jump_port.value() if use_jump else 22,
-            "jump_user": self.qc_jump_user.text().strip() if use_jump else "",
-            "jump_auth_type": "password",
-            "jump_password": self.qc_jump_pass.text() if use_jump else "",
-        }
-        self.connect_to_site(site_config)
-
     def connect_to_site(self, site_config: Dict[str, Any], auto: bool = False, session: Optional[Session] = None,
                         notify_errors: bool = True):
         """Connect in ``session`` (reconnects) or, for a new connection, in the current tab if it is
@@ -1146,33 +1071,12 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         act_sm = menu.addAction(icons.icon("server", theme.current()["text_muted"]), "Choose in Site Manager…")
         act_sm.triggered.connect(lambda _=False, s=s: self._pick_host_in_site_manager(s))
-        act_qc = menu.addAction(icons.icon("zap", theme.current()["text_muted"]), "Use the quick connect fields")
-        act_qc.setToolTip("Connect the left side to the host / username / password typed in the bar above")
-        act_qc.triggered.connect(lambda _=False, s=s: self._connect_host_from_quick_fields(s))
         menu.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
 
     def _pick_host_in_site_manager(self, s: Session):
         dlg = SiteManagerDialog(self.cfg, self)
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.connect_requested and dlg.target_site_to_connect:
             self.connect_host(dlg.target_site_to_connect, s)
-
-    def _connect_host_from_quick_fields(self, s: Session):
-        host, user = self.qc_host.text().strip(), self.qc_user.text().strip()
-        if not host or not user:
-            self._show_status_message("Type the other computer's host and username in the bar above first.", s)
-            (self.qc_host if not host else self.qc_user).setFocus()
-            return
-        use_jump = self.btn_toggle_jump.isChecked() and bool(self.qc_jump_host.text().strip())
-        self.connect_host({
-            "name": f"{user}@{host}", "host": host, "port": self.qc_port.value(), "username": user,
-            "auth_type": "password", "password": self.qc_pass.text(),
-            "use_jump": use_jump,
-            "jump_host": self.qc_jump_host.text().strip() if use_jump else "",
-            "jump_port": self.qc_jump_port.value() if use_jump else 22,
-            "jump_user": self.qc_jump_user.text().strip() if use_jump else "",
-            "jump_auth_type": "password",
-            "jump_password": self.qc_jump_pass.text() if use_jump else "",
-        }, s)
 
     def connect_host(self, site_config: Dict[str, Any], s: Session, auto: bool = False):
         """Show ``site_config``'s computer on the left side of tab ``s`` instead of this computer."""
