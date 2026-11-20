@@ -29,7 +29,7 @@ from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel,
     QStackedWidget, QTextEdit, QMessageBox, QApplication, QMenu
 )
-from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal, QObject, pyqtSlot, QUrl, QUrlQuery
+from PyQt6.QtCore import Qt, QEvent, QThread, QTimer, pyqtSignal, QObject, pyqtSlot, QUrl, QUrlQuery
 from PyQt6.QtGui import QActionGroup, QColor, QFontDatabase, QIcon, QPixmap
 
 try:
@@ -203,6 +203,46 @@ class TerminalReaderThread(QThread):
 
     def stop(self):
         self.is_running = False
+
+
+class _TerminalKeyGuard(QObject):
+    """
+    Ctrl+<letter> belongs to the shell while the terminal has the focus, as in a desktop
+    terminal (Ctrl+W deletes a word, Ctrl+L clears, Ctrl+D ends input, Ctrl+R searches...),
+    instead of firing the window's shortcuts with the same keys (close tab, ...). Shortcuts
+    with Shift / Alt still work, and Ctrl+G ("jump to the terminal's folder") is kept for the
+    window since it is meant to be pressed from the terminal.
+    """
+    KEEP_FOR_WINDOW = {Qt.Key.Key_G}
+    _instance = None
+
+    @classmethod
+    def install(cls):
+        app = QApplication.instance()
+        if cls._instance is None and app is not None:
+            cls._instance = cls(app)
+            app.installEventFilter(cls._instance)
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.ShortcutOverride and isinstance(obj, QWidget):
+            if (event.modifiers() == Qt.KeyboardModifier.ControlModifier
+                    and Qt.Key.Key_A.value <= event.key() <= Qt.Key.Key_Z.value
+                    and event.key() not in {k.value for k in self.KEEP_FOR_WINDOW}
+                    and self._in_terminal_view(obj)):
+                event.accept()  # the key goes to the terminal, not to a shortcut
+                return True
+        return False
+
+    @staticmethod
+    def _in_terminal_view(w) -> bool:
+        view = None
+        while w is not None:
+            if WEBENGINE_AVAILABLE and isinstance(w, QWebEngineView):
+                view = w
+            elif isinstance(w, EmbeddedTerminalWidget):
+                return view is not None and view is w.web_view
+            w = w.parentWidget()
+        return False
 
 
 class PyBridge(QObject):
@@ -496,6 +536,7 @@ class EmbeddedTerminalWidget(QWidget):
         mode = _term_scheme()
         bg = _term_colors()[0]
         self.web_view = QWebEngineView()
+        _TerminalKeyGuard.install()  # Ctrl+W, Ctrl+L, ... go to the shell, not to the window
         self.web_view.setStyleSheet(f"background-color: {bg};")
         self.web_view.page().setBackgroundColor(QColor(bg))  # no flash of another colour
         self.bridge = PyBridge(self)
