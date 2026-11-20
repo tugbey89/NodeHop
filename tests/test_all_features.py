@@ -77,6 +77,20 @@ class TestNodeHopComprehensive(unittest.TestCase):
         bms_after = cfg.get_bookmarks("local")
         self.assertFalse(any(b["path"] == "/tmp/test_folder_1" for b in bms_after))
 
+    def test_remote_bookmarks_per_server(self):
+        cfg = ConfigManager()
+        cfg.settings["remote_bookmarks"] = [{"name": "old", "path": "/scratch/old"}]  # from before
+        cfg.add_bookmark("remote", "/home/a/run", "A run", site="a@cluster-a")
+        self.assertEqual([b["path"] for b in cfg.get_bookmarks("remote", "a@cluster-a")], ["/home/a/run"])
+        self.assertEqual(cfg.get_bookmarks("remote", "b@cluster-b"), [])  # not on the other server
+        # earlier bookmarks show on every server until bookmarked again on one of them
+        self.assertEqual(cfg.get_shared_remote_bookmarks("b@cluster-b")[0]["path"], "/scratch/old")
+        cfg.add_bookmark("remote", "/scratch/old", "old", site="b@cluster-b")
+        self.assertEqual(cfg.get_shared_remote_bookmarks("a@cluster-a"), [])
+        self.assertEqual([b["path"] for b in cfg.get_bookmarks("remote", "b@cluster-b")], ["/scratch/old"])
+        cfg.remove_bookmark("remote", "/home/a/run", site="a@cluster-a")
+        self.assertEqual(cfg.get_bookmarks("remote", "a@cluster-a"), [])
+
     # -------------------------------------------------------------------------
     # 2. Syntax Highlighter & In-Place Editor
     # -------------------------------------------------------------------------

@@ -765,25 +765,40 @@ class BrowserPane(QFrame):
                 table.set_row_hidden_fast(r, False)
         self._update_footer()
 
+    def bookmark_site(self) -> str:
+        """Whose bookmarks this pane shows: "" = this computer's (see RemotePane)."""
+        return ""
+
     def show_bookmarks_menu(self):
+        from nodehop.config import ConfigManager
+        cfg = ConfigManager.shared()
+        kind, site = self.bookmark_kind, self.bookmark_site()
+        bookmarks = cfg.get_bookmarks(kind, site)
+        shared = cfg.get_shared_remote_bookmarks(site) if kind == "remote" else []
+        muted = theme.current()["text_muted"]
+
         menu = QMenu(self)
         act_add = menu.addAction(icons.icon("bookmark", theme.current()["accent"]), "⭐ Bookmark current folder")
         act_add.triggered.connect(self._add_current_bookmark)
         menu.addSeparator()
 
-        from nodehop.config import ConfigManager
-        cfg = ConfigManager.shared()
-        bookmarks = cfg.get_bookmarks(self.bookmark_kind)
-        if bookmarks:
-            for b in bookmarks:
-                name = b.get("name", b.get("path"))
+        def add_items(items):
+            for b in items:
                 path = b.get("path", "")
-                act = menu.addAction(icons.icon("folder", theme.current()["text_muted"]), name)
+                act = menu.addAction(icons.icon("folder", muted), b.get("name", path))
                 act.setToolTip(path)
                 act.triggered.connect(lambda _, p=path: self.navigate_to(p))
+
+        if site and bookmarks:
+            menu.addSection(site)
+        add_items(bookmarks)
+        if shared:
+            menu.addSection("All servers (saved earlier)")
+            add_items(shared)
+        if bookmarks or shared:
             menu.addSeparator()
-            remove_menu = menu.addMenu(icons.icon("trash", theme.current()["text_muted"]), "Remove bookmark")
-            for b in bookmarks:
+            remove_menu = menu.addMenu(icons.icon("trash", muted), "Remove bookmark")
+            for b in bookmarks + shared:
                 path = b.get("path", "")
                 act = remove_menu.addAction(b.get("name", path))
                 act.setToolTip(path)
@@ -804,25 +819,27 @@ class BrowserPane(QFrame):
         name, ok = QInputDialog.getText(self, "Add Bookmark", "Bookmark Name:", text=default_name)
         if ok and name.strip():
             from nodehop.config import ConfigManager
-            cfg = ConfigManager.shared()
-            cfg.add_bookmark(self.bookmark_kind, self.current_path, name.strip())
+            ConfigManager.shared().add_bookmark(self.bookmark_kind, self.current_path, name.strip(),
+                                                site=self.bookmark_site())
             self.status_message_requested.emit(f"Bookmarked: {name.strip()} ({self.current_path})")
 
     def _remove_bookmark(self, path: str):
         from nodehop.config import ConfigManager
-        ConfigManager.shared().remove_bookmark(self.bookmark_kind, path)
+        ConfigManager.shared().remove_bookmark(self.bookmark_kind, path, site=self.bookmark_site())
         self.status_message_requested.emit(f"Bookmark removed: {path}")
 
     def _clear_all_bookmarks(self):
         from PyQt6.QtWidgets import QMessageBox
-        if QMessageBox.question(self, "Bookmarks", "Remove all bookmarks of this pane?",
+        site = self.bookmark_site()
+        text = f"Remove all bookmarks of {site}?" if site else "Remove all bookmarks of this pane?"
+        if self.bookmark_kind == "remote" and site:
+            text += "\n\nBookmarks saved earlier for all servers are removed too."
+        if QMessageBox.question(self, "Bookmarks", text,
                                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                 QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return
         from nodehop.config import ConfigManager
-        cfg = ConfigManager.shared()
-        cfg.settings[f"{self.bookmark_kind}_bookmarks"] = []
-        cfg.save_settings()
+        ConfigManager.shared().clear_bookmarks(self.bookmark_kind, site)
         self.status_message_requested.emit("Bookmarks cleared.")
 
     def _on_space_pressed(self):

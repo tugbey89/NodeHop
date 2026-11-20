@@ -404,32 +404,58 @@ class ConfigManager:
         self.settings["recent_sites"] = recent[:10]
         self.save_settings()
 
-    def get_bookmarks(self, kind: str = "local") -> List[Dict[str, str]]:
-        key = f"{kind}_bookmarks"
-        bookmarks = self.settings.get(key, [])
+    # Local bookmarks are one list; remote ones are kept per server ("user@host[:port]"), since a
+    # path on one server rarely exists on another. Remote bookmarks saved before that (one list
+    # for all servers) stay in "remote_bookmarks" and are shown on every server until they are
+    # bookmarked again on one of them (that moves them there) or removed.
+    def _bookmark_store(self, kind: str, site: str = ""):
+        if kind == "remote" and site:
+            by_site = self.settings.get("remote_bookmarks_by_site")
+            if not isinstance(by_site, dict):
+                by_site = self.settings["remote_bookmarks_by_site"] = {}
+            return by_site, site
+        return self.settings, f"{kind}_bookmarks"
+
+    def get_bookmarks(self, kind: str = "local", site: str = "") -> List[Dict[str, str]]:
+        store, key = self._bookmark_store(kind, site)
+        bookmarks = store.get(key, [])
         if not isinstance(bookmarks, list):
             bookmarks = []
         return bookmarks
 
-    def add_bookmark(self, kind: str, path: str, name: str = ""):
-        key = f"{kind}_bookmarks"
-        bookmarks = self.get_bookmarks(kind)
+    def get_shared_remote_bookmarks(self, site: str) -> List[Dict[str, str]]:
+        """Remote bookmarks from before they were kept per server (shown on every server)."""
+        return self.get_bookmarks("remote") if site else []
+
+    def _drop_bookmark(self, kind: str, site: str, path: str):
+        store, key = self._bookmark_store(kind, site)
+        store[key] = [b for b in self.get_bookmarks(kind, site) if b.get("path") != path]
+
+    def add_bookmark(self, kind: str, path: str, name: str = "", site: str = ""):
+        store, key = self._bookmark_store(kind, site)
+        bookmarks = self.get_bookmarks(kind, site)
         label = name.strip() or os.path.basename(path.rstrip(os.sep + "/")) or path
-        # Check if already present
         for b in bookmarks:
             if b.get("path") == path:
                 b["name"] = label
-                self.settings[key] = bookmarks
-                self.save_settings()
-                return
-        bookmarks.append({"name": label, "path": path})
-        self.settings[key] = bookmarks
+                break
+        else:
+            bookmarks.append({"name": label, "path": path})
+        store[key] = bookmarks
+        if kind == "remote" and site:
+            self._drop_bookmark("remote", "", path)  # now kept for this server only
         self.save_settings()
 
-    def remove_bookmark(self, kind: str, path: str):
-        key = f"{kind}_bookmarks"
-        bookmarks = self.get_bookmarks(kind)
-        new_bookmarks = [b for b in bookmarks if b.get("path") != path]
-        self.settings[key] = new_bookmarks
+    def remove_bookmark(self, kind: str, path: str, site: str = ""):
+        self._drop_bookmark(kind, site, path)
+        if kind == "remote" and site:
+            self._drop_bookmark("remote", "", path)
+        self.save_settings()
+
+    def clear_bookmarks(self, kind: str, site: str = ""):
+        store, key = self._bookmark_store(kind, site)
+        store[key] = []
+        if kind == "remote" and site:
+            self.settings["remote_bookmarks"] = []
         self.save_settings()
 

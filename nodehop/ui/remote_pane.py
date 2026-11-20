@@ -202,6 +202,17 @@ class RemotePane(BrowserPane):
         self.download_requested.emit(sel, "")
 
     # ----------------------------------------------------------- terminal sync
+    def bookmark_site(self) -> str:
+        """Remote bookmarks are kept per server: "user@host" (":port" when not 22)."""
+        info = getattr(self.conn, "current_site_info", None) or {}
+        host = str(info.get("host") or "").strip()
+        if not host:
+            return ""  # not connected: the bookmarks saved for all servers
+        user = str(info.get("username") or "").strip()
+        port = info.get("port") or 22
+        key = f"{user}@{host}" if user else host
+        return key if str(port) == "22" else f"{key}:{port}"
+
     def sync_with_terminal_path(self):
         """Jumps to the working directory of an SSH shell open on this server; cycles if several."""
         if not self.conn.is_connected:
