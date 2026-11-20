@@ -102,6 +102,8 @@ class HpcToolsDialog(QDialog):
         return super().eventFilter(obj, event)
 
     def _run_custom(self):
+        if self._running:
+            return
         cmd = self.cmd_input.text().strip()
         if cmd:
             if not self._history or self._history[-1] != cmd:
@@ -117,6 +119,7 @@ class HpcToolsDialog(QDialog):
 
     def _set_running(self, running: bool):
         self._running = running
+        self.cmd_input.setEnabled(not running)
         self.btn_run.setEnabled(not running)
         for b in self.quick_buttons:
             b.setEnabled(not running)

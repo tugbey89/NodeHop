@@ -1,4 +1,6 @@
 import os
+import re
+import weakref
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -316,6 +318,8 @@ class MainWindow(QMainWindow):
             return
         s.gen += 1  # ignore a connection attempt that is still running
         s.connecting = False
+        if self._bookmark_key._last_pane in (s.local_pane, s.remote_pane, s.host_pane):
+            self._bookmark_key._last_pane = None
         s.shutdown()
         self.sessions.remove(s)
         if len(self.sessions) == 0:
@@ -568,7 +572,9 @@ class MainWindow(QMainWindow):
         self.lbl_quota = QLabel("")
         self.lbl_quota.setCursor(Qt.CursorShape.PointingHandCursor)
         self.lbl_quota.setToolTip("Click to inspect remote disk quota (refresh)")
-        self.lbl_quota.mousePressEvent = lambda e: self.check_remote_quota(show_dialog=True)
+        self.lbl_quota.mousePressEvent = lambda e: (
+            self.check_remote_quota(show_dialog=True) if e.button() == Qt.MouseButton.LeftButton else None
+        )
         self.statusbar.addPermanentWidget(self.lbl_quota)
 
         ver = QLabel(f"v{APP_VERSION}  ")
@@ -726,11 +732,14 @@ class MainWindow(QMainWindow):
         log_level = {"success": "SUCCESS", "error": "WARNING"}.get(level, "INFO")
         s.transfer_widget.log_message(log_level, f"{title} — {message.replace(chr(10), ' | ')}")
 
-        def show_jobs(s=s):
-            if s.closed or s not in self.sessions:
+        s_ref = weakref.ref(s)
+
+        def show_jobs(s_ref=s_ref):
+            sess = s_ref()
+            if sess is None or sess.closed or sess not in self.sessions:
                 return
-            self.session_tabs.setCurrentWidget(s.workspace)
-            tw = s.transfer_widget
+            self.session_tabs.setCurrentWidget(sess.workspace)
+            tw = sess.transfer_widget
             if tw.slurm_box is not None:
                 tw.slurm_box.show_side(side)
                 tw.tabs.setCurrentWidget(tw.slurm_box)
@@ -819,15 +828,21 @@ class MainWindow(QMainWindow):
     # ================================================================== dialogs
     def open_site_manager(self):
         dlg = SiteManagerDialog(self.cfg, self)
-        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.connect_requested and dlg.target_site_to_connect:
-            self.connect_to_site(dlg.target_site_to_connect)
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted and dlg.connect_requested and dlg.target_site_to_connect:
+                self.connect_to_site(dlg.target_site_to_connect)
+        finally:
+            dlg.deleteLater()
 
     def open_startup_sites(self):
         from nodehop.ui.startup_sites_dialog import StartupSitesDialog
         dlg = StartupSitesDialog(self.cfg, self)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            n = len(dlg.selected_ids())
-            self._show_status_message(f"{n} site(s) will open at startup." if n else "No sites open at startup.")
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                n = len(dlg.selected_ids())
+                self._show_status_message(f"{n} site(s) will open at startup." if n else "No sites open at startup.")
+        finally:
+            dlg.deleteLater()
 
     def _open_startup_sites(self):
         sites = [s for s in self.cfg.sites if s.get("open_at_startup")]
@@ -843,11 +858,15 @@ class MainWindow(QMainWindow):
                                     "Connect to a cluster first to use the SLURM / HPC console.")
             return
         dlg = HpcToolsDialog(self.conn, self)
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def check_remote_quota(self, show_dialog: bool = False, s: Optional[Session] = None):
         s = s or self.session
         conn = s.conn
+        gen = s.gen
 
         def set_quota(text: str):
             s.quota_text = text
@@ -858,13 +877,23 @@ class MainWindow(QMainWindow):
             set_quota("")
             return
 
+        if show_dialog and getattr(self, "_quota_dialog_busy", False):
+            return
+        if show_dialog:
+            self._quota_dialog_busy = True
+
         cmd = "quota -s 2>/dev/null || lfs quota -h -u $USER $HOME 2>/dev/null || df -h \"$HOME\" 2>/dev/null"
+        size_token_re = re.compile(r"^\d+(?:\.\d+)?[kmgtp]?i?b?$", re.IGNORECASE)
 
         def work():
             _code, out, _err = conn.exec_command(cmd, timeout=8)
             return out.strip()
 
         def done(out):
+            if show_dialog:
+                self._quota_dialog_busy = False
+            if s.closed or gen != s.gen or not conn.is_connected:
+                return
             if not out:
                 set_quota("")
                 return
@@ -876,7 +905,7 @@ class MainWindow(QMainWindow):
                 if len(parts) >= 5 and "%" in parts[4]:
                     summary = f"💾 Disk: {parts[2]}/{parts[1]} ({parts[4]})"
                     break
-                elif len(parts) >= 4 and any(u in line.lower() for u in ["g", "m", "t"]):
+                elif len(parts) >= 4 and size_token_re.match(parts[1]):
                     summary = f"💾 Quota: {parts[1]} used"
                     break
             set_quota(f"{summary}  ")
@@ -895,9 +924,16 @@ class MainWindow(QMainWindow):
                 b = QPushButton("Close")
                 b.clicked.connect(dlg.accept)
                 l.addWidget(b, 0, Qt.AlignmentFlag.AlignRight)
-                dlg.exec()
+                try:
+                    dlg.exec()
+                finally:
+                    dlg.deleteLater()
 
-        run_async(work, on_result=done, owner=self)
+        def failed(_msg):
+            if show_dialog:
+                self._quota_dialog_busy = False
+
+        run_async(work, on_result=done, on_error=failed, owner=self)
 
     # ================================================================== connection
     def connect_to_site(self, site_config: Dict[str, Any], auto: bool = False, session: Optional[Session] = None,
@@ -1004,10 +1040,9 @@ class MainWindow(QMainWindow):
             # Cancel the pending attempt: ignore its result when it arrives
             s.gen += 1
             s.connecting = False
+            s.user_disconnected = True
             s.site = None
-            s.remote_pane.set_connected_state(False)
-            s.transfer_widget.set_connected_state(False)
-            self._set_status("idle", "Not connected", "Connection attempt cancelled", s)
+            self._apply_disconnected_ui("Not connected", "Connection attempt cancelled", s=s)
             s.transfer_widget.log_message("WARNING", "Connection attempt cancelled.")
             return
         if not s.conn.is_connected:
@@ -1047,6 +1082,8 @@ class MainWindow(QMainWindow):
                 s.transfer_widget.log_message("ERROR", "Connection lost and automatic reconnect failed.")
                 site = s.site
                 s.site = None
+                # Cancel queued transfers so a future connection in this tab never runs them against another server
+                s.worker.cancel_all()
                 self._apply_disconnected_ui("Disconnected", f"Lost connection to {site.get('host')}", "error", s=s)
                 continue
             s.transfer_widget.log_message(
@@ -1075,8 +1112,19 @@ class MainWindow(QMainWindow):
 
     def _pick_host_in_site_manager(self, s: Session):
         dlg = SiteManagerDialog(self.cfg, self)
-        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.connect_requested and dlg.target_site_to_connect:
-            self.connect_host(dlg.target_site_to_connect, s)
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted and dlg.connect_requested and dlg.target_site_to_connect:
+                self.connect_host(dlg.target_site_to_connect, s)
+        finally:
+            dlg.deleteLater()
+
+    @staticmethod
+    def _cancel_relay_tasks(s: Session):
+        with s.worker._lock:
+            relay_ids = [t.id for t in s.worker.tasks.values()
+                         if t.type in ("push", "pull") and t.status in ("Queued", "Running")]
+        for tid in relay_ids:
+            s.worker.cancel_task(tid)
 
     def connect_host(self, site_config: Dict[str, Any], s: Session, auto: bool = False):
         """Show ``site_config``'s computer on the left side of tab ``s`` instead of this computer."""
@@ -1091,6 +1139,7 @@ class MainWindow(QMainWindow):
                     "Transfers are still running or queued in this tab. Switch the left side anyway?",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
                 return
+            self._cancel_relay_tasks(s)
             s.host_conn.close_async()
         s.host_connecting = True
         s.host_gen += 1
@@ -1191,6 +1240,7 @@ class MainWindow(QMainWindow):
         if s.host_reconnect_attempts > 3:
             name = s.host_site.get("name") or s.host_site.get("host")
             s.transfer_widget.log_message("ERROR", f"Lost the connection to {name} (left side).")
+            self._cancel_relay_tasks(s)
             s.host_site = None
             s.host_pane.set_connected_state(False)
             s.host_pane.show_empty(f"Lost the connection to {name}\n\n"
@@ -1258,7 +1308,10 @@ class MainWindow(QMainWindow):
         s.transfer_widget.tabs.setCurrentIndex(0)
 
     def _on_transfer_task_completed(self, task_id: str, s: Session):
-        task = s.worker.tasks.get(task_id)
+        if s.closed:
+            return
+        with s.worker._lock:
+            task = s.worker.tasks.get(task_id)
         if not task:
             return
         if task.type in ("upload", "push"):

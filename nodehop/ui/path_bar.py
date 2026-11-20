@@ -173,6 +173,17 @@ class PathBar(QStackedWidget):
         return super().eventFilter(obj, event)
 
     # ----------------------------------------------------------- drag / wheel scrolling
+    def _end_drag(self):
+        was_dragging = self._dragging
+        self._press_x = None
+        self._dragging = False
+        if was_dragging:
+            QApplication.restoreOverrideCursor()
+
+    def hideEvent(self, event):
+        self._end_drag()
+        super().hideEvent(event)
+
     def _on_mouse(self, obj, event) -> bool:
         """Drag anywhere on the crumbs to slide a long path; a click without a drag
         still opens a folder (crumb) or the text field (empty space)."""
@@ -182,12 +193,14 @@ class PathBar(QStackedWidget):
         if et == QEvent.Type.MouseButtonPress:
             if event.button() != Qt.MouseButton.LeftButton:
                 return False
+            self._end_drag()
             self._press_x = event.globalPosition().x()
             self._press_scroll = bar.value()
-            self._dragging = False
             return not is_crumb  # crumbs take their own press; empty space waits for release
         if et == QEvent.Type.MouseMove:
             if self._press_x is None or not (event.buttons() & Qt.MouseButton.LeftButton):
+                if self._dragging:
+                    self._end_drag()
                 return False
             dx = event.globalPosition().x() - self._press_x
             if not self._dragging:
@@ -204,10 +217,8 @@ class PathBar(QStackedWidget):
         if event.button() != Qt.MouseButton.LeftButton or self._press_x is None:
             return False
         dragged = self._dragging
-        self._press_x = None
-        self._dragging = False
+        self._end_drag()
         if dragged:
-            QApplication.restoreOverrideCursor()
             if is_crumb:
                 obj.setDown(False)
                 return False  # let the button finish its release (it will not click)
@@ -302,6 +313,8 @@ class PathBar(QStackedWidget):
     def _rebuild(self, path: str):
         if path == self._shown_path:
             return
+        # Restoring cursor before deleting dragged _CrumbButton avoids a stuck ClosedHandCursor
+        self._end_drag()
         self._shown_path = path
         while self.crumb_layout.count():
             item = self.crumb_layout.takeAt(0)

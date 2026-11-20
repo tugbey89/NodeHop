@@ -1,3 +1,4 @@
+import html
 import os
 from typing import Dict, Any, List
 
@@ -39,8 +40,8 @@ class DirectoryDiffDialog(QDialog):
 
         # Header paths
         path_box = QVBoxLayout()
-        self.lbl_local = QLabel(f"💻 <b>Local:</b> <code>{self.local_dir}</code>")
-        self.lbl_remote = QLabel(f"🌐 <b>Remote:</b> <code>{self.remote_dir}</code>")
+        self.lbl_local = QLabel(f"💻 <b>Local:</b> <code>{html.escape(self.local_dir)}</code>")
+        self.lbl_remote = QLabel(f"🌐 <b>Remote:</b> <code>{html.escape(self.remote_dir)}</code>")
         path_box.addWidget(self.lbl_local)
         path_box.addWidget(self.lbl_remote)
         layout.addLayout(path_box)
@@ -86,6 +87,8 @@ class DirectoryDiffDialog(QDialog):
         for col in [0, 2, 3, 4, 5]:
             self.table.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.itemChanged.connect(self._on_item_changed)
         layout.addWidget(self.table)
 
         # Bottom Bar
@@ -175,22 +178,30 @@ class DirectoryDiffDialog(QDialog):
             else:
                 # Both exist: compare size and mtime
                 size_diff = loc["size"] != rem["size"]
-                time_diff = abs(loc["mtime"] - rem["mtime"]) > 2 # tolerance 2s
+                loc_m = loc.get("mtime") or 0
+                rem_m = rem.get("mtime") or 0
+                time_diff = abs(loc_m - rem_m) > 2  # tolerance 2s
 
                 if not size_diff and not time_diff:
                     status = "Identical"
                     action = "none"
                     color = "#6c757d"
                     count_identical += 1
-                elif loc["mtime"] > rem["mtime"]:
+                elif not time_diff and size_diff:
+                    status = "Size Differs (same time)"
+                    action = "upload" if loc_m >= rem_m else "download"
+                    color = "#fd7e14"
+                    count_uploads += 1 if action == "upload" else 0
+                    count_downloads += 1 if action == "download" else 0
+                elif loc_m > rem_m:
                     status = "Local Newer / Different"
                     action = "upload"
-                    color = "#fd7e14" # Orange
+                    color = "#fd7e14"  # Orange
                     count_uploads += 1
                 else:
                     status = "Remote Newer / Different"
                     action = "download"
-                    color = "#007bff" # Blue
+                    color = "#007bff"  # Blue
                     count_downloads += 1
 
             entry = {
@@ -199,7 +210,8 @@ class DirectoryDiffDialog(QDialog):
                 "action": action,
                 "color": color,
                 "local": loc,
-                "remote": rem
+                "remote": rem,
+                "checked": action != "none",
             }
             self.diff_entries.append(entry)
 
@@ -209,46 +221,57 @@ class DirectoryDiffDialog(QDialog):
             f"⬆ {count_uploads} to upload, ⬇ {count_downloads} to download, ✔ {count_identical} identical."
         )
 
+    def _on_item_changed(self, item: QTableWidgetItem):
+        if item.column() == 0:
+            idx = item.data(Qt.ItemDataRole.UserRole + 1)
+            if isinstance(idx, int) and 0 <= idx < len(self.diff_entries):
+                self.diff_entries[idx]["checked"] = (item.checkState() == Qt.CheckState.Checked)
+
     def _apply_filter(self):
         show_diff_only = self.chk_diff_only.isChecked()
-        self.table.setRowCount(0)
+        visible = [(i, e) for i, e in enumerate(self.diff_entries)
+                   if not (show_diff_only and e["status"] == "Identical")]
+        self.table.blockSignals(True)
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.setRowCount(len(visible))
+            for row, (entry_idx, entry) in enumerate(visible):
+                # Checkbox (preserve user's previous check state across filter toggles)
+                chk_item = QTableWidgetItem()
+                chk_item.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+                chk_item.setCheckState(
+                    Qt.CheckState.Checked if entry.get("checked", entry["action"] != "none")
+                    else Qt.CheckState.Unchecked
+                )
+                chk_item.setData(Qt.ItemDataRole.UserRole, entry)
+                chk_item.setData(Qt.ItemDataRole.UserRole + 1, entry_idx)
 
-        for entry in self.diff_entries:
-            if show_diff_only and entry["status"] == "Identical":
-                continue
+                name_item = QTableWidgetItem(entry["name"])
 
-            row = self.table.rowCount()
-            self.table.insertRow(row)
+                action_str = "⬆ Upload to Remote" if entry["action"] == "upload" else ("⬇ Download to Local" if entry["action"] == "download" else "— None")
+                action_item = QTableWidgetItem(action_str)
+                action_item.setForeground(QColor(entry["color"]))
 
-            # Checkbox
-            chk_item = QTableWidgetItem()
-            chk_item.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
-            chk_item.setCheckState(Qt.CheckState.Checked if entry["action"] != "none" else Qt.CheckState.Unchecked)
-            chk_item.setData(Qt.ItemDataRole.UserRole, entry)
+                loc = entry["local"]
+                loc_str = f"{format_size(loc['size'])} ({format_time(loc['mtime'])})" if loc else "Missing"
+                loc_item = QTableWidgetItem(loc_str)
 
-            name_item = QTableWidgetItem(entry["name"])
+                rem = entry["remote"]
+                rem_str = f"{format_size(rem['size'])} ({format_time(rem['mtime'])})" if rem else "Missing"
+                rem_item = QTableWidgetItem(rem_str)
 
-            action_str = "⬆ Upload to Remote" if entry["action"] == "upload" else ("⬇ Download to Local" if entry["action"] == "download" else "— None")
-            action_item = QTableWidgetItem(action_str)
-            action_item.setForeground(QColor(entry["color"]))
+                status_item = QTableWidgetItem(entry["status"])
+                status_item.setForeground(QColor(entry["color"]))
 
-            loc = entry["local"]
-            loc_str = f"{format_size(loc['size'])} ({format_time(loc['mtime'])})" if loc else "Missing"
-            loc_item = QTableWidgetItem(loc_str)
-
-            rem = entry["remote"]
-            rem_str = f"{format_size(rem['size'])} ({format_time(rem['mtime'])})" if rem else "Missing"
-            rem_item = QTableWidgetItem(rem_str)
-
-            status_item = QTableWidgetItem(entry["status"])
-            status_item.setForeground(QColor(entry["color"]))
-
-            self.table.setItem(row, 0, chk_item)
-            self.table.setItem(row, 1, name_item)
-            self.table.setItem(row, 2, action_item)
-            self.table.setItem(row, 3, loc_item)
-            self.table.setItem(row, 4, rem_item)
-            self.table.setItem(row, 5, status_item)
+                self.table.setItem(row, 0, chk_item)
+                self.table.setItem(row, 1, name_item)
+                self.table.setItem(row, 2, action_item)
+                self.table.setItem(row, 3, loc_item)
+                self.table.setItem(row, 4, rem_item)
+                self.table.setItem(row, 5, status_item)
+        finally:
+            self.table.setUpdatesEnabled(True)
+            self.table.blockSignals(False)
 
     def _select_by_action(self, action: str):
         for r in range(self.table.rowCount()):

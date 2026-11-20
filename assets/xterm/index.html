@@ -156,19 +156,39 @@
 
         const fitAddon = new FitAddon.FitAddon();
         term.loadAddon(fitAddon);
-        term.open(document.getElementById('terminal-container'));
+        const containerEl = document.getElementById('terminal-container');
+        term.open(containerEl);
+
+        let resizeTimer = null;
+        let lastCols = 0;
+        let lastRows = 0;
 
         function reportSize() {
             try {
+                if (!containerEl || containerEl.clientWidth <= 0 || containerEl.clientHeight <= 0) {
+                    return;
+                }
                 fitAddon.fit();
-                if (window.pyBridge && window.pyBridge.on_resize) {
+                if (window.pyBridge && window.pyBridge.on_resize && (term.cols !== lastCols || term.rows !== lastRows)) {
+                    lastCols = term.cols;
+                    lastRows = term.rows;
                     window.pyBridge.on_resize(term.cols, term.rows);
                 }
             } catch (e) {}
         }
 
+        function debouncedReportSize() {
+            if (resizeTimer !== null) {
+                clearTimeout(resizeTimer);
+            }
+            resizeTimer = setTimeout(function() {
+                resizeTimer = null;
+                reportSize();
+            }, 80);
+        }
+
         setTimeout(reportSize, 80);
-        window.addEventListener('resize', reportSize);
+        window.addEventListener('resize', debouncedReportSize);
 
         term.onData(function(data) {
             if (window.pyBridge && window.pyBridge.on_input) {
@@ -179,13 +199,13 @@
         // Ubuntu terminal keyboard shortcuts (Ctrl+Shift+C for copy, Ctrl+Shift+V for paste)
         term.attachCustomKeyEventHandler(function(e) {
             if (e.ctrlKey && e.shiftKey && e.code === "KeyC") {
-                if (term.hasSelection()) {
-                    navigator.clipboard.writeText(term.getSelection()).catch(() => {});
-                    return false;
+                if (e.type === "keydown") {
+                    copySelection();
                 }
+                return false;
             }
             if (e.ctrlKey && e.shiftKey && e.code === "KeyV") {
-                if (window.pyBridge && window.pyBridge.paste_clipboard) {
+                if (e.type === "keydown" && window.pyBridge && window.pyBridge.paste_clipboard) {
                     window.pyBridge.paste_clipboard();
                 }
                 return false;
@@ -193,18 +213,32 @@
             return true;
         });
 
-        // Right-click to paste or copy
+        // The clipboard goes through Qt: navigator.clipboard is not allowed on this local page
+        function copySelection() {
+            if (term.hasSelection() && window.pyBridge && window.pyBridge.copy_text) {
+                window.pyBridge.copy_text(term.getSelection());
+            }
+        }
+
+        // Right-click opens NodeHop's Copy / Paste / Select All / Clear menu
         window.addEventListener('contextmenu', function(e) {
             e.preventDefault();
-            if (term.hasSelection()) {
-                navigator.clipboard.writeText(term.getSelection()).catch(() => {});
-            } else if (window.pyBridge && window.pyBridge.paste_clipboard) {
-                window.pyBridge.paste_clipboard();
+            if (window.pyBridge && window.pyBridge.show_context_menu) {
+                window.pyBridge.show_context_menu(Math.round(e.clientX), Math.round(e.clientY),
+                                                  term.hasSelection() ? term.getSelection() : '');
             }
         });
 
+        window.selectAllTerm = function() {
+            term.selectAll();
+        };
+
         window.writeToTerm = function(data) {
             term.write(data);
+        };
+
+        window.pasteToTerm = function(data) {
+            term.paste(data);
         };
 
         window.clearTerm = function() {
@@ -235,6 +269,8 @@
         if (typeof QWebChannel !== "undefined") {
             new QWebChannel(qt.webChannelTransport, function (channel) {
                 window.pyBridge = channel.objects.pyBridge;
+                lastCols = 0;
+                lastRows = 0;
                 reportSize();
             });
         }

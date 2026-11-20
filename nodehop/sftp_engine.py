@@ -282,6 +282,9 @@ class SftpConnection:
                     return False, f"Authentication failed on {target_host}."
 
                 self.sftp = paramiko.SFTPClient.from_transport(self.target_transport)
+                if self.sftp is None:
+                    self.close()
+                    return False, f"Failed to start SFTP subsystem on {target_host}."
 
             else:
                 # Direct Connection
@@ -375,13 +378,13 @@ class SftpConnection:
 
     def _detach(self) -> list:
         """Marks the connection closed and hands back everything that still has to be closed."""
-        self.is_connected = False
         with self._pool_lock:
+            self.is_connected = False
             pool, self._pool = self._pool, []
-        sftp, self.sftp = self.sftp, None
-        target, self.target_transport = self.target_transport, None
-        ssh, self.ssh_client = self.ssh_client, None
-        jump, self.jump_client = self.jump_client, None
+            sftp, self.sftp = self.sftp, None
+            target, self.target_transport = self.target_transport, None
+            ssh, self.ssh_client = self.ssh_client, None
+            jump, self.jump_client = self.jump_client, None
         return [o for o in (*pool, sftp, target, ssh, jump) if o is not None]
 
     @staticmethod
@@ -434,21 +437,25 @@ class SftpConnection:
         return True
 
     def open_sftp_client(self) -> Optional[paramiko.SFTPClient]:
-        """Opens a new independent SFTP client channel over the active connection."""
-        with self._lock:
+        """Opens a new independent SFTP client channel over the active connection.
+
+        Does not hold ``self._lock`` across network I/O so directory browsing and background
+        transfer channel creation never block each other."""
+        with self._pool_lock:
             if not self.is_connected:
                 return None
-            try:
-                client = None
-                if self.ssh_client:
-                    client = self.ssh_client.open_sftp()
-                elif self.target_transport:
-                    client = paramiko.SFTPClient.from_transport(self.target_transport)
-                self._set_sftp_timeout(client)
-                return client
-            except Exception:
-                return None
-        return None
+            ssh_client = self.ssh_client
+            target_transport = self.target_transport
+        try:
+            client = None
+            if ssh_client is not None:
+                client = ssh_client.open_sftp()
+            elif target_transport is not None:
+                client = paramiko.SFTPClient.from_transport(target_transport)
+            self._set_sftp_timeout(client)
+            return client
+        except Exception:
+            return None
 
     def acquire_sftp(self, open_new: bool = True) -> Optional[paramiko.SFTPClient]:
         """Returns a dedicated SFTP session (reused from the pool when possible).
@@ -456,10 +463,13 @@ class SftpConnection:
         while True:
             with self._pool_lock:
                 client = self._pool.pop() if self._pool else None
+                cur_trans = self.get_transport()
             if client is None:
                 return self.open_sftp_client() if open_new else None
             chan = client.get_channel()
-            if chan is not None and not chan.closed and chan.get_transport().is_active():
+            trans = chan.get_transport() if chan is not None else None
+            if (chan is not None and not chan.closed and trans is not None
+                    and trans.is_active() and (cur_trans is None or trans is cur_trans)):
                 return client
             try:
                 client.close()
@@ -470,11 +480,12 @@ class SftpConnection:
         """Gives a session back to the pool (or closes it if it is broken / pool is full)."""
         if client is None:
             return
-        if not broken and self.is_connected:
+        if not broken:
             chan = client.get_channel()
-            if chan is not None and not chan.closed:
+            trans = chan.get_transport() if chan is not None else None
+            if chan is not None and not chan.closed and trans is not None and trans.is_active():
                 with self._pool_lock:
-                    if len(self._pool) < 10:  # transfer_manager.MAX_CONCURRENT_SMALL
+                    if self.is_connected and trans is self.get_transport() and len(self._pool) < 10:
                         self._pool.append(client)
                         return
         try:
@@ -499,6 +510,40 @@ class SftpConnection:
         """
         return self.list_dir_resolved(remote_path, show_hidden)[1]
 
+    @staticmethod
+    def _batch_stat_symlinks(sftp: paramiko.SFTPClient, paths: List[str]) -> Dict[str, Any]:
+        """Resolve symlink targets in pipelined batches of 32 instead of N serial round-trips."""
+        results: Dict[str, Any] = {}
+        if not paths:
+            return results
+        if len(paths) <= 2 or not isinstance(sftp, paramiko.SFTPClient):
+            for p in paths:
+                try:
+                    results[p] = sftp.stat(p)
+                except Exception:
+                    pass
+            return results
+        from paramiko.sftp import CMD_ATTRS, CMD_STAT
+        batch_size = 32
+        for i in range(0, len(paths), batch_size):
+            batch = paths[i:i + batch_size]
+            pending = []
+            for p in batch:
+                try:
+                    adj = sftp._adjust_cwd(p)
+                    num = sftp._async_request(type(None), CMD_STAT, adj)
+                    pending.append((p, num))
+                except Exception:
+                    pass
+            for p, num in pending:
+                try:
+                    t, msg = sftp._read_response(num)
+                    if t == CMD_ATTRS:
+                        results[p] = paramiko.SFTPAttributes._from_msg(msg)
+                except Exception:
+                    pass  # dangling link or stat error
+        return results
+
     def list_dir_resolved(self, remote_path: str, show_hidden: bool = False) -> Tuple[str, List[Dict[str, Any]]]:
         """Like list_dir(), but also returns the normalized (absolute, resolved) folder path."""
         with self._lock:
@@ -509,36 +554,43 @@ class SftpConnection:
             normalized = sftp.normalize(remote_path)
             items = sftp.listdir_attr(normalized)
 
-            folders = []
-            files = []
-
+            prefix = normalized.rstrip("/") + "/" if normalized != "/" else "/"
+            visible_items = []
+            symlink_paths = []
             for item in items:
                 name = item.filename
                 if not show_hidden and name.startswith(".") and name not in [".", ".."]:
                     continue
+                full_path = prefix + name
+                is_link = stat.S_ISLNK(item.st_mode)
+                if is_link:
+                    symlink_paths.append(full_path)
+                visible_items.append((item, name, full_path, is_link))
 
+            # Follow symlinks in pipelined batches so directories with many links stay fast.
+            link_stats = self._batch_stat_symlinks(sftp, symlink_paths)
+
+            folders = []
+            files = []
+
+            for item, name, full_path, is_link in visible_items:
                 mode = item.st_mode
                 is_dir = stat.S_ISDIR(mode)
-                is_link = stat.S_ISLNK(mode)
+                size = item.st_size
 
-                full_path = (normalized.rstrip("/") + "/" + name) if normalized != "/" else "/" + name
-
-                # Follow symlinks so links to directories can be browsed like folders.
                 if is_link:
-                    try:
-                        target_st = sftp.stat(full_path)
+                    target_st = link_stats.get(full_path)
+                    if target_st is not None:
                         is_dir = stat.S_ISDIR(target_st.st_mode)
                         if not is_dir:
-                            item.st_size = target_st.st_size
-                    except Exception:
-                        pass  # dangling link -> shown as a file
+                            size = target_st.st_size
 
                 entry = {
                     "name": name,
                     "path": full_path,
                     "is_dir": is_dir,
                     "is_link": is_link,
-                    "size": item.st_size if not is_dir else 0,
+                    "size": size if not is_dir else 0,
                     "mtime": item.st_mtime,
                     "mode": mode,
                     "permissions": format_permissions(mode)
@@ -603,8 +655,8 @@ class SftpConnection:
         One ``rm -rf`` on the server instead of one SFTP request per file (thousands of round
         trips over a jump host). Servers without a shell (SFTP-only) fall back to deleting
         over SFTP on a separate session, so browsing is not blocked while it runs."""
-        path = remote_path.rstrip("/")
-        if not path or path in ("/", "/.", "/.."):
+        path = posixpath.normpath(remote_path.strip()) if remote_path and remote_path.strip() else ""
+        if not path or path in ("/", ".", ".."):
             raise RuntimeError(f"Refusing to delete '{remote_path}'.")
         try:
             code, _out, err = self.exec_command(f"rm -rf -- {shlex.quote(path)}", timeout=3600)
@@ -672,7 +724,7 @@ class SftpConnection:
             channel.exec_command(cmd)
             out_chunks: List[bytes] = []
             err_chunks: List[bytes] = []
-            deadline = time.time() + timeout
+            deadline = time.monotonic() + timeout
             while True:
                 got = False
                 if channel.recv_ready():
@@ -683,11 +735,13 @@ class SftpConnection:
                     got = True
                 if channel.exit_status_ready() and not channel.recv_ready() and not channel.recv_stderr_ready():
                     break
-                if time.time() > deadline:
+                if channel.closed and not channel.recv_ready() and not channel.recv_stderr_ready():
+                    break
+                if time.monotonic() > deadline:
                     raise TimeoutError(f"Command timed out after {timeout} s: {cmd}")
                 if not got:
                     time.sleep(0.03)
-            exit_code = channel.recv_exit_status()
+            exit_code = channel.recv_exit_status() if channel.exit_status_ready() else -1
             return (exit_code,
                     b"".join(out_chunks).decode("utf-8", errors="replace"),
                     b"".join(err_chunks).decode("utf-8", errors="replace"))

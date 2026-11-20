@@ -33,6 +33,7 @@ ENTRY_ROLE = Qt.ItemDataRole.UserRole
 
 _mime_db = QMimeDatabase()
 _type_icon_cache: Dict[str, QIcon] = {}
+_MAX_TYPE_ICON_CACHE = 512
 
 
 def file_type_icon(name: str, is_dir: bool) -> QIcon:
@@ -52,6 +53,8 @@ def file_type_icon(name: str, is_dir: bool) -> QIcon:
             ic = QIcon.fromTheme(mt.genericIconName())
     if ic.isNull():
         ic = icons.icon("file", pal["text_faint"])
+    if len(_type_icon_cache) >= _MAX_TYPE_ICON_CACHE:
+        _type_icon_cache.clear()
     _type_icon_cache[key] = ic
     return ic
 
@@ -366,12 +369,12 @@ class FileTable(QTableView):
 
     # ----------------------------------------------------------- population
     def set_entries(self, entries: List[Dict[str, Any]], parent_entry: Optional[Dict[str, Any]],
-                    row_builder=None):
+                    row_builder=None, preserve_selection: bool = True):
         """``row_builder`` is accepted for compatibility; cells come from ``set_cell_fn``."""
         self.entries = list(entries)
         self.parent_entry = parent_entry
         self._set_pinned_row_visible(parent_entry is not None)
-        self._repopulate()
+        self._repopulate(preserve_selection=preserve_selection)
 
     def _sorted_entries(self) -> List[Dict[str, Any]]:
         col = self._sort_col
@@ -396,10 +399,14 @@ class FileTable(QTableView):
         files = sorted([e for e in self.entries if not e["is_dir"]], key=key, reverse=self._sort_desc)
         return dirs + files
 
-    def _repopulate(self):
-        selected_names = {e["name"] for e in self.selected_entries()}
-        cur = self.entry_at_row(self.currentRow())
-        current_name = cur.get("name") if cur else None
+    def _repopulate(self, preserve_selection: bool = True):
+        if preserve_selection:
+            selected_names = {e["name"] for e in self.selected_entries()}
+            cur = self.entry_at_row(self.currentRow())
+            current_name = cur.get("name") if cur else None
+        else:
+            selected_names = set()
+            current_name = None
         rows = self._sorted_entries()
         self.hold_auto_resize()
         try:
@@ -481,15 +488,40 @@ class FileTable(QTableView):
             return self._model.rows[row]
         return None
 
+    def selectAll(self):
+        """Select only visible rows when a quick filter is active (never hidden rows)."""
+        if not self._hidden_rows:
+            super().selectAll()
+            return
+        sm = self.selectionModel()
+        if sm is None:
+            return
+        nrows = self.rowCount()
+        last_col = self.columnCount() - 1
+        sel = QItemSelection()
+        run_start = -1
+        for r in range(nrows):
+            if r not in self._hidden_rows:
+                if run_start < 0:
+                    run_start = r
+            elif run_start >= 0:
+                sel.select(self._model.index(run_start, 0), self._model.index(r - 1, last_col))
+                run_start = -1
+        if run_start >= 0:
+            sel.select(self._model.index(run_start, 0), self._model.index(nrows - 1, last_col))
+        sm.select(sel, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+
     def selected_entries(self) -> List[Dict[str, Any]]:
         # Walk the selection ranges (rows are always selected whole): selectedRows() checks
-        # every cell of every row, which is slow with thousands of selected files
+        # every cell of every row, which is slow with thousands of selected files.
+        # Always exclude rows currently hidden by the quick filter to prevent acting on hidden files.
         rows = set()
         for rng in self.selectionModel().selection():
             rows.update(range(rng.top(), rng.bottom() + 1))
-        rows = sorted(rows)
+        if self._hidden_rows:
+            rows.difference_update(self._hidden_rows)
         out = []
-        for r in rows:
+        for r in sorted(rows):
             e = self.entry_at_row(r)
             if e and e.get("name") != "..":
                 out.append(e)
@@ -657,7 +689,11 @@ class BrowserPane(QFrame):
         self.filter_edit = QLineEdit()
         self.filter_edit.setObjectName("filterEdit")
         self.filter_edit.setPlaceholderText("Filter files (press Esc to clear)...")
-        self.filter_edit.textChanged.connect(self._apply_filter)
+        self._filter_timer = QTimer(self)
+        self._filter_timer.setSingleShot(True)
+        self._filter_timer.setInterval(100)
+        self._filter_timer.timeout.connect(lambda: self._apply_filter(self.filter_edit.text()))
+        self.filter_edit.textChanged.connect(self._on_filter_text_changed)
         self.btn_close_filter = make_icon_button("x", "Close filter (Esc)", self._hide_filter_bar)
         fl.addWidget(self.filter_edit, 1)
         fl.addWidget(self.btn_close_filter)
@@ -749,20 +785,43 @@ class BrowserPane(QFrame):
         self.filter_edit.clear()
         self.table.setFocus()
 
+    def _on_filter_text_changed(self, text: str):
+        if self.table.rowCount() <= 500:
+            self._filter_timer.stop()
+            self._apply_filter(text)
+        else:
+            self._filter_timer.start()
+
     def _apply_filter(self, text: str):
         query = text.strip().lower()
         table = self.table
-        for r in range(table.rowCount()):
-            entry = table.entry_at_row(r)
-            if not entry:
-                continue
-            if query:
-                lname = entry.get("_lname")
-                if lname is None:
-                    lname = entry["_lname"] = entry["name"].lower()
-                table.set_row_hidden_fast(r, query not in lname)
-            else:
-                table.set_row_hidden_fast(r, False)
+        table.setUpdatesEnabled(False)
+        try:
+            for r in range(table.rowCount()):
+                entry = table.entry_at_row(r)
+                if not entry:
+                    continue
+                if query:
+                    lname = entry.get("_lname")
+                    if lname is None:
+                        lname = entry["_lname"] = entry["name"].lower()
+                    table.set_row_hidden_fast(r, query not in lname)
+                else:
+                    table.set_row_hidden_fast(r, False)
+            # Clear selection on newly hidden rows so visual selection matches selected_entries()
+            if table._hidden_rows:
+                sm = table.selectionModel()
+                if sm is not None and sm.hasSelection():
+                    last_col = table.columnCount() - 1
+                    desel = QItemSelection()
+                    for rng in sm.selection():
+                        for r in range(rng.top(), rng.bottom() + 1):
+                            if r in table._hidden_rows:
+                                desel.select(table._model.index(r, 0), table._model.index(r, last_col))
+                    if not desel.isEmpty():
+                        sm.select(desel, QItemSelectionModel.SelectionFlag.Deselect)
+        finally:
+            table.setUpdatesEnabled(True)
         self._update_footer()
 
     def bookmark_site(self) -> str:
@@ -895,9 +954,6 @@ class BrowserPane(QFrame):
 
     def _update_footer(self):
         entries = self.table.entries
-        n_dirs = sum(1 for e in entries if e["is_dir"])
-        n_files = len(entries) - n_dirs
-        total = sum(e.get("size", 0) or 0 for e in entries if not e["is_dir"])
         sel = self.table.selected_entries()
         if sel:
             sel_size = sum(e.get("size", 0) for e in sel if not e["is_dir"])
@@ -905,6 +961,9 @@ class BrowserPane(QFrame):
             if sel_size:
                 text += f" · {format_size(sel_size)}"
         else:
+            n_dirs = sum(1 for e in entries if e["is_dir"])
+            n_files = len(entries) - n_dirs
+            total = sum(e.get("size", 0) or 0 for e in entries if not e["is_dir"])
             text = f"{n_dirs} folders · {n_files} files"
             if total:
                 text += f" · {format_size(total)}"
@@ -965,14 +1024,14 @@ class BrowserPane(QFrame):
             parent_entry = {"name": "..", "path": parent_path, "is_dir": True, "size": 0, "mtime": 0}
         same_folder = self._populated_path == self.current_path
         old_scroll = self.table.verticalScrollBar().value()
-        self.table.set_entries(entries, parent_entry)
+        self.table.set_entries(entries, parent_entry, preserve_selection=same_folder)
         if self.filter_edit.text().strip():
             self._apply_filter(self.filter_edit.text())
         self.table.updateGeometries()  # size the scroll range for the new rows before scrolling
         reveal, self._reveal_name = self._reveal_name, None
         if reveal and self.reveal_entry(reveal):
             # Row heights are laid out lazily; scroll again once the view has settled
-            QTimer.singleShot(0, lambda name=reveal: self.reveal_entry(name))
+            QTimer.singleShot(0, self, lambda name=reveal: self.reveal_entry(name))
         elif same_folder:
             # A refresh of the same folder keeps the scroll position instead of jumping to the top
             self.table.verticalScrollBar().setValue(old_scroll)
@@ -1009,6 +1068,8 @@ class BrowserPane(QFrame):
         """Re-read the folder and redraw it if something changed (implemented per pane)."""
 
     def apply_listing_if_changed(self, entries: List[Dict[str, Any]], parent_path: Optional[str]) -> bool:
+        if self._user_is_interacting():
+            return False
         if listing_signature(entries) == listing_signature(self.table.entries):
             return False
         self.populate(entries, parent_path)

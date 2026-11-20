@@ -28,6 +28,8 @@ _PATHS: Dict[str, str] = {
     "edit": '<path d="M4 20h4L19 9a2.83 2.83 0 0 0-4-4L4 16z"/><path d="m13.5 6.5 4 4"/>',
     "trash": '<path d="M4 7h16M10 11v6M14 11v6"/><path d="M6 7l1 13h10l1-13M9 7V4h6v3"/>',
     "copy": '<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/>',
+    "paste": '<rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 4V3h6v1a1 1 0 0 1-1 1h-4a1 1 0 0 1-1-1z"/>',
+    "select-all": '<path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3"/><rect x="8" y="8" width="8" height="8" rx="1"/>',
     "rename": '<path d="M4 7V5h10v2M9 5v14M7 19h4"/><path d="M15 13h6M18 10v9"/>',
     "terminal": '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/>',
     "plug": '<path d="M9 2v6M15 2v6"/><path d="M6 8h12v3a6 6 0 0 1-12 0z"/><path d="M12 17v5"/>',
@@ -57,6 +59,7 @@ _PATHS: Dict[str, str] = {
 }
 
 _cache: Dict[Tuple[str, str, str, int, float], QIcon] = {}
+_pixmap_cache: Dict[Tuple[str, str, int, float], QPixmap] = {}
 
 
 def _svg(name: str, color: str, stroke: float = 2.0) -> bytes:
@@ -71,6 +74,10 @@ def pixmap(name: str, color: str, size: int = 18) -> QPixmap:
     from PyQt6.QtWidgets import QApplication
     app = QApplication.instance()
     dpr = app.devicePixelRatio() if app else 1.0
+    key = (name, color, size, dpr)
+    cached = _pixmap_cache.get(key)
+    if cached is not None:
+        return cached
     pm = QPixmap(int(size * dpr), int(size * dpr))
     pm.fill(Qt.GlobalColor.transparent)
     renderer = QSvgRenderer(QByteArray(_svg(name, color)))
@@ -79,6 +86,9 @@ def pixmap(name: str, color: str, size: int = 18) -> QPixmap:
     renderer.render(painter, QRectF(0, 0, size * dpr, size * dpr))
     painter.end()
     pm.setDevicePixelRatio(dpr)
+    if len(_pixmap_cache) >= 512:
+        _pixmap_cache.clear()
+    _pixmap_cache[key] = pm
     return pm
 
 
@@ -114,13 +124,27 @@ def write_icon_file(name: str, color: str, stroke: float = 2.0) -> str:
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
     except OSError:
-        cache_dir = type(CONFIG_DIR)(tempfile.gettempdir())
-    path = str(cache_dir / f"{name}-{color.strip('#')}-{stroke:g}.svg")
-    if not os.path.exists(path):
+        uid = os.getuid() if hasattr(os, "getuid") else 0
+        cache_dir = type(CONFIG_DIR)(tempfile.gettempdir()) / f"nodehop-icons-{uid}"
         try:
-            with open(path, "wb") as f:
-                f.write(_svg(name, color, stroke=stroke))
+            cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         except OSError:
+            return ""
+    path = str(cache_dir / f"{name}-{color.strip('#')}-{stroke:g}.svg")
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        tmp = None
+        try:
+            fd, tmp = tempfile.mkstemp(prefix=".icon-", suffix=".svg.tmp", dir=str(cache_dir))
+            with os.fdopen(fd, "wb") as f:
+                f.write(_svg(name, color, stroke=stroke))
+            os.replace(tmp, path)
+            tmp = None
+        except OSError:
+            if tmp:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
             return ""
     return path.replace("\\", "/")
 

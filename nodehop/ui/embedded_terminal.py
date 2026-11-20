@@ -2,6 +2,7 @@ import codecs
 import errno
 import getpass
 import os
+import queue
 import select
 import shutil
 import signal
@@ -29,7 +30,7 @@ from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel,
     QStackedWidget, QTextEdit, QMessageBox, QApplication, QMenu
 )
-from PyQt6.QtCore import Qt, QEvent, QThread, QTimer, pyqtSignal, QObject, pyqtSlot, QUrl, QUrlQuery
+from PyQt6.QtCore import Qt, QEvent, QPoint, QThread, QTimer, pyqtSignal, QObject, pyqtSlot, QUrl, QUrlQuery
 from PyQt6.QtGui import QActionGroup, QColor, QFontDatabase, QIcon, QPixmap
 
 try:
@@ -163,6 +164,7 @@ _live_readers = set()
 class TerminalReaderThread(QThread):
     """Background thread reading raw PTY data from SSH channel."""
     data_received = pyqtSignal(str)
+    shell_exited = pyqtSignal()
 
     def __init__(self, channel, closed_text: str = "SSH Session closed"):
         super().__init__()
@@ -176,22 +178,30 @@ class TerminalReaderThread(QThread):
         while self.is_running and self.channel and not self.channel.closed:
             try:
                 if self.channel.recv_ready():
-                    # Drain what has arrived and send it as one piece: one JS call per 4 KB
-                    # packet flooded the GUI thread on large outputs (cat, logs, builds)
+                    # Drain already-buffered bursts together so large outputs (cat, builds)
+                    # don't flood the GUI thread, without adding latency to single keystrokes.
                     data = self.channel.recv(65536)
                     if not data:
                         break
                     chunks, size = [data], len(data)
-                    deadline = time.monotonic() + 0.03
-                    while size < 1024 * 1024 and time.monotonic() < deadline:
-                        if self.channel.recv_ready():
+                    if size >= 4096:
+                        deadline = time.monotonic() + 0.025
+                        while size < 1024 * 1024 and time.monotonic() < deadline:
+                            if self.channel.recv_ready():
+                                more = self.channel.recv(65536)
+                                if not more:
+                                    break
+                                chunks.append(more)
+                                size += len(more)
+                            else:
+                                time.sleep(0.002)
+                    else:
+                        while size < 1024 * 1024 and self.channel.recv_ready():
                             more = self.channel.recv(65536)
                             if not more:
                                 break
                             chunks.append(more)
                             size += len(more)
-                        else:
-                            time.sleep(0.005)
                     self.data_received.emit(self._decoder.decode(b"".join(chunks)))
                 elif self.channel.exit_status_ready():
                     break
@@ -199,10 +209,62 @@ class TerminalReaderThread(QThread):
                     time.sleep(0.01)
             except Exception:
                 break
+        tail = self._decoder.decode(b"", final=True)
+        if tail:
+            self.data_received.emit(tail)
         self.data_received.emit(f"\r\n[{self.closed_text}]\r\n")
+        if self.is_running:
+            self.shell_exited.emit()
 
     def stop(self):
         self.is_running = False
+
+
+class _ChannelWriter:
+    """Dedicated background writer for a terminal channel so typing, pasting, and resizing
+    never block the GUI thread and large pastes are never silently truncated."""
+
+    def __init__(self, channel):
+        self.channel = channel
+        self._q: "queue.Queue" = queue.Queue()
+        self._stop = False
+        self._thread = threading.Thread(target=self._run, name="nodehop-term-write", daemon=True)
+        self._thread.start()
+
+    def send(self, data: str):
+        if not self._stop and data:
+            self._q.put(("data", data))
+
+    def resize(self, width: int, height: int):
+        if not self._stop:
+            self._q.put(("resize", (max(20, int(width)), max(5, int(height)))))
+
+    def stop(self):
+        self._stop = True
+        self._q.put(("stop", None))
+
+    def _run(self):
+        ch = self.channel
+        while not self._stop:
+            try:
+                kind, payload = self._q.get(timeout=0.5)
+            except queue.Empty:
+                if ch is None or ch.closed:
+                    break
+                continue
+            if kind == "stop" or ch is None or ch.closed:
+                break
+            try:
+                if kind == "resize":
+                    w, h = payload
+                    ch.resize_pty(width=w, height=h)
+                elif kind == "data":
+                    if hasattr(ch, "sendall"):
+                        ch.sendall(payload.encode("utf-8"))
+                    else:
+                        ch.send(payload)
+            except Exception:
+                break
 
 
 class _TerminalKeyGuard(QObject):
@@ -253,29 +315,34 @@ class PyBridge(QObject):
 
     @pyqtSlot(str)
     def on_input(self, data: str):
-        if self.widget.channel and not self.widget.channel.closed:
-            try:
-                self.widget.channel.send(data)
-            except Exception:
-                pass
+        self.widget._send_input(data)
 
     @pyqtSlot(int, int)
     def on_resize(self, cols: int, rows: int):
-        if self.widget.channel and not self.widget.channel.closed:
-            try:
-                self.widget.channel.resize_pty(width=max(20, cols), height=max(5, rows))
-            except Exception:
-                pass
+        self.widget._send_resize(cols, rows)
 
     @pyqtSlot()
     def paste_clipboard(self):
         cb = QApplication.clipboard()
         text = cb.text()
-        if text and self.widget.channel and not self.widget.channel.closed:
-            try:
-                self.widget.channel.send(text)
-            except Exception:
-                pass
+        if not text:
+            return
+        if self.widget.web_view is not None and self.widget._page_loaded:
+            # Route through xterm.js term.paste() so bracketed paste mode is respected
+            js = f"window.pasteToTerm && window.pasteToTerm({json.dumps(text)});"
+            self.widget.web_view.page().runJavaScript(js)
+        else:
+            self.widget._send_input(text)
+
+    @pyqtSlot(str)
+    def copy_text(self, text: str):
+        if text:
+            QApplication.clipboard().setText(text)
+
+    @pyqtSlot(int, int, str)
+    def show_context_menu(self, x: int, y: int, selection: str):
+        # Shown after the web channel call returns, so the page is not kept waiting on the menu
+        QTimer.singleShot(0, lambda: self.widget.show_context_menu(QPoint(x, y), selection))
 
 
 class EmbeddedTerminalWidget(QWidget):
@@ -296,7 +363,12 @@ class EmbeddedTerminalWidget(QWidget):
         self._shell_gen = 0
         self._pending_dir: Optional[str] = None
         self.channel = None
+        self._writer: Optional[_ChannelWriter] = None
         self.reader_thread: Optional[TerminalReaderThread] = None
+        self._fit_timer = QTimer(self)
+        self._fit_timer.setSingleShot(True)
+        self._fit_timer.setInterval(80)
+        self._fit_timer.timeout.connect(self._fit_terminal)
 
         self._init_ui()
 
@@ -415,11 +487,17 @@ class EmbeddedTerminalWidget(QWidget):
             self._starting = False
             self.btn_connect_term.setEnabled(True)
             if not self.conn.is_connected:
-                channel.close()
+                try:
+                    channel.close()
+                except Exception:
+                    pass
+                self._set_status("Disconnected")
                 return
             self.channel = channel
+            self._writer = _ChannelWriter(self.channel)
             self.reader_thread = TerminalReaderThread(self.channel, self.CLOSED_TEXT)
             self.reader_thread.data_received.connect(self._on_data_received)
+            self.reader_thread.shell_exited.connect(self._on_shell_exited)
             self.reader_thread.start()
 
             info = self.conn.current_site_info or {}
@@ -473,15 +551,24 @@ class EmbeddedTerminalWidget(QWidget):
             path = ((getattr(self.conn, "current_site_info", None) or {}).get("remote_dir") or "").strip()
         return path
 
+    def _send_input(self, data: str):
+        if self._writer is not None and self.channel and not self.channel.closed:
+            self._writer.send(data)
+
+    def _send_resize(self, cols: int, rows: int):
+        if self._writer is not None and self.channel and not self.channel.closed:
+            self._writer.resize(cols, rows)
+
+    def _on_shell_exited(self):
+        """Called when the shell exits on its own (exit / Ctrl+D): reap process and reset UI."""
+        self.close_shell()
+
     def open_in_folder(self, path: str):
         """Show ``path`` in this terminal: cd in the running shell, or start one there."""
         if not path:
             return
         if self.channel and not self.channel.closed:
-            try:
-                self.channel.send(f"cd -- {shlex.quote(path)}\n")
-            except Exception as e:
-                self._write_output(f"\r\nCould not change directory: {e}\r\n")
+            self._send_input(f"cd -- {shlex.quote(path)}\n")
         else:
             self.start_shell(start_dir=path)
 
@@ -491,20 +578,24 @@ class EmbeddedTerminalWidget(QWidget):
             return
         path = self._remote_folder()
         if path:
-            try:
-                self.channel.send(f"cd -- {shlex.quote(path)}\n")
-            except Exception as e:
-                self._write_output(f"\r\nCould not change directory: {e}\r\n")
+            self._send_input(f"cd -- {shlex.quote(path)}\n")
 
     def close_shell(self):
         self._shell_gen += 1
         self._starting = False
         self._pending_dir = None
         self.btn_connect_term.setEnabled(True)
+        writer, self._writer = self._writer, None
+        if writer is not None:
+            writer.stop()
         reader, self.reader_thread = self.reader_thread, None
         if reader:
             try:
                 reader.data_received.disconnect(self._on_data_received)
+            except (TypeError, RuntimeError):
+                pass
+            try:
+                reader.shell_exited.disconnect(self._on_shell_exited)
             except (TypeError, RuntimeError):
                 pass
             reader.stop()
@@ -574,6 +665,8 @@ class EmbeddedTerminalWidget(QWidget):
 
     def _on_page_loaded(self, ok: bool):
         self._page_loaded = bool(ok)
+        if self._page_loaded:
+            self._on_theme_changed()  # re-apply in case theme changed while index.html loaded
         pending, self._pending_output = self._pending_output, []
         for text in pending:
             self._write_output(text)
@@ -599,13 +692,42 @@ class EmbeddedTerminalWidget(QWidget):
         elif hasattr(self, "fallback_edit") and self.fallback_edit:
             self.fallback_edit.clear()
 
+    def show_context_menu(self, pos: QPoint, selection: str):
+        """Right-click menu of the terminal, like GNOME Terminal's."""
+        if self.web_view is None:
+            return
+        muted = theme.current()["text_muted"]
+        menu = QMenu(self)
+        act_copy = menu.addAction(icons.icon("copy", muted), "Copy")
+        act_copy.setShortcut("Ctrl+Shift+C")
+        act_copy.setEnabled(bool(selection))
+        act_copy.triggered.connect(lambda: self.bridge.copy_text(selection))
+        act_paste = menu.addAction(icons.icon("paste", muted), "Paste")
+        act_paste.setShortcut("Ctrl+Shift+V")
+        act_paste.setEnabled(bool(QApplication.clipboard().text()))
+        act_paste.triggered.connect(self.bridge.paste_clipboard)
+        menu.addSeparator()
+        act_all = menu.addAction(icons.icon("select-all", muted), "Select All")
+        act_all.triggered.connect(
+            lambda: self.web_view.page().runJavaScript("window.selectAllTerm && window.selectAllTerm();"))
+        act_clear = menu.addAction(icons.icon("broom", muted), "Clear")
+        act_clear.triggered.connect(self.clear_screen)
+        menu.aboutToHide.connect(self._refocus_terminal)
+        menu.exec(self.web_view.mapToGlobal(pos))
+
+    def _refocus_terminal(self):
+        if self.web_view is not None and self._page_loaded:
+            self.web_view.setFocus()
+            self.web_view.page().runJavaScript("window.focusTerm && window.focusTerm();")
+
     def _fit_terminal(self):
-        if self.web_view and self._page_loaded:
+        if self.web_view and self._page_loaded and self.isVisible():
             self.web_view.page().runJavaScript("reportSize && reportSize();")
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self._fit_terminal()
+        if self.web_view and self._page_loaded and self.isVisible():
+            self._fit_timer.start()
 
     # ------------------------------------------------------------ header that fits
     def _set_status(self, text: str):
@@ -654,6 +776,7 @@ class LocalPtyChannel:
             env.pop(key, None)
         master, slave = os.openpty()
         self.fd = master
+        self._fd_lock = threading.Lock()
         self.closed = False
         self.resize_pty(cols, rows)
         # "setsid -c": own session with the PTY as controlling terminal (job control, Ctrl+C)
@@ -669,32 +792,40 @@ class LocalPtyChannel:
 
     def send(self, data: str):
         buf = data.encode("utf-8")
-        while buf and not self.closed:
-            n = os.write(self.fd, buf)
+        while buf:
+            with self._fd_lock:
+                if self.closed or self.fd < 0:
+                    return
+                n = os.write(self.fd, buf)
             buf = buf[n:]
 
     def recv_ready(self) -> bool:
-        if self.closed:
-            return False
-        try:
-            return bool(select.select([self.fd], [], [], 0)[0])
-        except (OSError, ValueError):
-            return False
+        with self._fd_lock:
+            if self.closed or self.fd < 0:
+                return False
+            try:
+                return bool(select.select([self.fd], [], [], 0)[0])
+            except (OSError, ValueError):
+                return False
 
     def recv(self, n: int) -> bytes:
-        try:
-            return os.read(self.fd, n)
-        except OSError as e:
-            if e.errno == errno.EIO:  # the shell has exited
+        with self._fd_lock:
+            if self.closed or self.fd < 0:
                 return b""
-            raise
+            try:
+                return os.read(self.fd, n)
+            except OSError as e:
+                if e.errno in (errno.EIO, errno.EBADF):  # the shell has exited or FD closed
+                    return b""
+                raise
 
     def exit_status_ready(self) -> bool:
         return self.proc.poll() is not None if hasattr(self, "proc") else False
 
     def resize_pty(self, width: int = 80, height: int = 24):
-        if not self.closed and _POSIX_PTY:
-            fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
+        with self._fd_lock:
+            if not self.closed and self.fd >= 0 and _POSIX_PTY:
+                fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
 
     def cwd(self) -> str:
         """The shell's current folder."""
@@ -704,13 +835,16 @@ class LocalPtyChannel:
             return ""
 
     def close(self):
-        if self.closed:
-            return
-        self.closed = True
-        try:
-            os.close(self.fd)
-        except OSError:
-            pass
+        with self._fd_lock:
+            if self.closed:
+                return
+            self.closed = True
+            fd, self.fd = self.fd, -1
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         proc = self.proc
         try:
             if hasattr(os, "killpg") and hasattr(signal, "SIGHUP"):
@@ -774,7 +908,8 @@ class LocalTerminalWidget(EmbeddedTerminalWidget):
                     ["x-terminal-emulator"], ["xterm"]):
             if shutil.which(cmd[0]):
                 try:
-                    subprocess.Popen(cmd, cwd=folder, start_new_session=True)
+                    proc = subprocess.Popen(cmd, cwd=folder, start_new_session=True)
+                    threading.Thread(target=proc.wait, name="nodehop-term-reap", daemon=True).start()
                     return
                 except OSError:
                     continue

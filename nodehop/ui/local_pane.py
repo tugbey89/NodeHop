@@ -59,29 +59,37 @@ def unique_copy_name(name: str, taken) -> str:
         n += 1
 
 
-def _copy_local_items(paths: List[str], dest_dir: str) -> List[str]:
-    """Copy files/folders into ``dest_dir``; returns error lines. Never overwrites."""
+def _copy_local_items(paths: List[str], dest_dir: str):
+    """Copy files/folders into ``dest_dir``; returns (errors, created_names). Never overwrites."""
     errors = []
+    created = []
     dest_real = os.path.realpath(dest_dir)
+    try:
+        taken = set(os.listdir(dest_dir))
+    except OSError as e:
+        return [f"{dest_dir}: {e}"], created
     for src in paths:
         name = os.path.basename(src.rstrip(os.sep + "/")) or src
         try:
             is_dir = os.path.isdir(src) and not os.path.islink(src)
             if is_dir:
                 src_real = os.path.realpath(src)
-                if dest_real == src_real or dest_real.startswith(src_real + os.sep):
+                if src_real == os.sep or dest_real == src_real or dest_real.startswith(src_real + os.sep):
                     errors.append(f"{name}: cannot copy a folder into itself")
                     continue
-            target = os.path.join(dest_dir, unique_copy_name(name, set(os.listdir(dest_dir))))
+            new_name = unique_copy_name(name, taken)
+            taken.add(new_name)
+            target = os.path.join(dest_dir, new_name)
             if is_dir:
                 shutil.copytree(src, target, symlinks=True)
             elif os.path.islink(src):
                 os.symlink(os.readlink(src), target)
             else:
                 shutil.copy2(src, target)
+            created.append(new_name)
         except (OSError, shutil.Error) as e:
             errors.append(f"{name}: {e}")
-    return errors
+    return errors, created
 
 
 class LocalPane(BrowserPane):
@@ -89,9 +97,10 @@ class LocalPane(BrowserPane):
     upload_requested = pyqtSignal(list, str)  # list of local paths, target remote dir
     download_drop_requested = pyqtSignal(list, str)  # remote entries dropped here, target local dir
 
-    def __init__(self, initial_path: Optional[str] = None, parent=None):
+    def __init__(self, initial_path: Optional[str] = None, parent=None, show_hidden: bool = False):
         super().__init__("This computer", "laptop", accept_formats=[MIME_REMOTE], own_format=MIME_LOCAL,
                          parent=parent)
+        self.show_hidden = bool(show_hidden)
         self.remote_connected = False
         self.remote_pane = None  # this tab's RemotePane (set by Session); used for pasting remote files
         self.btn_open_fm = make_icon_button("external", "Open this folder in your file manager",
@@ -268,11 +277,12 @@ class LocalPane(BrowserPane):
         op_id = self.op_begin("copy", self.op_label([os.path.basename(p.rstrip(os.sep + "/")) or p for p in paths]),
                               "\n".join(f"{p} → {dest}" for p in paths[:10]))
 
-        def done(errors):
+        def done(res):
+            errors, created = res
             self.op_end(op_id, "\n".join(errors) if errors else None)
             self.set_busy("")
-            if self.current_path == dest and os.path.dirname(paths[0].rstrip(os.sep + "/")) != dest:
-                self._reveal_name = first
+            if self.current_path == dest and created:
+                self._reveal_name = created[0]
             self.refresh()
             if errors:
                 QMessageBox.warning(self, "Paste", "Some items could not be copied:\n\n" + "\n".join(errors[:10]))
@@ -348,15 +358,19 @@ class LocalPane(BrowserPane):
             dlg.show()
         elif ext in (".csv", ".tsv", ".dat"):
             # Shows itself once parsed; opens the text editor instead if it is not a table.
+            from nodehop.ui.async_utils import _alive
             dlg = DataTableDialog(path, is_remote=False, parent=self.window(),
-                                  on_not_tabular=self.open_file_editor)
+                                  on_not_tabular=lambda p: self.open_file_editor(p) if _alive(self) else None)
             dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         else:
             self.open_file_editor(path)
 
+    def _on_editor_saved(self, _path: str, _is_remote: bool):
+        self.refresh()
+
     def open_file_editor(self, file_path: str):
         editor = FileEditorDialog(file_path, is_remote=False, parent=self.window())
-        editor.file_saved.connect(lambda p, r: self.refresh())
+        editor.file_saved.connect(self._on_editor_saved)
         self._track_editor(editor)
         editor.show()
 
@@ -482,7 +496,7 @@ class LocalPane(BrowserPane):
             QMessageBox.warning(self, "Invalid name", "Names cannot contain '/'.")
             return
         new_path = os.path.join(os.path.dirname(old_path), new_name)
-        if os.path.exists(new_path):
+        if os.path.lexists(new_path):
             QMessageBox.warning(self, "Rename", f"'{new_name}' already exists.")
             return
         try:

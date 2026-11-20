@@ -22,7 +22,9 @@ class PortEdit(QLineEdit):
 
     def setValue(self, v):
         try:
-            self.setText(str(int(v)))
+            iv = int(v)
+            iv = max(self._min, min(self._max, iv))
+            self.setText(str(iv))
         except (TypeError, ValueError):
             self.setText("22")
 

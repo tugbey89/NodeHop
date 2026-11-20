@@ -9,10 +9,13 @@ Callbacks are always invoked on the GUI thread. If the optional ``owner``
 QObject is destroyed before the job finishes, callbacks are silently dropped,
 so closing a dialog while a job is running can never crash the application.
 """
+import queue
+import threading
+import time
 import traceback
 from typing import Any, Callable, Optional
 
-from PyQt6.QtCore import QObject, QRunnable, QThreadPool, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QCoreApplication, QObject, Qt, pyqtSignal
 
 try:
     from PyQt6 import sip
@@ -25,45 +28,74 @@ class _JobSignals(QObject):
     error = pyqtSignal(str)
 
 
-class _Job(QRunnable):
-    def __init__(self, fn: Callable, args, kwargs):
-        super().__init__()
-        self.fn = fn
-        self.args = args
-        self.kwargs = kwargs
-        self.signals = _JobSignals()
-        self.setAutoDelete(True)
+class _DaemonPool:
+    """Bounded pool of daemon threads. Unlike QThreadPool, its destructor never blocks
+    process exit forever when a background network/disk call is still stuck."""
 
-    @pyqtSlot()
-    def run(self):
-        try:
-            res = self.fn(*self.args, **self.kwargs)
-        except Exception as e:  # noqa: BLE001
-            msg = str(e) or e.__class__.__name__
-            traceback.print_exc()
+    def __init__(self, max_threads: int = 32):
+        self._max_threads = max_threads
+        self._q: "queue.Queue" = queue.Queue()
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._workers = 0
+        self._idle = 0
+        self._pending = 0  # queued + running
+
+    def start(self, job: Callable[[], None]):
+        with self._lock:
+            self._pending += 1
+            self._q.put(job)
+            if self._idle == 0 and self._workers < self._max_threads:
+                self._workers += 1
+                t = threading.Thread(target=self._run_worker, name=f"nodehop-async-{self._workers}", daemon=True)
+                t.start()
+
+    def _run_worker(self):
+        while True:
             try:
-                self.signals.error.emit(msg)
-            except RuntimeError:
-                pass
-            return
-        try:
-            self.signals.result.emit(res)
-        except RuntimeError:
-            pass
+                with self._lock:
+                    self._idle += 1
+                try:
+                    job = self._q.get(timeout=30.0)
+                finally:
+                    with self._lock:
+                        self._idle -= 1
+            except queue.Empty:
+                with self._lock:
+                    if self._q.empty():
+                        self._workers -= 1
+                        return
+                continue
+            try:
+                job()
+            finally:
+                with self._cond:
+                    self._pending -= 1
+                    if self._pending == 0:
+                        self._cond.notify_all()
+
+    def wait_for_done(self, timeout_ms: int = 2000) -> bool:
+        deadline = time.monotonic() + max(0.0, timeout_ms / 1000.0)
+        with self._cond:
+            while self._pending > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._cond.wait(timeout=remaining)
+            return True
 
 
 # Keep strong references to signal objects until their job finished,
 # otherwise Python may garbage-collect them while the job is still queued.
 _live_signals = set()
+_live_lock = threading.Lock()
+_pool: Optional[_DaemonPool] = None
 
-_pool: Optional[QThreadPool] = None
 
-
-def _get_pool() -> QThreadPool:
+def _get_pool() -> _DaemonPool:
     global _pool
     if _pool is None:
-        _pool = QThreadPool()
-        _pool.setMaxThreadCount(16)  # shared by every connection tab
+        _pool = _DaemonPool(max_threads=32)  # shared by every connection tab
     return _pool
 
 
@@ -81,27 +113,58 @@ def run_async(fn: Callable, *args,
               on_error: Optional[Callable[[str], None]] = None,
               owner: Optional[QObject] = None,
               **kwargs) -> None:
-    """Runs ``fn(*args, **kwargs)`` on a worker thread."""
-    job = _Job(fn, args, kwargs)
-    sig = job.signals
-    _live_signals.add(sig)
+    """Runs ``fn(*args, **kwargs)`` on a daemon worker thread."""
+    sig = _JobSignals()
+    app = QCoreApplication.instance()
+    if app is not None and sig.thread() is not app.thread():
+        sig.moveToThread(app.thread())
+    with _live_lock:
+        _live_signals.add(sig)
+
+    def _release():
+        with _live_lock:
+            _live_signals.discard(sig)
+        try:
+            sig.deleteLater()
+        except RuntimeError:
+            pass
 
     def _done_ok(res):
-        _live_signals.discard(sig)
+        _release()
         if on_result and _alive(owner):
             on_result(res)
 
     def _done_err(msg):
-        _live_signals.discard(sig)
+        _release()
         if on_error and _alive(owner):
             on_error(msg)
 
-    sig.result.connect(_done_ok)
-    sig.error.connect(_done_err)
-    _get_pool().start(job)
+    sig.result.connect(_done_ok, Qt.ConnectionType.QueuedConnection)
+    sig.error.connect(_done_err, Qt.ConnectionType.QueuedConnection)
+
+    def _job():
+        try:
+            res = fn(*args, **kwargs)
+        except Exception as e:  # noqa: BLE001
+            msg = str(e) or e.__class__.__name__
+            traceback.print_exc()
+            try:
+                sig.error.emit(msg)
+            except RuntimeError:
+                _release()
+            return
+        except BaseException:
+            _release()
+            raise
+        try:
+            sig.result.emit(res)
+        except RuntimeError:
+            _release()
+
+    _get_pool().start(_job)
 
 
 def wait_for_all(timeout_ms: int = 2000):
     """Waits (bounded) for background jobs to finish; used on shutdown."""
     if _pool is not None:
-        _pool.waitForDone(timeout_ms)
+        _pool.wait_for_done(timeout_ms)

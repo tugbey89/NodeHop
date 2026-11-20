@@ -1,4 +1,5 @@
 import csv
+import html
 import math
 from collections import Counter
 import os
@@ -8,18 +9,19 @@ from typing import Optional
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QTableWidget, QTableWidgetItem, QHeaderView, QLineEdit,
-    QScrollArea, QWidget, QMessageBox, QApplication
+    QScrollArea, QWidget, QMessageBox, QApplication, QAbstractItemView
 )
-from PyQt6.QtCore import Qt, QSize
+from PyQt6.QtCore import Qt, QSize, QTimer
 from PyQt6.QtGui import QPixmap, QImage, QKeySequence, QShortcut
 
 from nodehop.ui.async_utils import run_async
 from nodehop.utils.formatters import format_size
 
 MAX_PREVIEW_BYTES = 64 * 1024 * 1024  # images larger than this are not previewed
+MAX_ZOOM_SIDE = 8192  # cap zoomed pixmap dimensions to avoid multi-GB allocations
 
 
-def _read_remote(conn, path: str, limit: int) -> bytes:
+def _read_remote(conn, path: str, limit: int, reject_if_larger: bool = False) -> bytes:
     """Reads up to ``limit`` bytes on a dedicated SFTP session (worker thread only)."""
     if not conn or not conn.is_connected:
         raise RuntimeError("Remote server is not connected.")
@@ -28,17 +30,41 @@ def _read_remote(conn, path: str, limit: int) -> bytes:
         raise RuntimeError("Could not open an SFTP session.")
     broken = False
     try:
+        file_size = None
+        try:
+            st = sftp.stat(path)
+            if isinstance(getattr(st, "st_size", None), int):
+                file_size = st.st_size
+        except Exception:
+            pass
+        if reject_if_larger and file_size is not None and file_size > limit:
+            raise RuntimeError(
+                f"File is too large to preview ({format_size(file_size)}; limit {format_size(limit)})."
+            )
         with sftp.open(path, "rb") as f:
-            f.prefetch()
+            prefetch_size = min(file_size, limit) if (file_size is not None and file_size > 0) else limit
+            try:
+                f.prefetch(prefetch_size, max_concurrent_requests=32)
+            except TypeError:
+                f.prefetch(prefetch_size)
             return f.read(limit)
     except Exception:
-        broken = True
+        broken = not conn.check_alive()
         raise
     finally:
         conn.release_sftp(sftp, broken=broken)
 
 
-def _read_local(path: str, limit: int) -> bytes:
+def _read_local(path: str, limit: int, reject_if_larger: bool = False) -> bytes:
+    if reject_if_larger:
+        try:
+            size = os.path.getsize(path)
+            if size > limit:
+                raise RuntimeError(
+                    f"File is too large to preview ({format_size(size)}; limit {format_size(limit)})."
+                )
+        except OSError:
+            pass
     with open(path, "rb") as f:
         return f.read(limit)
 
@@ -73,7 +99,7 @@ class ImagePreviewDialog(QDialog):
 
         # Header
         top_bar = QHBoxLayout()
-        self.lbl_info = QLabel(f"<b>{self.filename}</b> - Loading...")
+        self.lbl_info = QLabel(f"<b>{html.escape(self.filename)}</b> - Loading...")
         top_bar.addWidget(self.lbl_info, 1)
 
         btn_zoom_in = QPushButton("🔍 +")
@@ -111,32 +137,52 @@ class ImagePreviewDialog(QDialog):
         QShortcut(QKeySequence("Escape"), self, activated=self.accept)
 
     def _load_image(self):
-        """Reads the file on a worker thread; the window stays responsive meanwhile."""
-        if self.is_remote:
-            run_async(_read_remote, self.conn, self.file_path, MAX_PREVIEW_BYTES,
-                      on_result=self._on_image_data, on_error=self._on_load_error, owner=self)
-        else:
-            run_async(_read_local, self.file_path, MAX_PREVIEW_BYTES,
-                      on_result=self._on_image_data, on_error=self._on_load_error, owner=self)
+        """Reads and decodes the image on a worker thread; the window stays responsive meanwhile."""
+        self._needs_fit_on_show = False
+
+        def work():
+            if self.is_remote:
+                raw = _read_remote(self.conn, self.file_path, MAX_PREVIEW_BYTES, reject_if_larger=True)
+            else:
+                raw = _read_local(self.file_path, MAX_PREVIEW_BYTES, reject_if_larger=True)
+            img = QImage.fromData(raw)
+            return img, len(raw)
+
+        run_async(work, on_result=self._on_image_decoded, on_error=self._on_load_error, owner=self)
 
     def _on_load_error(self, msg: str):
-        self.lbl_info.setText(f"<b>{self.filename}</b> - <span style='color: red;'>Error: {msg}</span>")
+        self.lbl_info.setText(
+            f"<b>{html.escape(self.filename)}</b> - <span style='color: red;'>Error: {html.escape(msg)}</span>"
+        )
 
-    def _on_image_data(self, raw_data: bytes):
-        image = QImage.fromData(raw_data)
+    def _on_image_decoded(self, res):
+        image, nbytes = res
         self.original_pixmap = QPixmap.fromImage(image)
         if self.original_pixmap.isNull():
-            self.lbl_info.setText(f"<b>{self.filename}</b> - <span style='color: red;'>Failed to decode image</span>")
+            self.lbl_info.setText(
+                f"<b>{html.escape(self.filename)}</b> - <span style='color: red;'>Failed to decode image</span>"
+            )
             return
         w = self.original_pixmap.width()
         h = self.original_pixmap.height()
-        self.lbl_info.setText(f"<b>{self.filename}</b> ({w}x{h} px, {format_size(len(raw_data))})")
-        self._fit_to_window()
+        self.lbl_info.setText(f"<b>{html.escape(self.filename)}</b> ({w}x{h} px, {format_size(nbytes)})")
+        if self.isVisible():
+            self._fit_to_window()
+        else:
+            self._needs_fit_on_show = True
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if getattr(self, "_needs_fit_on_show", False):
+            self._needs_fit_on_show = False
+            QTimer.singleShot(0, self, self._fit_to_window)
 
     def _fit_to_window(self):
         if self.original_pixmap.isNull():
             return
         area_size = self.scroll_area.viewport().size()
+        if area_size.width() <= 1 or area_size.height() <= 1:
+            return
         scaled = self.original_pixmap.scaled(
             area_size,
             Qt.AspectRatioMode.KeepAspectRatio,
@@ -155,7 +201,9 @@ class ImagePreviewDialog(QDialog):
     def _apply_zoom(self, factor):
         if self.original_pixmap.isNull():
             return
-        self.scale_factor = max(0.1, min(5.0, self.scale_factor * factor))
+        max_dim = max(1, self.original_pixmap.width(), self.original_pixmap.height())
+        max_scale = min(5.0, max(1.0, MAX_ZOOM_SIDE / max_dim))
+        self.scale_factor = max(0.1, min(max_scale, self.scale_factor * factor))
         new_size = self.original_pixmap.size() * self.scale_factor
         scaled = self.original_pixmap.scaled(
             new_size,
@@ -214,7 +262,11 @@ class DataTableDialog(QDialog):
         top_bar.addWidget(QLabel("<b>Filter rows:</b>"))
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Search in table...")
-        self.search_input.textChanged.connect(self._filter_table)
+        self._filter_timer = QTimer(self)
+        self._filter_timer.setSingleShot(True)
+        self._filter_timer.setInterval(120)
+        self._filter_timer.timeout.connect(lambda: self._filter_table(self.search_input.text()))
+        self.search_input.textChanged.connect(self._on_filter_text_changed)
         top_bar.addWidget(self.search_input, 1)
 
         self.lbl_stats = QLabel("Loading...")
@@ -232,6 +284,7 @@ class DataTableDialog(QDialog):
 
         # Table
         self.table = QTableWidget()
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSortingEnabled(True)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self.table.horizontalHeader().setResizeContentsPrecision(300)  # measure a sample of rows only
@@ -261,7 +314,7 @@ class DataTableDialog(QDialog):
 
         def failed(msg):
             self.show()
-            self.lbl_stats.setText(f"<span style='color: red;'>Error: {msg}</span>")
+            self.lbl_stats.setText(f"<span style='color: red;'>Error: {html.escape(msg)}</span>")
 
         run_async(work, on_result=done, on_error=failed, owner=self)
 
@@ -362,16 +415,32 @@ class DataTableDialog(QDialog):
         self.table.resizeColumnsToContents()
         self.lbl_stats.setText(f"{len(data)} rows, {len(header)} cols")
 
+    def _on_filter_text_changed(self, text: str):
+        if self.table.rowCount() <= 300:
+            self._filter_table(text)
+        else:
+            self._filter_timer.start()
+
     def _filter_table(self, text):
         query = text.lower()
-        for r in range(self.table.rowCount()):
-            row_visible = False
-            for c in range(self.table.columnCount()):
-                item = self.table.item(r, c)
-                if item and query in item.text().lower():
-                    row_visible = True
-                    break
-            self.table.setRowHidden(r, not row_visible)
+        self.table.setUpdatesEnabled(False)
+        try:
+            nrows = self.table.rowCount()
+            ncols = self.table.columnCount()
+            if not query:
+                for r in range(nrows):
+                    self.table.setRowHidden(r, False)
+                return
+            for r in range(nrows):
+                row_visible = False
+                for c in range(ncols):
+                    item = self.table.item(r, c)
+                    if item and query in item.text().lower():
+                        row_visible = True
+                        break
+                self.table.setRowHidden(r, not row_visible)
+        finally:
+            self.table.setUpdatesEnabled(True)
 
     def _copy_selected(self):
         selected = self.table.selectedItems()

@@ -190,7 +190,7 @@ class SiteTreeWidget(QTreeWidget):
         moved = self._moved_id or ""
         self._moved_id = None
         if moved:
-            QTimer.singleShot(0, lambda: self.drag_finished.emit(moved))
+            QTimer.singleShot(0, self, lambda: self.drag_finished.emit(moved))
 
     def execute_move(self, dragged_item: QTreeWidgetItem, target_item: Optional[QTreeWidgetItem], indicator):
         if not dragged_item or target_item == dragged_item:
@@ -608,10 +608,26 @@ class SiteManagerDialog(QDialog):
             # Never leave the tree with blocked signals (selection would stop updating the form)
             self.site_tree.blockSignals(False)
         self._apply_filter(self.site_filter.text())
-        if first_site_item:
-            self.site_tree.setCurrentItem(first_site_item)
+        chosen = first_site_item
+        if chosen is not None and chosen.isHidden():
+            chosen = self._first_visible_site_item()
+        if chosen:
+            self.site_tree.setCurrentItem(chosen)
         else:
             self._on_tree_selection_changed()
+
+    def _first_visible_site_item(self) -> Optional[QTreeWidgetItem]:
+        for idx in range(self.site_tree.topLevelItemCount()):
+            top = self.site_tree.topLevelItem(idx)
+            if top.isHidden():
+                continue
+            if top.data(0, Qt.ItemDataRole.UserRole + 1) == "site":
+                return top
+            for c_idx in range(top.childCount()):
+                child = top.child(c_idx)
+                if not child.isHidden() and child.data(0, Qt.ItemDataRole.UserRole + 1) == "site":
+                    return child
+        return None
 
     def _populate_tree(self) -> Optional[QTreeWidgetItem]:
         self.site_tree.clear()
@@ -767,8 +783,7 @@ class SiteManagerDialog(QDialog):
         item_type = item.data(0, Qt.ItemDataRole.UserRole + 1)
         if item_type == "site":
             self._connect_site()
-        elif item_type == "group":
-            item.setExpanded(not item.isExpanded())
+        # Groups already expand/collapse natively via QTreeWidget.expandsOnDoubleClick()
 
     def _on_tree_item_dropped(self):
         if self.selected_site:
@@ -958,7 +973,9 @@ class SiteManagerDialog(QDialog):
         is_key = (self.combo_auth.currentIndex() == 1)
         is_jump_key = (self.combo_jump_auth.currentIndex() == 1)
         folder = self.combo_folder.currentText().strip()
-        return {
+        # Preserve non-form keys (such as "notes") stored on the site profile
+        data = dict(self.selected_site) if isinstance(self.selected_site, dict) else {}
+        data.update({
             "id": site_id,
             "name": self.edit_name.text().strip() or "New Site",
             "folder": folder,
@@ -978,7 +995,8 @@ class SiteManagerDialog(QDialog):
             "jump_auth_type": "key" if is_jump_key else "password",
             "jump_password": self.edit_jump_pass.text(),
             "jump_key_path": self.edit_jump_key.text().strip() if is_jump_key else "",
-        }
+        })
+        return data
 
     def _save_current_site(self):
         data = self._get_form_site_data()
@@ -1184,10 +1202,11 @@ class SiteManagerDialog(QDialog):
             existing = next((x for x in self.cfg.sites
                              if x.get("host") == fz.get("host") and x.get("username") == fz.get("username")), None)
             if existing:
-                if fz.get("password"):
-                    existing["password"] = fz["password"]
-                    existing["auth_type"] = "password"
-                updated += 1
+                # Never overwrite a site switched to SSH key authentication
+                if fz.get("password") and existing.get("auth_type", "password") == "password":
+                    if existing.get("password") != fz["password"]:
+                        existing["password"] = fz["password"]
+                        updated += 1
             else:
                 self.cfg.sites.append(fz)
                 added += 1
@@ -1212,7 +1231,9 @@ class SiteManagerDialog(QDialog):
 
     def _on_test_finished(self, success: bool, message: str):
         self._testing = False
-        self.btn_test.setEnabled(True)
+        self.btn_test.setEnabled(self.selected_site is not None)
+        if not self.isVisible():
+            return  # dialog was closed while the test was running
         if success:
             self.lbl_status.setText("Connection successful.")
             QMessageBox.information(self, "Connection successful", message)

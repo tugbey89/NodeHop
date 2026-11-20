@@ -1319,6 +1319,193 @@ class TestBugFixRegressions(unittest.TestCase):
         finally:
             theme.manager.apply(orig)
 
+    def test_filtered_table_select_all_excludes_hidden_rows(self):
+        with tempfile.TemporaryDirectory() as td:
+            for fn in ("keep_important.txt", "temp_1.tmp", "temp_2.tmp"):
+                open(os.path.join(td, fn), "w").close()
+            pane = LocalPane(initial_path=td)
+            pane._apply_filter(".tmp")
+            pane.table.selectAll()
+            selected = [e["name"] for e in pane.table.selected_entries()]
+            self.assertEqual(sorted(selected), ["temp_1.tmp", "temp_2.tmp"])
+            self.assertNotIn("keep_important.txt", selected)
+            pane.close()
+
+    def test_transfer_worker_acquire_sftp_no_livelock_when_no_channels(self):
+        conn = MagicMock()
+        conn.is_connected = True
+        conn.acquire_sftp.return_value = None  # server refuses all dedicated channels
+        worker = TransferWorker(conn, max_concurrent=4)
+        try:
+            t1 = TransferTask("download", "/a", "/tmp/a", size=100)
+            t2 = TransferTask("download", "/b", "/tmp/b", size=100)
+            with worker._lock:
+                worker._active[t1.id] = t1
+                worker._active[t2.id] = t2
+            # Must return None immediately (shared fallback) instead of deadlocking forever
+            t0 = time.monotonic()
+            res = worker._acquire_sftp(t1)
+            self.assertIsNone(res)
+            self.assertLess(time.monotonic() - t0, 1.0)
+        finally:
+            worker.stop()
+
+    def test_quick_look_read_remote_bounds_prefetch(self):
+        from nodehop.ui.quick_look_dialog import _read_remote
+
+        sftp = MagicMock()
+        sftp.stat.return_value.st_size = 10 * 1024 * 1024 * 1024  # 10 GB remote file
+        rf = sftp.open.return_value.__enter__.return_value
+        rf.read.return_value = b"col1,col2\n1,2\n"
+        conn = MagicMock()
+        conn.is_connected = True
+        conn.acquire_sftp.return_value = sftp
+        conn.check_alive.return_value = True
+
+        limit = 5 * 1024 * 1024
+        data = _read_remote(conn, "/big.csv", limit)
+        self.assertEqual(data, b"col1,col2\n1,2\n")
+        rf.prefetch.assert_called_once_with(limit, max_concurrent_requests=32)
+
+    def test_syntax_highlighter_linear_json_and_freeform_fortran(self):
+        from PyQt6.QtGui import QTextDocument
+
+        # Free-form Fortran (.f90): column-1 'c' statements must NOT be highlighted as comments
+        doc_f90 = QTextDocument()
+        doc_f90.setPlainText("contains\ncall foo()\nINTEGER :: x")
+        hl_f90 = CodeHighlighter(doc_f90, ".f90", is_dark=True)
+        app.processEvents()
+        b0 = doc_f90.firstBlock()
+        kw_color = hl_f90.fmt_keyword.foreground().color()
+        cmt_color = hl_f90.fmt_comment.foreground().color()
+        type_color = hl_f90.fmt_type.foreground().color()
+        self.assertTrue(any(r.format.foreground().color() == kw_color for r in b0.layout().formats()))
+        self.assertFalse(any(r.format.foreground().color() == cmt_color for r in b0.layout().formats()))
+        b2 = b0.next().next()
+        self.assertTrue(any(r.format.foreground().color() == type_color for r in b2.layout().formats()))
+
+        # Large minified JSON must highlight rapidly without quadratic freeze
+        js_src = "{" + ",".join(f'"k{i}":"v{i}_abcd"' for i in range(2000)) + "}"
+        doc_js = QTextDocument()
+        t0 = time.perf_counter()
+        CodeHighlighter(doc_js, ".json", is_dark=True)
+        doc_js.setPlainText(js_src)
+        self.assertLess(time.perf_counter() - t0, 0.5)
+
+    def test_remote_compress_zip_and_colon_tar_and_trap_with_spaces(self):
+        import subprocess
+        from PyQt6.QtWidgets import QInputDialog
+
+        conn = MagicMock()
+        conn.is_connected = True
+        conn.exec_command.return_value = (0, "", "")
+        conn.current_site_info = {
+            "host": "hpc", "port": 22, "username": "u", "auth_type": "password", "password": "pw",
+            "use_jump": True, "jump_host": "jump", "jump_port": 22, "jump_user": "ju",
+            "jump_auth_type": "password", "jump_password": "jpw",
+        }
+        pane = RemotePane(conn)
+        pane.current_path = "/home/u"
+        pane.get_selected_entries = MagicMock(return_value=[{"name": "f.txt", "path": "/home/u/f.txt", "is_dir": False}])
+
+        # 1) zip must place '--' AFTER archive name
+        captured_cmds = []
+        def fake_run_async(fn, on_result=None, on_error=None, owner=None):
+            res = fn()
+            if on_result:
+                on_result(res)
+
+        conn.exec_command.side_effect = lambda cmd, timeout=30: (captured_cmds.append(cmd), (0, "", ""))[1]
+        with patch("nodehop.ui.remote_pane.run_async", side_effect=fake_run_async), \
+             patch.object(pane, "refresh"), \
+             patch.object(QInputDialog, "getText", return_value=("out.zip", True)):
+            pane._compress_selected_remote("zip")
+        self.assertEqual(len(captured_cmds), 1)
+        self.assertIn("zip -qr ./out.zip -- f.txt", captured_cmds[0])
+
+        # 2) tar with colon in archive name must use './' prefix
+        captured_cmds.clear()
+        with patch("nodehop.ui.remote_pane.run_async", side_effect=fake_run_async), \
+             patch.object(pane, "refresh"), \
+             patch.object(QInputDialog, "getText", return_value=("run_12:30.tar.gz", True)):
+            pane._compress_selected_remote("tar.gz")
+        self.assertIn("tar -czf ./run_12:30.tar.gz -- f.txt", captured_cmds[0])
+
+        # 3) open_ssh_terminal_here with spaces in TMPDIR produces valid bash syntax
+        with tempfile.TemporaryDirectory(prefix="nodehop dir ") as spaced_tmp:
+            with patch.dict(os.environ, {"TMPDIR": spaced_tmp}), \
+                 patch("nodehop.ui.remote_pane.shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("xterm", "sshpass") else None), \
+                 patch("nodehop.ui.remote_pane.subprocess.Popen") as mock_popen:
+                pane.open_ssh_terminal_here("/home/u")
+                script_path = mock_popen.call_args[0][0][-1]
+            chk = subprocess.run(["bash", "-n", script_path], capture_output=True, text=True)
+            self.assertEqual(chk.returncode, 0, chk.stderr)
+            with open(script_path) as sf:
+                content = sf.read()
+            self.assertIn("trap _nodehop_cleanup EXIT HUP INT TERM", content)
+            self.assertIn(" -- u@hpc ", content)
+        pane.close()
+
+    def test_editor_readonly_blocks_tab_and_replace_and_utf16_decode(self):
+        from PyQt6.QtGui import QKeyEvent
+        from nodehop.ui.file_editor_dialog import CodeEditor, decode_bytes
+
+        # UTF-16 BOM decoded cleanly without CP1254 corruption
+        raw_u16 = "hello world\n".encode("utf-16")
+        text, enc, lossy = decode_bytes(raw_u16)
+        self.assertEqual(text, "hello world\n")
+        self.assertEqual(enc, "utf-16")
+        self.assertFalse(lossy)
+
+        # Read-only CodeEditor ignores Tab and FileEditorDialog ignores Replace
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "ro.txt")
+            with open(p, "w") as f:
+                f.write("foo bar")
+            dlg = FileEditorDialog(p, is_remote=False)
+            dlg.editor.setReadOnly(True)
+            dlg.editor.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Tab, Qt.KeyboardModifier.NoModifier))
+            dlg.edit_find.setText("foo")
+            dlg.edit_replace.setText("baz")
+            dlg._replace_all()
+            self.assertEqual(dlg.editor.toPlainText(), "foo bar")
+            dlg.close()
+
+    def test_diff_sync_preserves_checkboxes_on_filter_toggle(self):
+        from nodehop.ui.diff_sync_dialog import DirectoryDiffDialog
+
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "a.txt"), "w") as f:
+                f.write("hello")
+            conn = MagicMock()
+            conn.is_connected = True
+            conn.list_dir.return_value = [
+                {"name": "b.txt", "path": "/b.txt", "is_dir": False, "size": 5, "mtime": time.time()}
+            ]
+            with patch("nodehop.ui.diff_sync_dialog.run_async",
+                       side_effect=lambda fn, on_result=None, on_error=None, owner=None: on_result(fn())):
+                dlg = DirectoryDiffDialog(td, "/", conn, MagicMock())
+                # Uncheck row 0, then toggle "Show differences only" off and on
+                dlg.table.item(0, 0).setCheckState(Qt.CheckState.Unchecked)
+                dlg.chk_diff_only.setChecked(False)
+                dlg.chk_diff_only.setChecked(True)
+                self.assertEqual(dlg.table.item(0, 0).checkState(), Qt.CheckState.Unchecked)
+                dlg.close()
+
+    def test_path_bar_rebuild_restores_override_cursor_mid_drag(self):
+        from PyQt6.QtWidgets import QLineEdit
+        from nodehop.ui.path_bar import PathBar
+
+        le = QLineEdit()
+        bar = PathBar(le, posix=True, home_fn=lambda: "/home/u", accepts_drop=lambda _md: False)
+        bar._rebuild("/home/u/a/b/c")
+        bar._dragging = True
+        QApplication.setOverrideCursor(Qt.CursorShape.ClosedHandCursor)
+        bar._rebuild("/home/u/other")
+        self.assertFalse(bar._dragging)
+        self.assertIsNone(QApplication.overrideCursor())
+        bar.close()
+
 
 if __name__ == "__main__":
     unittest.main()

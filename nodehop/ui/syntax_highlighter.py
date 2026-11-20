@@ -2,6 +2,9 @@ import re
 from PyQt6.QtGui import QSyntaxHighlighter, QTextCharFormat, QColor, QFont
 from PyQt6.QtCore import QRegularExpression
 
+MAX_HIGHLIGHT_LINE_LEN = 8192
+
+
 class CodeHighlighter(QSyntaxHighlighter):
     """
     Lightweight multi-language syntax highlighter supporting Python,
@@ -13,6 +16,7 @@ class CodeHighlighter(QSyntaxHighlighter):
         self.file_extension = file_extension.lower().lstrip(".")
         self.is_dark = is_dark
         self.highlighting_rules = []
+        self._token_re = None
         self._init_styles()
         self._build_rules()
 
@@ -63,8 +67,6 @@ class CodeHighlighter(QSyntaxHighlighter):
 
     def _build_rules(self):
         self.highlighting_rules.clear()
-        self._comment_rules = []
-        self._string_rules = []
         ext = self.file_extension
         self.current_lang = "generic"
 
@@ -72,6 +74,7 @@ class CodeHighlighter(QSyntaxHighlighter):
         keywords = []
         types = []
         comment_chars = ["#"]
+        directive_patterns = []
 
         if ext in ("py", "python"):
             self.current_lang = "python"
@@ -93,11 +96,8 @@ class CodeHighlighter(QSyntaxHighlighter):
             ]
             types = ["true", "false"]
             comment_chars = ["#"]
-            # SBATCH / PBS directives highlighting (handled at comment priority so `#` does not overwrite it)
-            self._comment_rules.append((
-                QRegularExpression(r"#SBATCH[^\n]*|#PBS[^\n]*"),
-                self.fmt_directive
-            ))
+            # SBATCH / PBS directives highlighting (matched before `#` comments)
+            directive_patterns.append(r"#SBATCH[^\n]*|#PBS[^\n]*")
 
         elif ext in ("c", "cpp", "cxx", "cc", "h", "hpp"):
             self.current_lang = "c"
@@ -125,7 +125,8 @@ class CodeHighlighter(QSyntaxHighlighter):
                 "open", "close", "read", "write", "print", "format"
             ]
             types = ["integer", "real", "double", "precision", "complex", "character", "logical"]
-            comment_chars = ["!", "c", "C"]
+            # Fixed-form (.f, .for) treats column-1 c/C/* as comments; free-form (.f90+) uses '!' only
+            comment_chars = ["!", "c", "C"] if ext in ("f", "for") else ["!"]
 
         elif ext in ("json", "yaml", "yml"):
             self.current_lang = "json_yaml"
@@ -137,86 +138,68 @@ class CodeHighlighter(QSyntaxHighlighter):
             keywords = ["if", "else", "for", "while", "return", "function", "class", "import"]
             comment_chars = ["#", "//"]
 
-        # 1. Keywords
-        for kw in keywords:
-            pattern = QRegularExpression(rf"\b{kw}\b", QRegularExpression.PatternOption.CaseInsensitiveOption if ext.startswith("f") else QRegularExpression.PatternOption.NoPatternOption)
-            self.highlighting_rules.append((pattern, self.fmt_keyword))
+        ci_opt = (QRegularExpression.PatternOption.CaseInsensitiveOption
+                  if self.current_lang == "fortran"
+                  else QRegularExpression.PatternOption.NoPatternOption)
 
-        # 2. Types / Literals
-        for t in types:
-            pattern = QRegularExpression(rf"\b{t}\b")
-            self.highlighting_rules.append((pattern, self.fmt_type))
+        # 1. Keywords (single combined alternation regex)
+        if keywords:
+            self.highlighting_rules.append((
+                QRegularExpression(r"\b(?:" + "|".join(re.escape(k) for k in keywords) + r")\b", ci_opt),
+                self.fmt_keyword
+            ))
+
+        # 2. Types / Literals (single combined alternation regex)
+        if types:
+            self.highlighting_rules.append((
+                QRegularExpression(r"\b(?:" + "|".join(re.escape(t) for t in types) + r")\b", ci_opt),
+                self.fmt_type
+            ))
 
         # 3. Numeric values
         self.highlighting_rules.append((
-            QRegularExpression(r"\b[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?\b"),
+            QRegularExpression(r"\b[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\b"),
             self.fmt_number
         ))
 
-        # 4. String literals (double and single quotes)
-        self._string_rules.append((
-            QRegularExpression(r'"[^"\\]*(\\.[^"\\]*)*"'),
-            self.fmt_string
-        ))
-        self._string_rules.append((
-            QRegularExpression(r"'[^'\\]*(\\.[^'\\]*)*'"),
-            self.fmt_string
-        ))
-
-        # 5. Comments
+        # 4. Single-pass O(N) regex resolving strings, directives, and comments left-to-right
+        comment_alts = []
         seen_c = set()
         for c in comment_chars:
             if c in ("#", "!"):
-                self._comment_rules.append((
-                    QRegularExpression(rf"{c}[^\n]*"),
-                    self.fmt_comment
-                ))
+                comment_alts.append(rf"{re.escape(c)}[^\n]*")
             elif c == "//":
-                self._comment_rules.append((
-                    QRegularExpression(r"//[^\n]*"),
-                    self.fmt_comment
-                ))
+                comment_alts.append(r"//[^\n]*")
             elif c in ("c", "C") and "col0_c" not in seen_c:
                 seen_c.add("col0_c")
-                self._comment_rules.append((
-                    QRegularExpression(r"^[cC*][^\n]*"),
-                    self.fmt_comment
-                ))
+                comment_alts.append(r"^[cC*][^\n]*")
+
+        token_parts = [r'(?P<str>"[^"\\]*(?:\\.[^"\\]*)*"|\'[^\'\\]*(?:\\.[^\'\\]*)*\')']
+        if directive_patterns:
+            token_parts.append(r"(?P<dir>" + "|".join(directive_patterns) + r")")
+        if comment_alts:
+            token_parts.append(r"(?P<cmt>" + "|".join(comment_alts) + r")")
+        self._token_re = QRegularExpression("|".join(token_parts))
 
     def highlightBlock(self, text):
+        if not text or len(text) > MAX_HIGHLIGHT_LINE_LEN:
+            return
         for pattern, fmt in self.highlighting_rules:
             match_iterator = pattern.globalMatch(text)
             while match_iterator.hasNext():
                 match = match_iterator.next()
                 self.setFormat(match.capturedStart(), match.capturedLength(), fmt)
 
-        # Resolve strings vs single-line comments left-to-right so neither corrupts the other
-        pos = 0
-        n = len(text)
-        while pos < n:
-            best_start = n
-            best_len = 0
-            best_fmt = None
-            is_comment = False
-            for pattern, fmt in self._string_rules:
-                m = pattern.match(text, pos)
-                if m.hasMatch() and m.capturedStart() < best_start:
-                    best_start = m.capturedStart()
-                    best_len = m.capturedLength()
-                    best_fmt = fmt
-                    is_comment = False
-            for pattern, fmt in self._comment_rules:
-                m = pattern.match(text, pos)
-                if m.hasMatch():
-                    ms = m.capturedStart()
-                    if ms < best_start or (ms == best_start and fmt is self.fmt_directive):
-                        best_start = ms
-                        best_len = m.capturedLength()
-                        best_fmt = fmt
-                        is_comment = True
-            if best_fmt is None or best_len <= 0:
-                break
-            self.setFormat(best_start, best_len, best_fmt)
-            if is_comment:
-                break
-            pos = best_start + best_len
+        # Resolve strings vs directives vs single-line comments in a single linear pass
+        if self._token_re is not None:
+            it = self._token_re.globalMatch(text)
+            while it.hasNext():
+                m = it.next()
+                if m.capturedLength("str") > 0:
+                    self.setFormat(m.capturedStart("str"), m.capturedLength("str"), self.fmt_string)
+                elif m.capturedLength("dir") > 0:
+                    self.setFormat(m.capturedStart("dir"), m.capturedLength("dir"), self.fmt_directive)
+                    break
+                elif m.capturedLength("cmt") > 0:
+                    self.setFormat(m.capturedStart("cmt"), m.capturedLength("cmt"), self.fmt_comment)
+                    break

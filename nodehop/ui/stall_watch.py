@@ -45,8 +45,20 @@ def _native_stacks(timeout: float = 25.0) -> str:
         out, _ = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         proc.kill()
+        try:
+            proc.communicate(timeout=2)
+        except Exception:
+            try:
+                proc.wait(timeout=1)
+            except Exception:
+                pass
         out = "(gdb timed out)"
     finally:
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
         if libc is not None:
             try:
                 libc.prctl(_PR_SET_PTRACER, 0, 0, 0, 0)
@@ -57,17 +69,19 @@ def _native_stacks(timeout: float = 25.0) -> str:
 
 def start(log_fn, parent) -> QTimer:
     beat = {"t": time.monotonic()}
+    stop_ev = threading.Event()
     timer = QTimer(parent)
     timer.setInterval(200)
     timer.timeout.connect(lambda: beat.__setitem__("t", time.monotonic()))
     timer.start()
+    if parent is not None:
+        parent.destroyed.connect(stop_ev.set)
     gui_thread = threading.get_ident()
 
     def watch():
         reported = False
         native_dumps = 0
-        while True:
-            time.sleep(0.5)
+        while not stop_ev.wait(0.5):
             age = time.monotonic() - beat["t"]
             if age >= STALL_SECONDS and not reported:
                 reported = True
@@ -82,7 +96,7 @@ def start(log_fn, parent) -> QTimer:
                 # Write the Python stacks first: if the app is killed while gdb runs
                 # (the user closes the "Not responding" window), they are not lost
                 log_fn(text)
-                if native_dumps < MAX_NATIVE_DUMPS:
+                if native_dumps < MAX_NATIVE_DUMPS and not stop_ev.is_set():
                     native_dumps += 1
                     native = _native_stacks(timeout=12.0)
                     if native:

@@ -141,7 +141,11 @@ class ToastManager(QObject):
         out = []
         for e in data[-MAX_HISTORY:]:
             if isinstance(e, dict) and e.get("title"):
-                out.append({"time": float(e.get("time") or 0), "title": str(e["title"]),
+                try:
+                    ts = float(e.get("time") or 0)
+                except (TypeError, ValueError):
+                    ts = 0.0
+                out.append({"time": ts, "title": str(e["title"]),
                             "message": str(e.get("message") or ""), "level": str(e.get("level") or "info"),
                             "read": bool(e.get("read", True))})
         return out
@@ -359,5 +363,6 @@ class NotificationHistoryPopup(QFrame):
         screen = anchor.screen().availableGeometry() if anchor.screen() else None
         if screen is not None:
             pos.setX(max(screen.left() + 8, min(pos.x(), screen.right() - self.width() - 8)))
+            pos.setY(max(screen.top() + 8, min(pos.y(), screen.bottom() - self.height() - 8)))
         self.move(pos)
         self.show()

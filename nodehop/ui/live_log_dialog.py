@@ -1,6 +1,8 @@
 import codecs
+import html
 import os
 import shlex
+import socket
 import threading
 import time
 from typing import Optional
@@ -55,6 +57,12 @@ class TailWorker(QThread):
             if self._stop.is_set():
                 return
             channel.settimeout(0.2)  # recv() wakes up regularly to check for stop
+            # Allocate a PTY so closing the channel delivers SIGHUP to remote tail -F
+            # (without a PTY, tail -F stays orphaned on the cluster if the log is idle).
+            try:
+                channel.get_pty(term="dumb", width=200, height=24)
+            except Exception:
+                pass
             channel.exec_command(f"tail -n {int(self.initial_lines)} -F -- {shlex.quote(self.remote_path)}")
 
             buf = []
@@ -69,7 +77,7 @@ class TailWorker(QThread):
                     continue
                 try:
                     data = channel.recv(65536)
-                except OSError:  # socket.timeout: nothing new
+                except (socket.timeout, TimeoutError):  # nothing new
                     data = None
                 if data == b"":
                     break  # tail ended (file gone, command failed)
@@ -91,6 +99,14 @@ class TailWorker(QThread):
                         self.chunk_received.emit(text)
                     last_flush = now
             if not self._stop.is_set():
+                # Flush any bytes buffered since the last flush interval before EOF
+                raw = b"".join(buf)
+                if len(raw) > MAX_CHUNK:
+                    raw = raw[-MAX_CHUNK:]
+                    decoder.reset()
+                tail_text = decoder.decode(raw, final=True)
+                if tail_text:
+                    self.chunk_received.emit(tail_text)
                 err = b""
                 try:
                     while channel.recv_stderr_ready():
@@ -147,7 +163,7 @@ class LiveLogDialog(QDialog):
 
         # Header bar
         top_bar = QHBoxLayout()
-        top_bar.addWidget(QLabel(f"<b>File:</b> {self.filename}"))
+        top_bar.addWidget(QLabel(f"<b>File:</b> {html.escape(self.filename)}"))
 
         self.chk_autoscroll = QCheckBox("Auto-Scroll")
         self.chk_autoscroll.setChecked(True)
@@ -213,6 +229,8 @@ class LiveLogDialog(QDialog):
             sb.setValue(sb.maximum())
 
     def _on_stream_stopped(self, msg: str):
+        self.btn_pause.setEnabled(False)
+        self.tail_worker = None
         self.lbl_status.setText(f"⚪ {msg}")
 
     def _toggle_pause(self):

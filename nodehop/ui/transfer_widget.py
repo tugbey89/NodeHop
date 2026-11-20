@@ -53,10 +53,11 @@ class TransferModel(QAbstractTableModel):
         """Appends rows in one insert (queueing a folder adds thousands of tasks at once)."""
         new = []
         seen = set()
-        for tid in task_ids:
-            if tid not in self.row_of and tid not in seen and tid in self.worker.tasks:
-                new.append(tid)
-                seen.add(tid)
+        with self.worker._lock:
+            for tid in task_ids:
+                if tid not in self.row_of and tid not in seen and tid in self.worker.tasks:
+                    new.append(tid)
+                    seen.add(tid)
         if not new:
             return
         first = len(self.ids)
@@ -67,8 +68,10 @@ class TransferModel(QAbstractTableModel):
         self.endInsertRows()
 
     def rebuild(self):
+        with self.worker._lock:
+            new_ids = list(self.worker.tasks.keys())
         self.beginResetModel()
-        self.ids = list(self.worker.tasks.keys())
+        self.ids = new_ids
         self.row_of = {tid: i for i, tid in enumerate(self.ids)}
         self.endResetModel()
 
@@ -78,7 +81,8 @@ class TransferModel(QAbstractTableModel):
 
     def task_at(self, row: int):
         if 0 <= row < len(self.ids):
-            return self.worker.tasks.get(self.ids[row])
+            with self.worker._lock:
+                return self.worker.tasks.get(self.ids[row])
         return None
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
@@ -383,11 +387,13 @@ class TransferWidget(QFrame):
 
     def _tick(self):
         # read-only peeks: running transfers, and file operations (their bar animates)
-        running = self.worker._active or self.worker.running_ops
-        if not running and self.worker.version == self._seen_version:
+        with self.worker._lock:
+            running = bool(self.worker._active or self.worker.running_ops)
+            version = self.worker.version
+        if not running and version == self._seen_version:
             return  # idle and nothing changed: no repaint, no summary scan over all tasks
-        self._seen_version = self.worker.version
-        if self.model.ids and self.isVisible():
+        self._seen_version = version
+        if self.model.ids and self.queue_table.isVisible():
             # Only repaint what is visible
             top = self.queue_table.rowAt(0)
             bottom = self.queue_table.rowAt(self.queue_table.viewport().height() - 1)
@@ -455,9 +461,11 @@ class TransferWidget(QFrame):
         color = {
             "INFO": pal["accent"], "SUCCESS": pal["success"], "WARNING": pal["warning"], "ERROR": pal["danger"]
         }.get(level, pal["text_muted"])
-        entry = (f"<span style='color:{pal['text_faint']}'>{timestamp}</span>&nbsp;&nbsp;"
+        # Omit inline color on the message body so it inherits QTextEdit#logView's current
+        # theme color (hardcoding LIGHT['text'] made logs invisible after switching to dark mode).
+        entry = (f"<span style='color:{pal['text_muted']}'>{timestamp}</span>&nbsp;&nbsp;"
                  f"<span style='color:{color}; font-weight:600'>{html.escape(level):<7}</span>&nbsp;&nbsp;"
-                 f"<span style='color:{pal['text']}'>{html.escape(str(msg))}</span>")
+                 f"{html.escape(str(msg))}")
         sb = self.log_text.verticalScrollBar()
         at_bottom = sb.value() >= sb.maximum() - 4
         self.log_text.append(entry)

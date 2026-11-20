@@ -10,6 +10,7 @@ tile and the white front file stay the same in every color.
 """
 import hashlib
 import os
+import tempfile
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -107,17 +108,35 @@ def update_launcher_icon(palette: Optional[Dict[str, str]] = None) -> bool:
     try:
         text = desktop.read_text(encoding="utf-8")
         _LAUNCHER_ICON_DIR.mkdir(parents=True, exist_ok=True)
-        tmp_icon = icon_path.with_suffix(".svg.tmp")
-        tmp_icon.write_bytes(svg)
-        os.replace(tmp_icon, icon_path)  # the file is complete before the launcher names it
+        fd, tmp_icon = tempfile.mkstemp(prefix=".nodehop-", suffix=".svg.tmp", dir=str(_LAUNCHER_ICON_DIR))
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(svg)
+            os.replace(tmp_icon, icon_path)  # the file is complete before the launcher names it
+            tmp_icon = None
+        finally:
+            if tmp_icon:
+                try:
+                    os.remove(tmp_icon)
+                except OSError:
+                    pass
 
         lines = text.splitlines()
         previous = next((l[5:].strip() for l in lines if l.startswith("Icon=")), "")
         new_lines = [f"Icon={icon_path}" if l.startswith("Icon=") else l for l in lines]
         if new_lines != lines:
-            tmp = desktop.with_suffix(".desktop.tmp")
-            tmp.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
-            os.replace(tmp, desktop)
+            fd2, tmp_desk = tempfile.mkstemp(prefix=".nodehop-", suffix=".desktop.tmp", dir=str(desktop.parent))
+            try:
+                with os.fdopen(fd2, "w", encoding="utf-8") as f:
+                    f.write("\n".join(new_lines) + "\n")
+                os.replace(tmp_desk, desktop)
+                tmp_desk = None
+            finally:
+                if tmp_desk:
+                    try:
+                        os.remove(tmp_desk)
+                    except OSError:
+                        pass
         # Keep the icon the dock may still be showing (the previous one); drop older ones
         for old in _LAUNCHER_ICON_DIR.glob("nodehop-*.svg"):
             if old != icon_path and str(old) != previous:

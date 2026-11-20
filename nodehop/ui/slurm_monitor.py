@@ -1,3 +1,4 @@
+import html
 import json
 import os
 import re
@@ -5,6 +6,7 @@ import time
 import shlex
 import shutil
 import subprocess
+import threading
 from typing import Dict, Any, List, Optional
 
 from PyQt6.QtWidgets import (
@@ -66,7 +68,7 @@ class JobDetailsDialog(QDialog):
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(8)
 
-        lbl = QLabel(f"<b>SLURM scontrol details for Job ID {job_id}:</b>")
+        lbl = QLabel(f"<b>SLURM scontrol details for Job ID {html.escape(str(job_id))}:</b>")
         layout.addWidget(lbl)
 
         txt = QTextEdit()
@@ -116,6 +118,8 @@ class SlurmJobMonitorWidget(QWidget):
         self._checking: set = set()  # job ids with a sacct lookup running
         self._is_refreshing = False
         self._conn_gen = 0
+        self._last_active_sig = None
+        self._last_active_saved_at = 0.0
 
         self._init_ui()
 
@@ -199,6 +203,7 @@ class SlurmJobMonitorWidget(QWidget):
             hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setShowGrid(False)
         self.table.setAlternatingRowColors(True)
         self.table.itemDoubleClicked.connect(lambda item: self._show_selected_details())
@@ -225,19 +230,32 @@ class SlurmJobMonitorWidget(QWidget):
         self._unconfirmed = {}
         self._gone_misses = {}
         self._first_refresh = True
+        self._last_active_sig = None
+        self._last_active_saved_at = 0.0
 
-    def _save_active(self, current_jobs: Dict[str, Dict[str, str]]):
+    def _save_active(self, current_jobs: Dict[str, Dict[str, str]], force: bool = False):
         """Remember what squeue showed just now (and when) for the next connection."""
         if not self._origin:
             return
+        notified_tail = self._notified[-MAX_NOTIFIED_IDS:]
+        sig = (
+            self._origin,
+            tuple(sorted((k, v.get("state", ""), v.get("workdir", "")) for k, v in current_jobs.items())),
+            tuple(notified_tail),
+        )
+        now = time.monotonic()
+        if not force and sig == self._last_active_sig and (now - self._last_active_saved_at) < 60.0:
+            return  # unchanged within the last minute: avoid fsync on the GUI thread every 15s
         store = _load_json_dict(ACTIVE_JOBS_FILE)
         store[self._origin] = {
             "seen_at": time.time(),
             "jobs": current_jobs,
-            "notified": self._notified[-MAX_NOTIFIED_IDS:],
+            "notified": notified_tail,
         }
         try:
             _atomic_write_json(ACTIVE_JOBS_FILE, store)
+            self._last_active_sig = sig
+            self._last_active_saved_at = now
         except Exception:
             pass
 
@@ -285,9 +303,9 @@ class SlurmJobMonitorWidget(QWidget):
             return out
 
         def done(out):
-            self._checking.discard(jid)
             if gen != self._conn_gen or self._origin != origin or not self.conn.is_connected:
-                return  # disconnected or switched server meanwhile
+                return  # disconnected or switched server meanwhile (do not touch newer connection's _checking)
+            self._checking.discard(jid)
             if jid in self._prev_jobs:
                 self._unconfirmed.pop(jid, None)
                 return  # back in squeue meanwhile: it never ended
@@ -311,7 +329,12 @@ class SlurmJobMonitorWidget(QWidget):
             self._unconfirmed.pop(jid, None)
             self._finish_job(job, state or "FINISHED", elapsed)
 
-        run_async(work, on_result=done, on_error=lambda _m: done(""), owner=self)
+        def failed(_msg):
+            # Transient SSH/timeout error: do not increment _gone_misses or falsely mark finished
+            if gen == self._conn_gen and self._origin == origin:
+                self._checking.discard(jid)
+
+        run_async(work, on_result=done, on_error=failed, owner=self)
 
     def _finish_job(self, job: Dict[str, str], state: str, elapsed: str = ""):
         jid = job["id"]
@@ -375,9 +398,11 @@ class SlurmJobMonitorWidget(QWidget):
         origin = self._origin
         gen = self._conn_gen
         # Format the start time in the cluster's own clock/time zone, then ask sacct
-        cmd = (f"S=$(date -d @{since_epoch} +%Y-%m-%dT%H:%M:%S 2>/dev/null) || exit 3; echo \"SINCE=$S\"; "
-               f"sacct -u \"$USER\" -X -n -P -S \"$S\" -o JobID,JobName%200,State,Elapsed,End,WorkDir 2>/dev/null "
-               f"|| sacct -u \"$USER\" -X -n -P -S \"$S\" -o JobID,JobName%200,State,Elapsed,End 2>/dev/null")
+        # Wrapped in `sh -c` so POSIX `$()` works even when the remote login shell is csh/tcsh.
+        inner = (f'S=$(date -d @{since_epoch} +%Y-%m-%dT%H:%M:%S 2>/dev/null) || exit 3; echo "SINCE=$S"; '
+                 f'sacct -u "$USER" -X -n -P -S "$S" -o JobID,JobName%200,State,Elapsed,End,WorkDir 2>/dev/null '
+                 f'|| sacct -u "$USER" -X -n -P -S "$S" -o JobID,JobName%200,State,Elapsed,End 2>/dev/null')
+        cmd = "sh -c " + shlex.quote(inner)
 
         def work():
             _code, out, _err = self.conn.exec_command(cmd, timeout=20)
@@ -417,15 +442,18 @@ class SlurmJobMonitorWidget(QWidget):
         def finish(jobs: Dict[str, Dict[str, Any]]):
             if gen != self._conn_gen or origin != self._origin or not self.conn.is_connected:
                 return
+            # Re-filter against current live state in case another refresh completed while sacct ran
+            already = set(self._prev_jobs) | set(self._finished) | set(self._notified)
+            jobs = {jid: j for jid, j in jobs.items() if jid not in already}
             if not jobs:
-                self._save_active(self._tracked_jobs())
+                self._save_active(self._tracked_jobs(), force=True)
                 return
             items = []
             for jid, job in jobs.items():
                 job = dict(job)
                 end = job.pop("_end", "")
                 job.setdefault("state", "FINISHED")
-                if job["state"] in ("RUNNING", "PENDING", "CONFIGURING", "COMPLETING"):
+                if job["state"].upper() in UNFINISHED_STATES:
                     job["state"] = "FINISHED"  # squeue state from last time; how it ended is unknown
                 try:
                     job["finished_at"] = time.mktime(time.strptime(end, "%Y-%m-%dT%H:%M:%S"))
@@ -639,49 +667,53 @@ class SlurmJobMonitorWidget(QWidget):
         muted = QColor(theme.current()["text_muted"])
         cur = self.table.currentRow()
         cur_id = self.table.item(cur, 0).text() if cur >= 0 and self.table.item(cur, 0) else None
-        self.table.setRowCount(len(rows))
-        for row, (job, is_finished) in enumerate(rows):
-            id_item = QTableWidgetItem(job["id"])
-            id_item.setData(FINISHED_ROLE, is_finished)
-            id_item.setData(Qt.ItemDataRole.UserRole, job.get("workdir", ""))
-            if job.get("workdir"):
-                id_item.setToolTip(job["workdir"])
-            self.table.setItem(row, 0, id_item)
-            self.table.setItem(row, 1, QTableWidgetItem(job["name"]))
-            self.table.setItem(row, 2, QTableWidgetItem(job["partition"]))
-            self.table.setItem(row, 3, QTableWidgetItem(job["user"]))
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.setRowCount(len(rows))
+            for row, (job, is_finished) in enumerate(rows):
+                id_item = QTableWidgetItem(job["id"])
+                id_item.setData(FINISHED_ROLE, is_finished)
+                id_item.setData(Qt.ItemDataRole.UserRole, job.get("workdir", ""))
+                if job.get("workdir"):
+                    id_item.setToolTip(job["workdir"])
+                self.table.setItem(row, 0, id_item)
+                self.table.setItem(row, 1, QTableWidgetItem(job["name"]))
+                self.table.setItem(row, 2, QTableWidgetItem(job["partition"]))
+                self.table.setItem(row, 3, QTableWidgetItem(job["user"]))
 
-            state_item = QTableWidgetItem(job["state"])
-            state = job["state"].upper()
-            if state in ("RUNNING", "R"):
-                state_item.setForeground(QColor("#2e7d32"))
-            elif state in ("PENDING", "PD"):
-                state_item.setForeground(QColor("#f57c00"))
-            elif state in ("COMPLETED", "CD"):
-                state_item.setForeground(QColor("#1976d2"))
-            elif state in ("FAILED", "F", "CANCELLED", "CA", "TIMEOUT", "TO", "OUT_OF_MEMORY", "NODE_FAIL"):
-                state_item.setForeground(QColor("#d32f2f"))
-            elif is_finished:
-                state_item.setForeground(muted)
-            self.table.setItem(row, 4, state_item)
+                state_item = QTableWidgetItem(job["state"])
+                state = job["state"].upper()
+                if state in ("RUNNING", "R"):
+                    state_item.setForeground(QColor("#2e7d32"))
+                elif state in ("PENDING", "PD"):
+                    state_item.setForeground(QColor("#f57c00"))
+                elif state in ("COMPLETED", "CD"):
+                    state_item.setForeground(QColor("#1976d2"))
+                elif state in ("FAILED", "F", "CANCELLED", "CA", "TIMEOUT", "TO", "OUT_OF_MEMORY", "NODE_FAIL"):
+                    state_item.setForeground(QColor("#d32f2f"))
+                elif is_finished:
+                    state_item.setForeground(muted)
+                self.table.setItem(row, 4, state_item)
 
-            self.table.setItem(row, 5, QTableWidgetItem(job.get("time", "")))
-            self.table.setItem(row, 6, QTableWidgetItem(job.get("nodes", "")))
-            if is_finished:
-                when = time.strftime("%d.%m %H:%M", time.localtime(job.get("finished_at") or 0))
-                self.table.setItem(row, 7, QTableWidgetItem(f"Finished {when}"))
-                for c in (0, 1, 2, 3, 5, 6, 7):
-                    it = self.table.item(row, c)
-                    it.setForeground(muted)
-                    it.setToolTip(it.toolTip() or "Finished job: kept until you remove it (Delete key)")
-            else:
-                self.table.setItem(row, 7, QTableWidgetItem(job.get("reason", "")))
-            if job["id"] == cur_id:
-                self.table.selectRow(row)
+                self.table.setItem(row, 5, QTableWidgetItem(job.get("time", "")))
+                self.table.setItem(row, 6, QTableWidgetItem(job.get("nodes", "")))
+                if is_finished:
+                    when = time.strftime("%d.%m %H:%M", time.localtime(job.get("finished_at") or 0))
+                    self.table.setItem(row, 7, QTableWidgetItem(f"Finished {when}"))
+                    for c in (0, 1, 2, 3, 5, 6, 7):
+                        it = self.table.item(row, c)
+                        it.setForeground(muted)
+                        it.setToolTip(it.toolTip() or "Finished job: kept until you remove it (Delete key)")
+                else:
+                    self.table.setItem(row, 7, QTableWidgetItem(job.get("reason", "")))
+                if job["id"] == cur_id:
+                    self.table.selectRow(row)
+        finally:
+            self.table.setUpdatesEnabled(True)
 
         self._update_clear_button()
         if status:
-            text = f"SLURM Jobs: {len(self._active)} active job(s)"
+            text = f"SLURM Jobs: {len(active)} active job(s)"
             if finished:
                 text += f" · {len(finished)} finished"
             self.header.set_status(text)
@@ -720,6 +752,8 @@ class SlurmJobMonitorWidget(QWidget):
             QMessageBox.information(self, "No selection", "Please select a SLURM job first.")
             return
         id_item = self.table.item(row, 0)
+        if id_item is None:
+            return
         job_id = id_item.text()
         workdir = (id_item.data(Qt.ItemDataRole.UserRole) or "").strip()
         if workdir:
@@ -727,6 +761,8 @@ class SlurmJobMonitorWidget(QWidget):
             return
 
         # squeue gave no %Z (old SLURM, or the list came from elsewhere): ask scontrol
+        gen = self._conn_gen
+        origin = self._origin
         cmd = f"scontrol show job {shlex.quote(job_id)} 2>&1"
 
         def work():
@@ -734,13 +770,24 @@ class SlurmJobMonitorWidget(QWidget):
             return self._parse_workdir(out)
 
         def done(path):
+            if gen != self._conn_gen or origin != self._origin or not self.conn.is_connected:
+                return
             if path:
-                id_item.setData(Qt.ItemDataRole.UserRole, path)
+                # Never touch the earlier QTableWidgetItem (a 15s refresh may have replaced it)
+                for r in range(self.table.rowCount()):
+                    it = self.table.item(r, 0)
+                    if it is not None and it.text() == job_id:
+                        it.setData(Qt.ItemDataRole.UserRole, path)
+                        break
+                if job_id in self._finished:
+                    self._finished[job_id]["workdir"] = path
                 callback(path)
             else:
                 QMessageBox.warning(self, "Job folder", f"Could not find the working directory of job {job_id}.")
 
         def failed(msg):
+            if gen != self._conn_gen or origin != self._origin:
+                return
             QMessageBox.warning(self, "Job folder", f"Could not read job {job_id}:\n{msg}")
 
         run_async(work, on_result=done, on_error=failed, owner=self)
@@ -755,6 +802,8 @@ class SlurmJobMonitorWidget(QWidget):
         if item is None:
             return
         job_id = item.text()
+        gen = self._conn_gen
+        origin = self._origin
         cmd = f"scontrol show job {shlex.quote(job_id)} 2>&1"
 
         def work():
@@ -762,10 +811,17 @@ class SlurmJobMonitorWidget(QWidget):
             return out
 
         def done(details):
+            if gen != self._conn_gen or origin != self._origin:
+                return
             dlg = JobDetailsDialog(job_id, details, parent=self.window())
-            dlg.exec()
+            try:
+                dlg.exec()
+            finally:
+                dlg.deleteLater()
 
         def failed(msg):
+            if gen != self._conn_gen or origin != self._origin:
+                return
             QMessageBox.warning(self, "Job details", f"Could not read job {job_id}:\n{msg}")
 
         run_async(work, on_result=done, on_error=failed, owner=self)
@@ -773,7 +829,8 @@ class SlurmJobMonitorWidget(QWidget):
     def _send_system_notification(self, title: str, message: str):
         if shutil.which("notify-send"):
             try:
-                subprocess.Popen(["notify-send", "-a", "NodeHop", title, message], start_new_session=True)
+                proc = subprocess.Popen(["notify-send", "-a", "NodeHop", title, message], start_new_session=True)
+                threading.Thread(target=proc.wait, name="nodehop-notify-reap", daemon=True).start()
             except Exception:
                 pass
 

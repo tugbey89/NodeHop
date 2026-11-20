@@ -28,10 +28,7 @@ class Session:
 
         show_hidden = bool(settings.get("show_hidden_files", False))
         auto_refresh = bool(settings.get("auto_refresh", True))
-        self.local_pane = LocalPane(initial_path=local_start)
-        self.local_pane.show_hidden = show_hidden
-        if show_hidden:
-            self.local_pane.refresh()
+        self.local_pane = LocalPane(initial_path=local_start, show_hidden=show_hidden)
         self.local_pane.set_auto_refresh(auto_refresh)
         self.remote_pane = RemotePane(self.conn)
         self.remote_pane.show_hidden = show_hidden

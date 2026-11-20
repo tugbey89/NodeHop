@@ -1,7 +1,9 @@
 import os
 import posixpath
 import stat
+import tempfile
 import time
+import uuid
 from typing import Optional
 
 from PyQt6.QtWidgets import (
@@ -132,9 +134,10 @@ class CodeEditor(QPlainTextEdit):
             block_number += 1
 
     def keyPressEvent(self, event):
-        # Convert Tab to 4 spaces
+        # Convert Tab to 4 spaces (never mutate a read-only document)
         if event.key() == Qt.Key.Key_Tab and not (event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
-            self.insertPlainText("    ")
+            if not self.isReadOnly():
+                self.insertPlainText("    ")
             return
         super().keyPressEvent(event)
 
@@ -148,6 +151,11 @@ def decode_bytes(raw: bytes):
     if raw.startswith(b"\xef\xbb\xbf"):
         try:
             return raw.decode("utf-8-sig"), "utf-8-sig", False
+        except UnicodeDecodeError:
+            pass
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16"), "utf-16", False
         except UnicodeDecodeError:
             pass
     for enc in ENCODINGS:
@@ -197,10 +205,13 @@ def _remote_read(conn, path: str) -> bytes:
     try:
         if shared:
             with conn._lock:
-                return _read_from(conn.sftp, path)
+                cur = conn.sftp
+                if not conn.is_connected or cur is None:
+                    raise RuntimeError("Not connected to remote server.")
+                return _read_from(cur, path)
         return _read_from(sftp, path)
     except BaseException:
-        broken = True
+        broken = not conn.check_alive()
         raise
     finally:
         if not shared:
@@ -212,8 +223,14 @@ def _read_from(sftp, path: str) -> bytes:
     if size > MAX_EDIT_SIZE:
         raise RuntimeError(f"File is too large to edit ({format_size(size)}). Download it instead.")
     with sftp.open(path, "rb") as f:
-        f.prefetch(size)
-        return f.read()
+        try:
+            f.prefetch(min(size, MAX_EDIT_SIZE) if size > 0 else MAX_EDIT_SIZE, max_concurrent_requests=32)
+        except TypeError:
+            f.prefetch(min(size, MAX_EDIT_SIZE) if size > 0 else MAX_EDIT_SIZE)
+        raw = f.read(MAX_EDIT_SIZE + 1)
+    if len(raw) > MAX_EDIT_SIZE:
+        raise RuntimeError(f"File is too large to edit (>{format_size(MAX_EDIT_SIZE)}). Download it instead.")
+    return raw
 
 
 def _remote_write(conn, path: str, data: bytes):
@@ -225,11 +242,14 @@ def _remote_write(conn, path: str, data: bytes):
     try:
         if shared:
             with conn._lock:
-                _write_to(conn.sftp, path, data)
+                cur = conn.sftp
+                if not conn.is_connected or cur is None:
+                    raise RuntimeError("Not connected to remote server.")
+                _write_to(cur, path, data)
         else:
             _write_to(sftp, path, data)
     except BaseException:
-        broken = True
+        broken = not conn.check_alive()
         raise
     finally:
         if not shared:
@@ -240,12 +260,17 @@ def _write_to(sftp, path: str, data: bytes):
     """Writes next to the file and swaps it in when complete: a dropped connection while
     saving used to leave the remote file truncated (its old content lost)."""
     from nodehop.sftp_engine import replace_remote_file
+    target = path
     mode = None
     try:
-        mode = stat.S_IMODE(sftp.stat(path).st_mode)
+        lst = sftp.lstat(path)
+        if stat.S_ISLNK(lst.st_mode):
+            # Resolve symlinks so saving updates the target rather than replacing the link
+            target = sftp.normalize(path)
+        mode = stat.S_IMODE(sftp.stat(target).st_mode)
     except IOError:
         pass
-    tmp = path + ".nodehop-tmp"
+    tmp = f"{target}.nodehop-tmp.{uuid.uuid4().hex[:8]}"
     try:
         with sftp.open(tmp, "wb") as f:
             f.set_pipelined(True)
@@ -258,7 +283,7 @@ def _write_to(sftp, path: str, data: bytes):
                 sftp.chmod(tmp, mode)
             except IOError:
                 pass
-        replace_remote_file(sftp, tmp, path)
+        replace_remote_file(sftp, tmp, target)
     except BaseException:
         try:
             sftp.remove(tmp)
@@ -287,6 +312,7 @@ class FileEditorDialog(QDialog):
         self.original_content = ""
         self.encoding = "utf-8"
         self._busy = False
+        self._load_gen = 0
         self._pending_save_callbacks = []
 
         prefix = "[Remote]" if is_remote else "[Local]"
@@ -487,6 +513,8 @@ class FileEditorDialog(QDialog):
         self.lbl_file_size.setText(format_size(size))
 
     def _load_file(self):
+        self._load_gen += 1
+        gen = self._load_gen
         self.lbl_status.setText("Loading…")
         self._status_color("accent")
         self.editor.setEnabled(False)
@@ -495,22 +523,30 @@ class FileEditorDialog(QDialog):
             if not self.conn or not self.conn.is_connected:
                 self.lbl_status.setText("Not connected")
                 self._status_color("danger")
+                self.editor.setEnabled(True)
                 QMessageBox.critical(self, "Error", "The remote server is not connected.")
                 return
             run_async(_remote_read, self.conn, self.file_path,
-                      on_result=self._on_raw_loaded, on_error=self._on_load_failed, owner=self)
+                      on_result=lambda raw, g=gen: self._on_raw_loaded(raw) if g == self._load_gen else None,
+                      on_error=lambda err, g=gen: self._on_load_failed(err) if g == self._load_gen else None,
+                      owner=self)
         else:
             try:
                 size = os.path.getsize(self.file_path)
                 if size > MAX_EDIT_SIZE:
                     raise RuntimeError(f"File is too large to edit ({format_size(size)}).")
                 with open(self.file_path, "rb") as f:
-                    raw = f.read()
+                    raw = f.read(MAX_EDIT_SIZE + 1)
+                if len(raw) > MAX_EDIT_SIZE:
+                    raise RuntimeError(f"File is too large to edit (>{format_size(MAX_EDIT_SIZE)}).")
                 self._on_raw_loaded(raw)
             except Exception as e:  # noqa: BLE001
                 self._on_load_failed(str(e))
 
     def _on_raw_loaded(self, raw: bytes):
+        # Reset read-only state before inspecting the newly loaded bytes (important on Reload)
+        self.editor.setReadOnly(False)
+        self.btn_save.setEnabled(True)
         if looks_binary(raw):
             reply = QMessageBox.question(
                 self, "Binary file",
@@ -535,6 +571,7 @@ class FileEditorDialog(QDialog):
         self._set_content(text)
 
     def _on_load_failed(self, error_msg: str):
+        self.editor.setEnabled(True)
         self.lbl_status.setText("Load failed")
         self._status_color("danger")
         QMessageBox.critical(self, "Load error", f"Could not open the file:\n{error_msg}")
@@ -557,6 +594,8 @@ class FileEditorDialog(QDialog):
         self.editor.setFocus()
 
     def _reload_file(self):
+        if self._busy:
+            return
         if self.is_modified:
             reply = QMessageBox.question(
                 self, "Reload File",
@@ -598,6 +637,12 @@ class FileEditorDialog(QDialog):
             self.btn_save.setEnabled(True)
             self._on_save_success(content)
             callbacks, self._pending_save_callbacks = self._pending_save_callbacks, []
+            if self.is_modified and callbacks:
+                # User made additional edits while the previous save was in flight:
+                # save those edits too before running completion callbacks (e.g. closing).
+                self._pending_save_callbacks.extend(callbacks)
+                self.save_file()
+                return
             for cb in callbacks:
                 cb()
 
@@ -615,31 +660,41 @@ class FileEditorDialog(QDialog):
                 return
             run_async(_remote_write, self.conn, self.file_path, data, on_result=ok, on_error=fail, owner=self)
         else:
+            target = os.path.realpath(self.file_path) if os.path.islink(self.file_path) else self.file_path
+            tmp = None
             try:
-                tmp = self.file_path + ".nodehop-tmp"
-                with open(tmp, "wb") as f:
+                parent_dir = os.path.dirname(target) or "."
+                fd, tmp = tempfile.mkstemp(prefix=os.path.basename(target) + ".", suffix=".nodehop-tmp", dir=parent_dir)
+                with os.fdopen(fd, "wb") as f:
                     f.write(data)
                 try:
-                    os.chmod(tmp, os.stat(self.file_path).st_mode & 0o7777)
+                    os.chmod(tmp, os.stat(target).st_mode & 0o7777)
                 except OSError:
                     pass
-                os.replace(tmp, self.file_path)
+                os.replace(tmp, target)
+                tmp = None
                 ok()
             except Exception as e:  # noqa: BLE001
-                try:
-                    os.remove(self.file_path + ".nodehop-tmp")
-                except OSError:
-                    pass
+                if tmp:
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
                 fail(str(e))
 
     def _on_save_success(self, saved_content: str = None):
         self.original_content = saved_content if saved_content is not None else self.editor.toPlainText()
         self.is_modified = self.editor.toPlainText() != self.original_content
         prefix = "[Remote]" if self.is_remote else "[Local]"
-        self.setWindowTitle(f"{prefix} {self.filename} - NodeHop Editor")
-        now_str = time.strftime("%H:%M:%S")
-        self.lbl_status.setText(f"Saved {now_str}")
-        self._status_color("success")
+        if self.is_modified:
+            self.setWindowTitle(f"*{prefix} {self.filename} - NodeHop Editor")
+            self.lbl_status.setText("● Modified")
+            self._status_color("warning")
+        else:
+            self.setWindowTitle(f"{prefix} {self.filename} - NodeHop Editor")
+            now_str = time.strftime("%H:%M:%S")
+            self.lbl_status.setText(f"Saved {now_str}")
+            self._status_color("success")
         self.file_saved.emit(self.file_path, self.is_remote)
 
     def _save_and_close(self):
@@ -701,6 +756,8 @@ class FileEditorDialog(QDialog):
                 QMessageBox.information(self, "Find", f"Pattern '{target}' not found.")
 
     def _replace_one(self):
+        if self.editor.isReadOnly():
+            return
         cursor = self.editor.textCursor()
         target = self.edit_find.text()
         replacement = self.edit_replace.text()
@@ -711,6 +768,8 @@ class FileEditorDialog(QDialog):
             self._find_next()
 
     def _replace_all(self):
+        if self.editor.isReadOnly():
+            return
         target = self.edit_find.text()
         replacement = self.edit_replace.text()
         if not target:

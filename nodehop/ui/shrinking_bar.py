@@ -41,6 +41,8 @@ class ShrinkingBar(QObject):
         self.fit()
 
     def set_status(self, text: str, tooltip: str = None):
+        if self.status is None:
+            return
         self.status.setText(text)
         self.status.setToolTip(tooltip if tooltip is not None else text)
         self.fit()
@@ -81,12 +83,17 @@ class ShrinkingBar(QObject):
                 return self._width()
 
             show_status = False
+            w1 = None
             for level in (0, 1):
-                if use(level) + status_w <= avail:
+                w = use(level)
+                if level == 1:
+                    w1 = w
+                if w + status_w <= avail:
                     show_status = True
                     break
             else:
-                use(1 if use(1) <= avail else 2)
+                if w1 is None or w1 > avail:
+                    use(2)
             if self.status is not None:
                 self.status.setVisible(show_status)
         finally:

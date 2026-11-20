@@ -57,6 +57,7 @@ class RemotePane(BrowserPane):
         self.bookmark_kind = "remote"
         self._request_id = 0
         self._sync_busy = False
+        self._busy_ops = 0
         self._remote_home: Optional[str] = None  # shown as "Home" in the breadcrumb bar
 
         self.btn_terminal_sync = make_icon_button("compass", "Jump to your SSH terminal's folder (Ctrl+G)",
@@ -77,10 +78,13 @@ class RemotePane(BrowserPane):
                   self.btn_open_ssh_terminal, self.btn_new_folder, self.btn_download):
             w.setEnabled(is_connected)
         if is_connected:
+            self._auto_timer.setInterval(AUTO_REFRESH_MS)
             self.subtitle_label.setText(host_label)
         else:
             self._remote_home = None
             self._request_id += 1  # drop any in-flight listing
+            self._busy_ops = 0
+            self._auto_timer.setInterval(AUTO_REFRESH_MS)
             self.subtitle_label.setText("not connected")
             self.path_edit.setText("")
             self.table.set_entries([], None)
@@ -99,6 +103,7 @@ class RemotePane(BrowserPane):
         path = path.strip() or "/"
         self._request_id += 1
         req = self._request_id
+        self._auto_timer.setInterval(AUTO_REFRESH_MS)
         self.set_busy("Loading…")
         self.path_edit.setEnabled(False)
 
@@ -178,7 +183,14 @@ class RemotePane(BrowserPane):
     def go_home(self):
         if not self.conn.is_connected:
             return
-        run_async(self.conn.get_home_dir, on_result=self.navigate_to, owner=self)
+        self._request_id += 1
+        req = self._request_id
+
+        def on_home(home_path: str):
+            if req == self._request_id and self.conn.is_connected:
+                self.navigate_to(home_path)
+
+        run_async(self.conn.get_home_dir, on_result=on_home, owner=self)
 
     def home_path(self) -> Optional[str]:
         return self._remote_home
@@ -307,7 +319,9 @@ class RemotePane(BrowserPane):
         jobs = []
         for e in entries:
             src = e["path"].rstrip("/") or "/"
-            if e.get("is_dir") and not e.get("is_link") and (dest_norm == src or dest_norm.startswith(src + "/")):
+            if e.get("is_dir") and not e.get("is_link") and (
+                src == "/" or dest_norm == src or dest_norm.startswith(src + "/")
+            ):
                 QMessageBox.warning(self, "Paste", f"Cannot copy the folder '{e['name']}' into itself.")
                 return
             name = unique_copy_name(e["name"], taken)
@@ -317,8 +331,9 @@ class RemotePane(BrowserPane):
         def work():
             errors = []
             for src, target, name in jobs:
-                # -n: never overwrite, in case the name was taken since the last listing
-                cmd = f"cp -a -n -- {shlex.quote(src)} {shlex.quote(target)}"
+                # Guard against pre-existing hidden/new target so cp never silently skips or copies into a dir
+                q_src, q_dst = shlex.quote(src), shlex.quote(target)
+                cmd = f"if [ -e {q_dst} ] || [ -L {q_dst} ]; then echo 'already exists' >&2; exit 1; fi; cp -a -- {q_src} {q_dst}"
                 code, out, err = self.conn.exec_command(cmd, timeout=3600)
                 if code != 0:
                     errors.append(f"{name}: {err.strip() or out.strip() or f'exit code {code}'}")
@@ -397,8 +412,9 @@ class RemotePane(BrowserPane):
             dlg.show()
         elif ext in (".csv", ".tsv", ".dat"):
             # Shows itself once parsed; opens the text editor instead if it is not a table.
+            from nodehop.ui.async_utils import _alive
             dlg = DataTableDialog(path, is_remote=True, sftp_conn=self.conn, parent=self.window(),
-                                  on_not_tabular=self.open_file_editor)
+                                  on_not_tabular=lambda p: self.open_file_editor(p) if _alive(self) else None)
             dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         else:
             self.open_file_editor(path)
@@ -452,11 +468,15 @@ class RemotePane(BrowserPane):
             archive_name += ext
 
         item_names = " ".join(shlex.quote(e["name"]) for e in selected)
+        # Prefix with './' so GNU tar never interprets colons (e.g. timestamps) as host:file
+        # and neither tar nor zip treats a leading '-' as an option.
+        safe_archive = "./" + archive_name
 
         if tar_flag:
-            cmd = f"cd {shlex.quote(self.current_path)} && tar {tar_flag} {shlex.quote(archive_name)} -- {item_names}"
+            cmd = f"cd -- {shlex.quote(self.current_path)} && tar {tar_flag} {shlex.quote(safe_archive)} -- {item_names}"
         else:
-            cmd = f"cd {shlex.quote(self.current_path)} && zip -qr -- {shlex.quote(archive_name)} {item_names}"
+            # Info-ZIP requires '--' *after* the archive name (before it exits with code 16).
+            cmd = f"cd -- {shlex.quote(self.current_path)} && zip -qr {shlex.quote(safe_archive)} -- {item_names}"
 
         def work():
             # big result folders on a cluster take a while: 5 minutes used to abort them
@@ -485,10 +505,12 @@ class RemotePane(BrowserPane):
             return
 
         lower = name.lower()
+        # Use './name' inside current_path so GNU tar does not treat ':' in filenames as remote host:file
+        local_archive = "./" + name if posixpath.dirname(archive_path.rstrip("/")) == self.current_path.rstrip("/") else archive_path
         if lower.endswith(".zip"):
-            cmd = f"cd {shlex.quote(self.current_path)} && unzip -oq {shlex.quote(archive_path)}"
+            cmd = f"cd -- {shlex.quote(self.current_path)} && unzip -oq -- {shlex.quote(local_archive)}"
         else:
-            cmd = f"cd {shlex.quote(self.current_path)} && tar -xf {shlex.quote(archive_path)}"
+            cmd = f"cd -- {shlex.quote(self.current_path)} && tar -xf {shlex.quote(local_archive)}"
 
         def work():
             code, out, err = self.conn.exec_command(cmd, timeout=6 * 3600)
@@ -545,7 +567,7 @@ class RemotePane(BrowserPane):
             "#!/bin/bash",
             "# NodeHop SSH Terminal Launcher",
         ]
-        cleanup = ['"$0"']
+        cleanup_paths = []
         temp_files = []
 
         proxy_clause = ""
@@ -557,12 +579,12 @@ class RemotePane(BrowserPane):
                 with os.fdopen(pfd, "w") as pf:
                     pf.write(jump_pass)
                 temp_files.append(pass_file)
-                cleanup.append(shlex.quote(pass_file))
+                cleanup_paths.append(pass_file)
                 proxy_cmd = (f"sshpass -f {shlex.quote(pass_file)} ssh -W %h:%p -p {jump_port} "
-                             f"-o StrictHostKeyChecking=accept-new {shlex.quote(jump_target)}")
+                             f"-o StrictHostKeyChecking=accept-new -- {shlex.quote(jump_target)}")
             else:
                 key_arg = f"-i {shlex.quote(jump_key_path)}" if jump_key_path else ""
-                proxy_cmd = f"ssh -W %h:%p -p {jump_port} {key_arg} -o StrictHostKeyChecking=accept-new {shlex.quote(jump_target)}"
+                proxy_cmd = f"ssh -W %h:%p -p {jump_port} {key_arg} -o StrictHostKeyChecking=accept-new -- {shlex.quote(jump_target)}"
             proxy_clause = f"-o ProxyCommand={shlex.quote(proxy_cmd)}"
 
         ssh_parts = ["ssh", "-t", "-o", "StrictHostKeyChecking=accept-new"]
@@ -573,11 +595,13 @@ class RemotePane(BrowserPane):
         if proxy_clause:
             ssh_parts.append(proxy_clause)
 
+        ssh_parts.append("--")
         ssh_parts.append(shlex.quote(target))
         start_dir = path or self.current_path
         # the user's own login shell on the server (zsh / tcsh users too); sshd always sets
         # $SHELL, and plain "$SHELL" (no ${:-}) also parses in csh-family shells
-        ssh_parts.append(shlex.quote(f"cd {shlex.quote(start_dir)} && exec $SHELL -l"))
+        cd_cmd = f"cd -- {shlex.quote(start_dir)}" if start_dir.startswith("-") else f"cd {shlex.quote(start_dir)}"
+        ssh_parts.append(shlex.quote(f"{cd_cmd} && exec $SHELL -l"))
 
         ssh_full_line = " ".join(ssh_parts)
 
@@ -593,7 +617,12 @@ class RemotePane(BrowserPane):
         script_lines.append("    read -p 'Press Enter to exit...' _")
         script_lines.append("fi")
 
-        script_lines.insert(2, f"trap 'rm -f {' '.join(cleanup)}' EXIT")
+        # Use a shell function for cleanup so quoted paths never break an outer single-quoted trap
+        cleanup_args = " ".join(['"$0"'] + [shlex.quote(p) for p in cleanup_paths])
+        script_lines[2:2] = [
+            f"_nodehop_cleanup() {{ rm -f {cleanup_args}; }}",
+            "trap _nodehop_cleanup EXIT HUP INT TERM",
+        ]
         script_content = "\n".join(script_lines) + "\n"
 
         fd, script_path = tempfile.mkstemp(prefix="nodehop_ssh_", suffix=".sh")
@@ -617,31 +646,44 @@ class RemotePane(BrowserPane):
                 pass
         QMessageBox.information(self, "Terminal", "No supported terminal emulator was found on this system.")
 
+    def _on_editor_saved(self, _path: str, _is_remote: bool):
+        self.refresh()
+
     def open_file_editor(self, remote_path: str):
         editor = FileEditorDialog(remote_path, is_remote=True, sftp_conn=self.conn, parent=self.window())
-        editor.file_saved.connect(lambda p, r: self.refresh())
+        # Bound method: Qt auto-disconnects if this pane/tab is closed before the editor saves
+        editor.file_saved.connect(self._on_editor_saved)
         self._track_editor(editor)
         editor.show()
 
     def _run_remote_op(self, busy_text: str, fn, error_title: str, reveal: Optional[str] = None,
                        op: Optional[Tuple[str, str, str]] = None):
         """``op`` = (kind, label, detail): also list it in the Transfers tab until it ends."""
+        self._busy_ops += 1
         self.set_busy(busy_text)
         folder = self.current_path
+        req_at_start = self._request_id
         op_id = self.op_begin(*op) if op else None
+
+        def _finish_busy():
+            self._busy_ops = max(0, self._busy_ops - 1)
+            if self._busy_ops == 0:
+                self.set_busy("")
 
         def done(_):
             self.op_end(op_id)
-            self.set_busy("")
-            if reveal and self.current_path == folder:
-                self._reveal_name = reveal  # show the new file once the list is refreshed
-            self.refresh()
+            _finish_busy()
+            if self.current_path == folder and self._request_id == req_at_start:
+                if reveal:
+                    self._reveal_name = reveal  # show the new file once the list is refreshed
+                self.refresh()
 
         def failed(msg):
             self.op_end(op_id, msg or "failed")
-            self.set_busy("")
+            _finish_busy()
             QMessageBox.critical(self, error_title, msg)
-            self.refresh()
+            if self.current_path == folder and self._request_id == req_at_start:
+                self.refresh()
 
         run_async(fn, on_result=done, on_error=failed, owner=self)
 
