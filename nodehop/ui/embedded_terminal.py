@@ -42,6 +42,7 @@ except ImportError:
 
 from nodehop.ui import icons, theme
 from nodehop.ui.async_utils import run_async
+from nodehop.ui.shrinking_bar import ShrinkingBar
 
 ASSETS_DIR = Path(__file__).resolve().parents[2] / "assets" / "xterm"
 
@@ -269,40 +270,49 @@ class EmbeddedTerminalWidget(QWidget):
         top_bar.setSpacing(6)
         self.top_bar = top_bar  # TerminalSwitcher puts its "which computer" switch first
 
-        self.lbl_status = QLabel(f"💻 <b>{self.TITLE}:</b> Disconnected")
-        top_bar.addWidget(self.lbl_status)
+        self.lbl_status = QLabel()
+        self.header = ShrinkingBar(self, top_bar, self.lbl_status)  # texts shrink when narrow
+        self._set_status("Disconnected")
+        top_bar.addWidget(self.lbl_status, 1)  # (takes the free room between the buttons)
+        top_bar.addStretch()  # (the free room while the status text is hidden)
 
-        top_bar.addStretch()
-
-        self.btn_connect_term = QPushButton("▶ Start Shell")
+        self.btn_connect_term = QPushButton()
+        self.btn_connect_term.setToolTip("Start / restart the shell")
+        self._set_label(self.btn_connect_term, "▶ Start Shell", "▶ Start", "▶")
         self.btn_connect_term.clicked.connect(lambda: self.start_shell())
         top_bar.addWidget(self.btn_connect_term)
 
         side = self.side
-        self.btn_cd_remote = QPushButton(f"📁 cd to {side} Folder")
+        self.btn_cd_remote = QPushButton()
+        self._set_label(self.btn_cd_remote, f"📁 cd to {side} Folder", "📁 cd Folder", "📁")
         self.btn_cd_remote.setToolTip(f"Change this terminal's directory to the folder shown in the {side} pane")
         self.btn_cd_remote.clicked.connect(self.cd_to_remote_folder)
         top_bar.addWidget(self.btn_cd_remote)
 
-        self.btn_sync_remote = QPushButton(f"📂 Open Path in {side}")
+        self.btn_sync_remote = QPushButton()
+        self._set_label(self.btn_sync_remote, f"📂 Open Path in {side}", "📂 Open Path", "📂")
         self.btn_sync_remote.setIcon(icons.icon("compass"))
         self.btn_sync_remote.setToolTip(f"Open this terminal's active working directory in the {side} pane"
                                         + (" (Ctrl+G)" if side == "Remote" else ""))
         self.btn_sync_remote.clicked.connect(self._open_path_in_remote)
         top_bar.addWidget(self.btn_sync_remote)
 
-        self.btn_colors = QPushButton("🎨 Colors")
+        self.btn_colors = QPushButton()
+        self._set_label(self.btn_colors, "🎨 Colors", "🎨 Colors", "🎨")
         self.btn_colors.setToolTip("Terminal colours, independent of the NodeHop theme")
         colors_menu = QMenu(self.btn_colors)
         colors_menu.aboutToShow.connect(lambda m=colors_menu: fill_scheme_menu(m))
         self.btn_colors.setMenu(colors_menu)
         top_bar.addWidget(self.btn_colors)
 
-        self.btn_clear = QPushButton("Clear")
+        self.btn_clear = QPushButton()
+        self.btn_clear.setToolTip("Clear the terminal screen")
+        self._set_label(self.btn_clear, "Clear", "Clear", "🧹")
         self.btn_clear.clicked.connect(self.clear_screen)
         top_bar.addWidget(self.btn_clear)
 
-        self.btn_open_external = QPushButton("🖥️ Open in Desktop Terminal")
+        self.btn_open_external = QPushButton()
+        self._set_label(self.btn_open_external, "🖥️ Open in Desktop Terminal", "🖥️ Desktop Terminal", "🖥️")
         self.btn_open_external.setToolTip("Open this session in your desktop terminal emulator (gnome-terminal)")
         self.btn_open_external.clicked.connect(self._open_desktop_terminal)
         top_bar.addWidget(self.btn_open_external)
@@ -352,7 +362,7 @@ class EmbeddedTerminalWidget(QWidget):
         self._starting = True
         self._pending_dir = None
         gen = self._shell_gen
-        self.lbl_status.setText(f"💻 <b>{self.TITLE}:</b> Starting shell…")
+        self._set_status("Starting shell…")
         self.btn_connect_term.setEnabled(False)
 
         def done(channel):
@@ -375,9 +385,9 @@ class EmbeddedTerminalWidget(QWidget):
             info = self.conn.current_site_info or {}
             host, user = info.get("host", "remote"), info.get("username", "")
             label = f"{user}@{host}" if user else host
-            self.lbl_status.setText(f"💻 <b>{self.TITLE}:</b> Connected to {label}")
+            self._set_status(f"Connected to {label}")
             self.lbl_status.setStyleSheet("color: #2e7d32;")
-            self.btn_connect_term.setText("🔄 Restart Shell")
+            self._set_label(self.btn_connect_term, "🔄 Restart Shell", "🔄 Restart", "🔄")
             if self._pending_dir:
                 self.open_in_folder(self._pending_dir)
                 self._pending_dir = None
@@ -388,7 +398,7 @@ class EmbeddedTerminalWidget(QWidget):
                 return
             self._starting = False
             self.btn_connect_term.setEnabled(True)
-            self.lbl_status.setText(f"💻 <b>{self.TITLE}:</b> Disconnected")
+            self._set_status("Disconnected")
             self._write_output(f"\r\nError launching shell: {msg}\r\n")
 
         run_async(work, on_result=done, on_error=failed, owner=self)
@@ -472,9 +482,9 @@ class EmbeddedTerminalWidget(QWidget):
                 pass
             self.channel = None
 
-        self.lbl_status.setText(f"💻 <b>{self.TITLE}:</b> Disconnected")
+        self._set_status("Disconnected")
         self.lbl_status.setStyleSheet("color: #6c757d;")
-        self.btn_connect_term.setText("▶ Start Shell")
+        self._set_label(self.btn_connect_term, "▶ Start Shell", "▶ Start", "▶")
 
     def _on_data_received(self, text: str):
         self._write_output(text)
@@ -555,6 +565,17 @@ class EmbeddedTerminalWidget(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._fit_terminal()
+
+    # ------------------------------------------------------------ header that fits
+    def _set_status(self, text: str):
+        self.header.set_status(f"💻 <b>{self.TITLE}:</b> {text}", f"{self.TITLE}: {text}")
+
+    def _set_label(self, btn: QPushButton, full: str, short: str, tiny: str):
+        """Full / short / icon-only texts of a header button (shown by the width)."""
+        self.header.set_label(btn, full, short, tiny)
+
+    def fit_header(self):
+        self.header.fit()
 
     def _open_path_in_remote(self):
         pane = self.remote_pane if self.remote_pane is not None else getattr(self.window(), "remote_pane", None)
@@ -833,10 +854,15 @@ class TerminalSwitcher(QWidget):
         for b_left, b_right in self._switches:
             b_left.setVisible(avail)
             b_right.setVisible(avail)
-            b_left.setText(f"⬅ {left_name}")
-            b_right.setText(f"{self._right_name or 'Server'} ➡")
+            b_left.setText("⬅ Left")
+            b_right.setText("Right ➡")
+            b_left.setToolTip(f"Shell on the left side: {left_name}")
+            b_right.setToolTip(f"Shell on the right side: {self._right_name or 'Server'}")
             for b in (b_left, b_right):  # never squeezed by the other header buttons
                 b.ensurePolished()
                 b.setMinimumWidth(b.sizeHint().width() + 8)  # (+ room for the bold checked state)
             b_left.setChecked(left_on)
             b_right.setChecked(not left_on)
+        for term in (self.right, self.left, self.local):  # the switch takes header room
+            if term is not None:
+                term.fit_header()

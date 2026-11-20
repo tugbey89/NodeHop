@@ -18,6 +18,7 @@ from PyQt6.QtGui import QColor, QKeySequence, QShortcut
 from nodehop.config import CONFIG_DIR, _atomic_write_json
 from nodehop.ui import icons, theme
 from nodehop.ui.async_utils import run_async
+from nodehop.ui.shrinking_bar import ShrinkingBar
 
 # Jobs that left squeue stay listed until the user removes them (kept per server, across restarts)
 FINISHED_JOBS_FILE = CONFIG_DIR / "slurm_finished_jobs.json"
@@ -133,42 +134,54 @@ class SlurmJobMonitorWidget(QWidget):
         ctrl_bar.setSpacing(6)
         self.ctrl_bar = ctrl_bar  # SlurmSwitcher puts its "which computer" switch first
 
-        self.lbl_status = QLabel("SLURM Jobs: Not connected")
+        self.lbl_status = QLabel()
         self.lbl_status.setObjectName("paneSubtitle")
-        ctrl_bar.addWidget(self.lbl_status)
+        self.header = ShrinkingBar(self, ctrl_bar, self.lbl_status)  # texts shrink when narrow
+        self.header.set_status("SLURM Jobs: Not connected")
+        ctrl_bar.addWidget(self.lbl_status, 1)  # (takes the free room between the buttons)
+        ctrl_bar.addStretch()  # (the free room while the status text is hidden)
+        lbl = self.header.set_label
 
-        ctrl_bar.addStretch()
-
-        self.chk_auto = QCheckBox("Auto-refresh (15s)")
+        self.chk_auto = QCheckBox()
+        lbl(self.chk_auto, "Auto-refresh (15s)", "Auto (15s)", "Auto")
+        self.chk_auto.setToolTip("Refresh the job list every 15 seconds")
         self.chk_auto.setChecked(True)
         self.chk_auto.toggled.connect(self._toggle_auto_refresh)
         ctrl_bar.addWidget(self.chk_auto)
 
-        self.btn_refresh = QPushButton("🔄 Refresh")
+        self.btn_refresh = QPushButton()
+        self.btn_refresh.setToolTip("Refresh the job list now")
+        lbl(self.btn_refresh, "🔄 Refresh", "🔄 Refresh", "🔄")
         self.btn_refresh.clicked.connect(self.refresh_jobs)
         ctrl_bar.addWidget(self.btn_refresh)
 
-        self.btn_folder = QPushButton("📂 Go to Job Folder")
+        self.btn_folder = QPushButton()
+        lbl(self.btn_folder, "📂 Go to Job Folder", "📂 Job Folder", "📂")
         self.btn_folder.setToolTip("Open the selected job's working directory in the remote pane")
         self.btn_folder.clicked.connect(self._open_selected_job_folder)
         ctrl_bar.addWidget(self.btn_folder)
 
-        self.btn_term = QPushButton("💻 SSH Terminal")
+        self.btn_term = QPushButton()
+        lbl(self.btn_term, "💻 SSH Terminal", "💻 SSH", "💻")
         self.btn_term.setToolTip("Open the built-in SSH Terminal in the selected job's folder")
         self.btn_term.clicked.connect(lambda: self._with_selected_workdir(self.open_terminal_requested.emit))
         ctrl_bar.addWidget(self.btn_term)
 
-        self.btn_desktop_term = QPushButton("🖥️ Desktop Terminal")
+        self.btn_desktop_term = QPushButton()
+        lbl(self.btn_desktop_term, "🖥️ Desktop Terminal", "🖥️ Desktop", "🖥️")
         self.btn_desktop_term.setToolTip("Open a desktop terminal (SSH) in the selected job's folder")
         self.btn_desktop_term.clicked.connect(
             lambda: self._with_selected_workdir(self.open_desktop_terminal_requested.emit))
         ctrl_bar.addWidget(self.btn_desktop_term)
 
-        self.btn_details = QPushButton("ℹ Details")
+        self.btn_details = QPushButton()
+        self.btn_details.setToolTip("Details of the selected job")
+        lbl(self.btn_details, "ℹ Details", "ℹ Details", "ℹ")
         self.btn_details.clicked.connect(self._show_selected_details)
         ctrl_bar.addWidget(self.btn_details)
 
-        self.btn_clear_finished = QPushButton("🧹 Clear Finished")
+        self.btn_clear_finished = QPushButton()
+        lbl(self.btn_clear_finished, "🧹 Clear Finished", "🧹 Clear", "🧹")
         self.btn_clear_finished.setToolTip("Remove all finished jobs from this list")
         self.btn_clear_finished.clicked.connect(self._clear_finished)
         ctrl_bar.addWidget(self.btn_clear_finished)
@@ -483,13 +496,13 @@ class SlurmJobMonitorWidget(QWidget):
             self._load_finished()
             self._active = []
             self._render()
-            self.lbl_status.setText("SLURM Jobs: Ready")
+            self.header.set_status("SLURM Jobs: Ready")
             if self.chk_auto.isChecked():
                 self._timer.start()
             self.refresh_jobs()
         else:
             self._timer.stop()
-            self.lbl_status.setText("SLURM Jobs: Not connected")
+            self.header.set_status("SLURM Jobs: Not connected")
             self.table.setRowCount(0)
             self._prev_jobs.clear()
             self._active = []
@@ -538,7 +551,7 @@ class SlurmJobMonitorWidget(QWidget):
                 return
             self._is_refreshing = False
             self.btn_refresh.setEnabled(True)
-            self.lbl_status.setText(f"SLURM Jobs: Error querying cluster ({msg})")
+            self.header.set_status(f"SLURM Jobs: Error querying cluster ({msg})")
 
         run_async(work, on_result=done, on_error=failed, owner=self)
 
@@ -548,7 +561,7 @@ class SlurmJobMonitorWidget(QWidget):
 
         low = raw_output.lower()
         if "command not found" in low:
-            self.lbl_status.setText("SLURM is not installed on this remote host.")
+            self.header.set_status("SLURM is not installed on this remote host.")
             self._active = []
             self._prev_jobs.clear()
             self._render(status=False)
@@ -556,7 +569,7 @@ class SlurmJobMonitorWidget(QWidget):
         if exit_code != 0 or ("slurm_load_jobs" in low and "error" in low):
             # squeue failed (controller busy, timeout, ...): its listing cannot be trusted, so
             # keep the list as it was and do not mark any job finished
-            self.lbl_status.setText("SLURM Jobs: the cluster did not answer (will retry)")
+            self.header.set_status("SLURM Jobs: the cluster did not answer (will retry)")
             return
 
         # Skip header if present (starts with JOBID or %i)
@@ -671,7 +684,7 @@ class SlurmJobMonitorWidget(QWidget):
             text = f"SLURM Jobs: {len(self._active)} active job(s)"
             if finished:
                 text += f" · {len(finished)} finished"
-            self.lbl_status.setText(text)
+            self.header.set_status(text)
 
     def _show_context_menu(self, pos):
         item = self.table.itemAt(pos)
@@ -844,10 +857,15 @@ class SlurmSwitcher(QWidget):
         for b_left, b_right in self._switches:
             b_left.setVisible(self.left_active)
             b_right.setVisible(self.left_active)
-            b_left.setText(f"⬅ {self._left_name or 'Left'}")
-            b_right.setText(f"{self._right_name or 'Server'} ➡")
+            b_left.setText("⬅ Left")
+            b_right.setText("Right ➡")
+            b_left.setToolTip(f"SLURM jobs on the left side: {self._left_name or 'Left'}")
+            b_right.setToolTip(f"SLURM jobs on the right side: {self._right_name or 'Server'}")
             b_left.setChecked(left_on)
             b_right.setChecked(not left_on)
             for b in (b_left, b_right):
                 b.ensurePolished()
                 b.setMinimumWidth(b.sizeHint().width() + 8)
+        for mon in (self.right, self.left):  # the switch takes header room
+            if mon is not None:
+                mon.header.fit()
