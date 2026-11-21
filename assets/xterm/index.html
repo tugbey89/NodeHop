@@ -123,7 +123,7 @@
         // GNOME's dark blue/red are hard to read on dark backgrounds, and Solarized's
         // bright black/white equal its own backgrounds: let xterm.js raise contrast there
         const CONTRAST = { light: 1, dark: 4.5, ubuntu: 3, solarized_light: 3, solarized_dark: 3 };
-        const FALLBACK_FONTS = "'Ubuntu Sans Mono', 'Ubuntu Mono', 'DejaVu Sans Mono', monospace";
+        const FALLBACK_FONTS = "'SF Mono', 'Menlo', 'Cascadia Mono', 'Consolas', 'Ubuntu Sans Mono', 'Ubuntu Mono', 'DejaVu Sans Mono', monospace";
         const params = new URLSearchParams(window.location.search);
         const startTheme = THEMES[params.get('theme')] ? params.get('theme') : 'light';
 
@@ -196,15 +196,18 @@
             }
         });
 
-        // Ubuntu terminal keyboard shortcuts (Ctrl+Shift+C for copy, Ctrl+Shift+V for paste)
+        // Copy / paste shortcuts: Ctrl+Shift+C/V everywhere, plus Cmd+C/V on macOS
+        const isMac = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
         term.attachCustomKeyEventHandler(function(e) {
-            if (e.ctrlKey && e.shiftKey && e.code === "KeyC") {
+            if ((e.ctrlKey && e.shiftKey && e.code === "KeyC") ||
+                (isMac && e.metaKey && !e.ctrlKey && !e.altKey && e.code === "KeyC" && term.hasSelection())) {
                 if (e.type === "keydown") {
                     copySelection();
                 }
                 return false;
             }
-            if (e.ctrlKey && e.shiftKey && e.code === "KeyV") {
+            if ((e.ctrlKey && e.shiftKey && e.code === "KeyV") ||
+                (isMac && e.metaKey && !e.ctrlKey && !e.altKey && e.code === "KeyV")) {
                 if (e.type === "keydown" && window.pyBridge && window.pyBridge.paste_clipboard) {
                     window.pyBridge.paste_clipboard();
                 }

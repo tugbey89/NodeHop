@@ -96,7 +96,8 @@ class TestUIAndIntegration(unittest.TestCase):
         pane = RemotePane(mock_conn)
         pane.current_path = "/scratch/researcher/sim1"
 
-        with patch("shutil.which", side_effect=lambda name: "/usr/bin/gnome-terminal" if name == "gnome-terminal" else (None if name == "sshpass" else "/usr/bin/" + name)):
+        with patch("nodehop.ui.remote_pane.sys.platform", "linux"), \
+             patch("shutil.which", side_effect=lambda name: "/usr/bin/gnome-terminal" if name == "gnome-terminal" else (None if name == "sshpass" else "/usr/bin/" + name)):
             with patch("subprocess.Popen") as mock_popen:
                 pane.open_ssh_terminal_here()
                 self.assertTrue(mock_popen.called)

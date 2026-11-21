@@ -1,27 +1,32 @@
-# NodeHop on Windows — not tested yet
+# NodeHop on Windows
 
-Needs Python 3.10+ from python.org (tick "Add python.exe to PATH") or `uv`.
-Double-click `run.bat`, or from a terminal at the repo root:
+Requires **Python 3.10+** from [python.org](https://www.python.org/downloads/) (tick **"Add python.exe to PATH"**) or `uv`.
+
+Double-click `run.bat`, or run from a terminal at the repo root:
 
 ```bat
 platforms\windows\run.bat
 ```
 
-## Known blockers to check while testing
+On first run, `run.bat` creates `.venv`, installs the dependencies from `requirements.txt` (including `pywinpty` for the embedded Windows local terminal), and launches NodeHop.
 
-These parts of the shared code are written for Linux and are the first places to look:
+To run with a console window attached (for troubleshooting):
 
-- **App will not start yet:** `nodehop/ui/embedded_terminal.py` imports `fcntl` and `termios`
-  at the top, and `nodehop/ui/transfer_widget.py` imports that module. Neither exists on
-  Windows, so the import fails. The local shell (`LocalPtyChannel`, `os.openpty`, `setsid`)
-  needs a Windows path (e.g. `pywinpty`) or has to be turned off there. The SSH terminal
-  itself only uses paramiko and should work once the import is guarded.
-- Opening files / folders uses `xdg-open` (`nodehop/ui/local_pane.py`) → `os.startfile`.
-- "Open in desktop terminal" tries GNOME/KDE terminals → `wt.exe` / `cmd.exe`.
-- `Ctrl+L` (follow the file manager) uses `xprop` and Linux file manager names
-  (`nodehop/sftp_engine.py`, `nodehop/utils/formatters.py`).
-- Job-finished notifications use `notify-send` (`nodehop/ui/slurm_monitor.py`) →
-  `QSystemTrayIcon.showMessage`.
-- Terminal font comes from `gsettings` (falls back quietly; fine to leave).
-- Agent forwarding for server-to-server copies expects an SSH agent; on Windows that is the
-  OpenSSH Authentication Agent service or Pageant.
+```bat
+platforms\windows\run.bat --console
+```
+
+To start the local test SFTP server on `127.0.0.1:2222`:
+
+```bat
+platforms\windows\start_test_server.bat
+```
+
+## Windows Notes
+
+- **Embedded Terminal:** Both the remote SSH terminal and the local Windows shell (PowerShell / cmd.exe via ConPTY / `pywinpty`) work inside the bottom **SSH Terminal** tab.
+- **Desktop Terminal:** Opening an external SSH or local terminal uses Windows Terminal (`wt.exe`) when installed, falling back to PowerShell or `cmd.exe`. External SSH sessions use Windows' built-in OpenSSH client (`ssh.exe`).
+- **File Explorer Integration:** Opening files/folders uses Windows Shell (`os.startfile` / `explorer.exe /select`), `Ctrl+L` detects open Windows File Explorer windows/tabs, and the local path bar includes a drive switcher (`C:\`, `D:\`, …).
+- **FileZilla Import:** Automatically checks `%APPDATA%\FileZilla\sitemanager.xml`.
+- **Notifications:** SLURM job-finished notifications use native Windows toast notifications via `QSystemTrayIcon`.
+- **Direct Server-to-Server Copy:** Uses SSH agent forwarding via the Windows OpenSSH Authentication Agent service or Pageant.

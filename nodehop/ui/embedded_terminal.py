@@ -1,4 +1,5 @@
 import codecs
+from collections import deque
 import errno
 import getpass
 import os
@@ -8,6 +9,7 @@ import shutil
 import signal
 import socket
 import struct
+import sys
 import threading
 
 try:
@@ -18,6 +20,13 @@ except ImportError:
     fcntl = None  # type: ignore[assignment]
     termios = None  # type: ignore[assignment]
     _POSIX_PTY = False
+
+try:
+    from winpty import PTY as _WinPTY  # type: ignore[import-not-found]
+    _WIN_PTY = sys.platform == "win32"
+except ImportError:
+    _WinPTY = None
+    _WIN_PTY = False
 import re
 import json
 import shlex
@@ -132,27 +141,42 @@ def fill_scheme_menu(menu: QMenu):
 
 
 def system_mono_font() -> tuple:
-    """(family, size in CSS px) of the desktop's monospace font, the one GNOME Terminal
-    uses with "system font": e.g. 'Ubuntu Sans Mono 13' -> ('Ubuntu Sans Mono', 17.3)."""
+    """(family, size in CSS px) of the desktop's monospace font, e.g. 'Ubuntu Sans Mono 13'
+    on GNOME or 'Cascadia Mono' / 'Consolas' on Windows."""
     global _system_font_cache
     if _system_font_cache is not None:
         return _system_font_cache
     family, pt, scale = "", 0.0, 1.0
-    try:
-        name = subprocess.run(["gsettings", "get", "org.gnome.desktop.interface", "monospace-font-name"],
-                              capture_output=True, text=True, timeout=2).stdout.strip().strip("'")
-        m = re.match(r"^(.*?)\s+(\d+(?:\.\d+)?)$", name)
-        if m:
-            family, pt = m.group(1).strip(), float(m.group(2))
-        out = subprocess.run(["gsettings", "get", "org.gnome.desktop.interface", "text-scaling-factor"],
-                             capture_output=True, text=True, timeout=2).stdout.strip()
-        scale = float(out) if out else 1.0
-    except (OSError, subprocess.SubprocessError, ValueError):
-        pass
+    if sys.platform == "win32":
+        families = set(QFontDatabase.families())
+        for preferred in ("Cascadia Mono", "Cascadia Code", "Consolas"):
+            if preferred in families:
+                family, pt = preferred, 10.5
+                break
+    elif sys.platform == "darwin":
+        families = set(QFontDatabase.families())
+        for preferred in ("SF Mono", "Menlo", "Monaco"):
+            if preferred in families:
+                family, pt = preferred, 12.0
+                break
+    elif sys.platform.startswith("linux"):
+        try:
+            name = subprocess.run(["gsettings", "get", "org.gnome.desktop.interface", "monospace-font-name"],
+                                  capture_output=True, text=True, timeout=2).stdout.strip().strip("'")
+            m = re.match(r"^(.*?)\s+(\d+(?:\.\d+)?)$", name)
+            if m:
+                family, pt = m.group(1).strip(), float(m.group(2))
+            out = subprocess.run(["gsettings", "get", "org.gnome.desktop.interface", "text-scaling-factor"],
+                                 capture_output=True, text=True, timeout=2).stdout.strip()
+            scale = float(out) if out else 1.0
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
     if not family or pt <= 0:
         f = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
         family, pt = f.family(), (f.pointSizeF() if f.pointSizeF() > 0 else 11.0)
-    # GNOME sizes are points at 96 dpi; the page works in CSS px (1/96 inch)
+        if sys.platform == "win32" and pt < 10.0:
+            pt = 10.5
+    # Point sizes at 96 dpi -> CSS px (1/96 inch)
     px = round(pt * 96 / 72 * (scale if 0.5 <= scale <= 3 else 1.0), 1)
     _system_font_cache = (family, px)
     return _system_font_cache
@@ -425,7 +449,7 @@ class EmbeddedTerminalWidget(QWidget):
 
         self.btn_open_external = QPushButton()
         self._set_label(self.btn_open_external, "🖥️ Open in Desktop Terminal", "🖥️ Desktop Terminal", "🖥️")
-        self.btn_open_external.setToolTip("Open this session in your desktop terminal emulator (gnome-terminal)")
+        self.btn_open_external.setToolTip("Open this session in your desktop terminal emulator")
         self.btn_open_external.clicked.connect(self._open_desktop_terminal)
         top_bar.addWidget(self.btn_open_external)
 
@@ -568,9 +592,12 @@ class EmbeddedTerminalWidget(QWidget):
         if not path:
             return
         if self.channel and not self.channel.closed:
-            self._send_input(f"cd -- {shlex.quote(path)}\n")
+            self._send_input(self._format_cd_command(path))
         else:
             self.start_shell(start_dir=path)
+
+    def _format_cd_command(self, path: str) -> str:
+        return f"cd -- {shlex.quote(path)}\n"
 
     def cd_to_remote_folder(self):
         if not (self.channel and not self.channel.closed):
@@ -578,7 +605,7 @@ class EmbeddedTerminalWidget(QWidget):
             return
         path = self._remote_folder()
         if path:
-            self._send_input(f"cd -- {shlex.quote(path)}\n")
+            self._send_input(self._format_cd_command(path))
 
     def close_shell(self):
         self._shell_gen += 1
@@ -699,11 +726,11 @@ class EmbeddedTerminalWidget(QWidget):
         muted = theme.current()["text_muted"]
         menu = QMenu(self)
         act_copy = menu.addAction(icons.icon("copy", muted), "Copy")
-        act_copy.setShortcut("Ctrl+Shift+C")
+        act_copy.setShortcut("Ctrl+C" if sys.platform == "darwin" else "Ctrl+Shift+C")
         act_copy.setEnabled(bool(selection))
         act_copy.triggered.connect(lambda: self.bridge.copy_text(selection))
         act_paste = menu.addAction(icons.icon("paste", muted), "Paste")
-        act_paste.setShortcut("Ctrl+Shift+V")
+        act_paste.setShortcut("Ctrl+V" if sys.platform == "darwin" else "Ctrl+Shift+V")
         act_paste.setEnabled(bool(QApplication.clipboard().text()))
         act_paste.triggered.connect(self.bridge.paste_clipboard)
         menu.addSeparator()
@@ -762,7 +789,8 @@ class LocalPtyChannel:
     def __init__(self, cwd: str, cols: int = 120, rows: int = 32):
         if not _POSIX_PTY:
             raise RuntimeError("Local terminal PTY is only supported on POSIX systems (Linux/macOS).")
-        shell = os.environ.get("SHELL") or "/bin/bash"
+        default_shell = "/bin/zsh" if sys.platform == "darwin" else "/bin/bash"
+        shell = os.environ.get("SHELL") or default_shell
         if not os.access(shell, os.X_OK):
             shell = "/bin/sh"
         env = dict(os.environ, TERM="xterm-256color", COLORTERM="truecolor")
@@ -779,11 +807,24 @@ class LocalPtyChannel:
         self._fd_lock = threading.Lock()
         self.closed = False
         self.resize_pty(cols, rows)
-        # "setsid -c": own session with the PTY as controlling terminal (job control, Ctrl+C)
-        cmd = ["setsid", "-c", shell] if shutil.which("setsid") else [shell]
+        # Own session with the PTY as controlling terminal (job control, Ctrl+C).
+        # On Linux "setsid -c" does this; on macOS (no setsid binary), use os.setsid + TIOCSCTTY.
+        use_setsid = bool(shutil.which("setsid"))
+        cmd = ["setsid", "-c", shell] if use_setsid else [shell]
+
+        def _attach_ctty():
+            os.setsid()
+            if fcntl is not None and termios is not None and hasattr(termios, "TIOCSCTTY"):
+                try:
+                    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+                except OSError:
+                    pass
+
+        popen_kwargs = dict(stdin=slave, stdout=slave, stderr=slave, cwd=cwd, env=env, close_fds=True)
+        if not use_setsid:
+            popen_kwargs["preexec_fn"] = _attach_ctty
         try:
-            self.proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, cwd=cwd, env=env,
-                                         close_fds=True, start_new_session=(cmd[0] != "setsid"))
+            self.proc = subprocess.Popen(cmd, **popen_kwargs)
         except Exception:
             os.close(master)
             raise
@@ -829,6 +870,19 @@ class LocalPtyChannel:
 
     def cwd(self) -> str:
         """The shell's current folder."""
+        if sys.platform == "darwin":
+            try:
+                out = subprocess.check_output(
+                    ["lsof", "-a", "-p", str(self.proc.pid), "-d", "cwd", "-Fn"],
+                    text=True, encoding="utf-8", errors="replace", timeout=2,
+                    stderr=subprocess.DEVNULL,
+                )
+                for line in out.splitlines():
+                    if line.startswith("n") and len(line) > 1:
+                        return line[1:]
+            except (OSError, subprocess.SubprocessError):
+                return ""
+            return ""
         try:
             return os.readlink(f"/proc/{self.proc.pid}/cwd")
         except OSError:
@@ -869,6 +923,143 @@ class LocalPtyChannel:
         threading.Thread(target=reap, name="nodehop-local-shell-reap", daemon=True).start()
 
 
+class WinPtyChannel:
+    """A Windows local shell (PowerShell / cmd) in ConPTY via pywinpty.PTY, matching the
+    paramiko Channel methods the embedded terminal uses without opening loopback sockets."""
+
+    _OSC99_RE = re.compile(r"\x1b\]9;9;([^\x07\x1b]+)(?:\x07|\x1b\\)")
+    _PS_PROMPT_RE = re.compile(r"(?:^|\n)PS ([A-Za-z]:\\[^\r\n>]+)>")
+
+    def __init__(self, cwd: str, cols: int = 120, rows: int = 32):
+        if not _WIN_PTY or _WinPTY is None:
+            raise RuntimeError(
+                "Windows local terminal requires 'pywinpty'. Install it with: pip install pywinpty"
+            )
+        shell = shutil.which("pwsh") or shutil.which("powershell") or os.environ.get("COMSPEC") or "cmd.exe"
+        self.is_powershell = os.path.basename(shell).lower() in ("pwsh.exe", "pwsh", "powershell.exe", "powershell")
+        env = dict(os.environ, TERM="xterm-256color", COLORTERM="truecolor")
+        venv = env.pop("VIRTUAL_ENV", None)
+        if venv:
+            venv_cf = os.path.normcase(os.path.normpath(venv))
+            env["PATH"] = os.pathsep.join(
+                p for p in env.get("PATH", "").split(os.pathsep)
+                if not os.path.normcase(os.path.normpath(p)).startswith(venv_cf)
+            )
+            env.pop("VIRTUAL_ENV_PROMPT", None)
+        for key in ("QT_QPA_PLATFORM", "QTWEBENGINE_CHROMIUM_FLAGS", "PYTHONPATH"):
+            env.pop(key, None)
+
+        self._cwd = os.path.normpath(cwd) if cwd and os.path.isdir(cwd) else os.path.expanduser("~")
+        self._lock = threading.Lock()
+        self._buf: deque = deque()
+        self.closed = False
+        self._eof = False
+
+        env_block = "\0".join(f"{k}={v}" for k, v in env.items()) + "\0"
+        self._pty = _WinPTY(max(20, int(cols)), max(5, int(rows)))
+        if self.is_powershell:
+            self._pty.spawn(shell, cwd=self._cwd, env=env_block, cmdline="-NoLogo")
+        else:
+            self._pty.spawn(shell, cwd=self._cwd, env=env_block)
+        self._pump = threading.Thread(target=self._read_loop, name="nodehop-winpty-read", daemon=True)
+        self._pump.start()
+
+    def _read_loop(self):
+        while not self.closed:
+            try:
+                chunk = self._pty.read(blocking=True)
+            except Exception:
+                break
+            if chunk:
+                text = chunk if isinstance(chunk, str) else chunk.decode("utf-8", errors="replace")
+                self._track_cwd(text)
+                raw = text.encode("utf-8", errors="replace")
+                with self._lock:
+                    self._buf.append(raw)
+            if self._pty.iseof() or not self._pty.isalive():
+                break
+            if not chunk:
+                time.sleep(0.01)
+        self._eof = True
+
+    def _track_cwd(self, text: str):
+        for m in self._OSC99_RE.finditer(text):
+            cand = m.group(1).strip()
+            if cand and os.path.isdir(cand):
+                self._cwd = os.path.normpath(cand)
+        if self.is_powershell and "PS " in text:
+            clean = _clean_ansi(text).replace("\r", "")
+            for m in self._PS_PROMPT_RE.finditer(clean):
+                cand = m.group(1).strip()
+                if cand and os.path.isdir(cand):
+                    self._cwd = os.path.normpath(cand)
+
+    def send(self, data: str):
+        if self.closed or not data:
+            return
+        with self._lock:
+            if self.closed:
+                return
+            self._pty.write(data)
+
+    def sendall(self, data: bytes):
+        self.send(data.decode("utf-8", errors="replace"))
+
+    def recv_ready(self) -> bool:
+        with self._lock:
+            return bool(self._buf)
+
+    def recv(self, n: int) -> bytes:
+        with self._lock:
+            if not self._buf:
+                return b""
+            chunk = self._buf.popleft()
+            if len(chunk) > n:
+                self._buf.appendleft(chunk[n:])
+                return chunk[:n]
+            return chunk
+
+    def exit_status_ready(self) -> bool:
+        if self._eof:
+            return True
+        try:
+            return self._pty.iseof() or not self._pty.isalive()
+        except Exception:
+            return True
+
+    def resize_pty(self, width: int = 80, height: int = 24):
+        if self.closed:
+            return
+        try:
+            self._pty.set_size(max(20, int(width)), max(5, int(height)))
+        except Exception:
+            pass
+
+    def cwd(self) -> str:
+        return self._cwd
+
+    def close(self):
+        with self._lock:
+            if self.closed:
+                return
+            self.closed = True
+            self._eof = True
+        pty = self._pty
+
+        def _shutdown():
+            try:
+                pty.cancel_io()
+            except Exception:
+                pass
+            try:
+                if pty.isalive() and pty.pid:
+                    os.kill(pty.pid, signal.SIGTERM)
+            except OSError:
+                pass
+
+        threading.Thread(target=_shutdown, name="nodehop-winpty-close", daemon=True).start()
+
+
 class _ThisComputer:
     """Stands in for an SSH connection in the local terminal."""
     is_connected = True
@@ -888,11 +1079,25 @@ class LocalTerminalWidget(EmbeddedTerminalWidget):
 
     def _channel_opener(self, start_dir: str):
         folder = start_dir if start_dir and os.path.isdir(start_dir) else os.path.expanduser("~")
+        if sys.platform == "win32":
+            return lambda: WinPtyChannel(folder)
         return lambda: LocalPtyChannel(folder)
+
+    def _format_cd_command(self, path: str) -> str:
+        ch = self.channel
+        if isinstance(ch, WinPtyChannel):
+            norm = os.path.normpath(path)
+            if ch.is_powershell:
+                escaped = norm.replace("'", "''")
+                return f"Set-Location -LiteralPath '{escaped}'\r"
+            return f'cd /d "{norm}"\r'
+        return super()._format_cd_command(path)
 
     def _shell_cwd(self) -> str:
         ch = self.channel
-        return ch.cwd() if isinstance(ch, LocalPtyChannel) and not ch.closed else ""
+        if isinstance(ch, (LocalPtyChannel, WinPtyChannel)) and not ch.closed:
+            return ch.cwd()
+        return ""
 
     def _open_path_in_remote(self):
         path = self._shell_cwd()
@@ -902,18 +1107,10 @@ class LocalTerminalWidget(EmbeddedTerminalWidget):
             QMessageBox.information(self, "Terminal", "Start the shell first.")
 
     def _open_desktop_terminal(self):
+        from nodehop.ui.local_pane import open_local_desktop_terminal
         folder = self._shell_cwd() or getattr(self.remote_pane, "current_path", "") or os.path.expanduser("~")
-        for cmd in (["gnome-terminal", f"--working-directory={folder}"], ["kgx", f"--working-directory={folder}"],
-                    ["konsole", f"--workdir={folder}"], ["xfce4-terminal", f"--working-directory={folder}"],
-                    ["x-terminal-emulator"], ["xterm"]):
-            if shutil.which(cmd[0]):
-                try:
-                    proc = subprocess.Popen(cmd, cwd=folder, start_new_session=True)
-                    threading.Thread(target=proc.wait, name="nodehop-term-reap", daemon=True).start()
-                    return
-                except OSError:
-                    continue
-        QMessageBox.information(self, "Terminal", "No supported terminal emulator was found.")
+        if not open_local_desktop_terminal(folder):
+            QMessageBox.information(self, "Terminal", "No supported terminal emulator was found.")
 
 
 class TerminalSwitcher(QWidget):

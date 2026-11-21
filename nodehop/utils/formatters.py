@@ -1,4 +1,5 @@
 import stat
+import sys
 import time
 import os
 import subprocess
@@ -59,11 +60,82 @@ def format_eta(seconds: float) -> str:
         return f"{hours:02d}:{minutes:02d}:{secs:02d}"
     return f"{minutes:02d}:{secs:02d}"
 
+def _get_windows_explorer_dirs() -> List[str]:
+    """Detects directories currently open in Windows File Explorer windows/tabs."""
+    ps_cmd = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "(New-Object -ComObject Shell.Application).Windows() | ForEach-Object { "
+        "try { $p = $_.Document.Folder.Self.Path; if ($p) { Write-Output $p } } catch {} }"
+    )
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        out = subprocess.check_output(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+            text=True, encoding="utf-8", errors="replace", timeout=4,
+            stderr=subprocess.DEVNULL, creationflags=creationflags,
+        )
+    except Exception:
+        return []
+    dirs: List[str] = []
+    seen = set()
+    for line in out.splitlines():
+        p = line.strip()
+        if not p or not os.path.isdir(p):
+            continue
+        norm = os.path.normpath(p)
+        key = os.path.normcase(norm)
+        if key not in seen:
+            seen.add(key)
+            dirs.append(norm)
+    return dirs
+
+
+def _get_macos_finder_dirs() -> List[str]:
+    """Detects directories currently open in macOS Finder windows via AppleScript."""
+    script = (
+        'if application "Finder" is running then\n'
+        '  tell application "Finder"\n'
+        '    set out to ""\n'
+        '    repeat with w in Finder windows\n'
+        '      try\n'
+        '        set out to out & POSIX path of (target of w as alias) & linefeed\n'
+        '      end try\n'
+        '    end repeat\n'
+        '    return out\n'
+        '  end tell\n'
+        'end if'
+    )
+    try:
+        out = subprocess.check_output(
+            ["osascript", "-e", script],
+            text=True, encoding="utf-8", errors="replace", timeout=3,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        return []
+    dirs: List[str] = []
+    for line in out.splitlines():
+        p = line.strip()
+        if not p:
+            continue
+        norm = p.rstrip("/") or "/"
+        if os.path.isdir(norm) and norm not in dirs:
+            dirs.append(norm)
+    return dirs
+
+
 def get_open_file_manager_dirs() -> List[str]:
     """
-    Detects directories currently open in desktop file managers (Nautilus, Nemo, Thunar, Dolphin, etc.).
+    Detects directories currently open in desktop file managers (File Explorer on Windows;
+    Finder on macOS; Nautilus, Nemo, Thunar, Dolphin, etc. on Linux).
     Returns a list of unique directory paths, ordered with the most relevant first.
     """
+    if sys.platform == "win32":
+        return _get_windows_explorer_dirs()
+    if sys.platform == "darwin":
+        return _get_macos_finder_dirs()
+    if not hasattr(os, "getuid"):
+        return []
     fm_names = ('nautilus', 'nemo', 'thunar', 'dolphin', 'caja', 'pcmanfm')
     try:
         out = subprocess.check_output(['pgrep', '-u', str(os.getuid()), '-d', ' ', '|'.join(fm_names)], text=True, timeout=2, stderr=subprocess.DEVNULL)
@@ -135,6 +207,8 @@ def get_local_terminal_cwd() -> Optional[str]:
     Finds the working directory of the most recently active local interactive terminal shell
     (bash, zsh, sh, fish) for the current user.
     """
+    if sys.platform in ("win32", "darwin"):
+        return None
     script = (
         'for dev in $(ls -t /dev/pts/ 2>/dev/null); do '
         '  case "$dev" in '

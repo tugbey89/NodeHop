@@ -1,26 +1,24 @@
-# NodeHop on macOS — not tested yet
+# NodeHop on macOS (implemented, pending real-Mac verification)
 
-Needs Python 3.10+ (python.org installer or `brew install python`) or `uv`.
-Double-click `run.command` in Finder (the first time: right-click → Open, to get past
-Gatekeeper), or from Terminal at the repo root:
+Requires **Python 3.10+** from [python.org](https://www.python.org/downloads/) or `brew install python`, or `uv`.
+
+Double-click `run.command` in Finder (the first time: right-click → Open to get past Gatekeeper), or run from Terminal at the repo root:
 
 ```bash
+chmod +x platforms/macos/run.command
 ./platforms/macos/run.command
 ```
 
-## Known blockers to check while testing
+To start the local test SFTP server on `127.0.0.1:2222`:
 
-macOS has `fcntl`, `termios` and `os.openpty`, so the app and the local shell should start.
-These parts are Linux-specific and will need a macOS path:
+```bash
+./platforms/macos/start_test_server.command
+```
 
-- `setsid` is not installed on macOS; the code already falls back to running the shell
-  directly (`nodehop/ui/embedded_terminal.py`) — check that job control works.
-- Opening files / folders uses `xdg-open` (`nodehop/ui/local_pane.py`) → `open`.
-- "Open in desktop terminal" tries GNOME/KDE terminals → `open -a Terminal <folder>`.
-- `Ctrl+L` (follow the file manager) uses `xprop` and Linux file manager names → Finder via
-  AppleScript (`osascript`).
-- Job-finished notifications use `notify-send` (`nodehop/ui/slurm_monitor.py`) → `osascript`
-  `display notification`, or `QSystemTrayIcon`.
-- Dock icon recolouring (`nodehop/ui/brand.py`) only touches a Linux `.desktop` launcher and
-  quietly does nothing on macOS. A real `.app` bundle (e.g. with PyInstaller or py2app) would
-  be a later step.
+## macOS Support Details
+
+- **Embedded Terminal:** Uses macOS POSIX PTY (`os.openpty` + `os.setsid()` + `TIOCSCTTY` for job control / `Ctrl+C`), defaults to `/bin/zsh`, uses `SF Mono` / `Menlo` / `Monaco`, supports `Cmd+C` / `Cmd+V`, and resolves the local shell's working directory via `lsof`.
+- **Desktop Terminal:** Opening a local or remote SSH session in a desktop terminal launches **Terminal.app** (`open -a Terminal`).
+- **Finder Integration:** Opening files/folders uses `open` and `open -R` (Reveal in Finder), and `Ctrl+L` detects open Finder windows via AppleScript (`osascript`).
+- **Notifications:** SLURM job-finished notifications use native macOS notifications via `osascript` (with `QSystemTrayIcon` fallback).
+- **Dock Icon & `.app` Bundle:** The running window sets its icon via Qt (`app.setWindowIcon`); packaging as a standalone `.app` bundle (PyInstaller / py2app) is a separate future step.

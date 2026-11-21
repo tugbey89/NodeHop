@@ -1,4 +1,5 @@
 import os
+import sys
 import posixpath
 import stat
 import time
@@ -798,38 +799,100 @@ class SftpConnection:
         except Exception:
             pass
 
-        # Also inspect local GNOME terminal window titles for host match
+        # Also inspect local terminal window titles for host match
         try:
             target_user = (self.current_site_info.get("username") or "").strip()
             target_host = (self.current_site_info.get("host") or "").strip()
-            w_out = subprocess.check_output(['xprop', '-root', '_NET_CLIENT_LIST'], text=True, timeout=2, stderr=subprocess.DEVNULL)
-            if '#' in w_out and (target_user or target_host):
-                win_ids = w_out.split('#')[1].strip().split(',')
-                for wid in win_ids:
-                    wid = wid.strip()
-                    try:
-                        w_class = subprocess.check_output(['xprop', '-id', wid, 'WM_CLASS'], text=True, timeout=2, stderr=subprocess.DEVNULL).lower()
-                        if 'terminal' in w_class:
-                            w_name = subprocess.check_output(['xprop', '-id', wid, '_NET_WM_NAME'], text=True, timeout=2, stderr=subprocess.DEVNULL).strip()
-                            # Title format: username@host:path
-                            matches_user = bool(target_user) and target_user in w_name
-                            matches_host = bool(target_host) and target_host in w_name
-                            if ':' in w_name and (matches_user or matches_host):
-                                raw_path = w_name.split(':')[-1].strip().strip('"')
-                                if raw_path.startswith('~'):
-                                    home = self.get_home_dir() or "/"
-                                    resolved = home.rstrip('/') + raw_path[1:]
-                                    if resolved not in cwds:
-                                        cwds.append(resolved)
-                                elif raw_path.startswith('/'):
-                                    if raw_path not in cwds:
-                                        cwds.append(raw_path)
-                    except Exception:
-                        pass
+            if target_user or target_host:
+                titles: List[str] = []
+                if sys.platform == "win32":
+                    titles = self._windows_terminal_titles()
+                elif sys.platform == "darwin":
+                    titles = self._macos_terminal_titles()
+                else:
+                    w_out = subprocess.check_output(['xprop', '-root', '_NET_CLIENT_LIST'], text=True, timeout=2, stderr=subprocess.DEVNULL)
+                    if '#' in w_out:
+                        for wid in w_out.split('#')[1].strip().split(','):
+                            wid = wid.strip()
+                            try:
+                                w_class = subprocess.check_output(['xprop', '-id', wid, 'WM_CLASS'], text=True, timeout=2, stderr=subprocess.DEVNULL).lower()
+                                if 'terminal' in w_class:
+                                    w_name = subprocess.check_output(['xprop', '-id', wid, '_NET_WM_NAME'], text=True, timeout=2, stderr=subprocess.DEVNULL).strip()
+                                    titles.append(w_name)
+                            except Exception:
+                                pass
+                for w_name in titles:
+                    # Title format: username@host:path
+                    matches_user = bool(target_user) and target_user in w_name
+                    matches_host = bool(target_host) and target_host in w_name
+                    if ':' in w_name and (matches_user or matches_host):
+                        raw_path = w_name.split(':')[-1].strip().strip('"')
+                        if raw_path.startswith('~'):
+                            home = self.get_home_dir() or "/"
+                            resolved = home.rstrip('/') + raw_path[1:]
+                            if resolved not in cwds:
+                                cwds.append(resolved)
+                        elif raw_path.startswith('/'):
+                            if raw_path not in cwds:
+                                cwds.append(raw_path)
         except Exception:
             pass
 
         return cwds
+
+    @staticmethod
+    def _windows_terminal_titles() -> List[str]:
+        """Returns titles of visible Windows terminal windows (Windows Terminal, Console, mintty, PuTTY)."""
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        term_classes = ("cascadia_hosting_window_class", "consolewindowclass", "mintty", "putty")
+        titles: List[str] = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def _cb(hwnd, _lparam):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            cls_buf = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(hwnd, cls_buf, 128)
+            if cls_buf.value.lower() not in term_classes:
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length > 0:
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                if buf.value:
+                    titles.append(buf.value)
+            return True
+
+        user32.EnumWindows(_cb, 0)
+        return titles
+
+    @staticmethod
+    def _macos_terminal_titles() -> List[str]:
+        """Returns window titles of macOS Terminal.app (only if Terminal is already running)."""
+        script = (
+            'if application "Terminal" is running then\n'
+            '  tell application "Terminal"\n'
+            '    set out to ""\n'
+            '    repeat with w in windows\n'
+            '      try\n'
+            '        set out to out & (name of w) & linefeed\n'
+            '      end try\n'
+            '    end repeat\n'
+            '    return out\n'
+            '  end tell\n'
+            'end if'
+        )
+        try:
+            out = subprocess.check_output(
+                ["osascript", "-e", script],
+                text=True, encoding="utf-8", errors="replace", timeout=2,
+                stderr=subprocess.DEVNULL,
+            )
+            return [line.strip() for line in out.splitlines() if line.strip()]
+        except Exception:
+            return []
 
     def get_active_terminal_cwd(self) -> Optional[str]:
         """Returns the most recent active terminal cwd, or None."""

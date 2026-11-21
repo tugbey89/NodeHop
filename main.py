@@ -67,6 +67,13 @@ def _excepthook(exc_type, exc, tb):
 
 def main():
     sys.excepthook = _excepthook
+    if sys.platform == "win32":
+        # Give NodeHop its own Windows taskbar identity/icon instead of grouping under python.exe
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("NodeHopApp.NodeHop")
+        except Exception:
+            pass
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
 
     app = QApplication(sys.argv)

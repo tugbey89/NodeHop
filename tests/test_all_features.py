@@ -130,7 +130,8 @@ class TestNodeHopComprehensive(unittest.TestCase):
         good = C.list_backups()[0]
         self.assertEqual(good["sites"][0]["name"], "Keep me")
         self.assertEqual(good["site_groups"], ["GroupA"])
-        self.assertEqual(oct(os.stat(good["path"]).st_mode & 0o777), "0o600")
+        if os.name == "posix":
+            self.assertEqual(oct(os.stat(good["path"]).st_mode & 0o777), "0o600")
 
         # Simulate losing everything, then restore
         cfg.settings["site_groups"] = []
@@ -447,7 +448,8 @@ class TestNodeHopComprehensive(unittest.TestCase):
         pane = RemotePane(mock_conn)
         pane.current_path = "/home/your_username/work"
 
-        with patch("shutil.which", return_value="/usr/bin/gnome-terminal"):
+        with patch("nodehop.ui.remote_pane.sys.platform", "linux"), \
+             patch("shutil.which", return_value="/usr/bin/gnome-terminal"):
             with patch("subprocess.Popen") as mock_popen:
                 pane.open_ssh_terminal_here()
                 self.assertTrue(mock_popen.called)
@@ -764,13 +766,15 @@ class TestBugFixRegressions(unittest.TestCase):
                 return '_NET_WM_NAME(UTF8_STRING) = "alice@cluster:~/sub"'
             return ""
 
-        with patch("nodehop.sftp_engine.subprocess.check_output", side_effect=fake_xprop):
+        with patch("nodehop.sftp_engine.sys.platform", "linux"), \
+             patch("nodehop.sftp_engine.subprocess.check_output", side_effect=fake_xprop):
             cwds = conn.get_active_terminal_cwds()
         self.assertEqual(cwds, [])
 
         # Empty home fallback uses "/" rather than TypeError
         conn.current_site_info = {"username": "alice", "host": "cluster"}
-        with patch("nodehop.sftp_engine.subprocess.check_output", side_effect=fake_xprop):
+        with patch("nodehop.sftp_engine.sys.platform", "linux"), \
+             patch("nodehop.sftp_engine.subprocess.check_output", side_effect=fake_xprop):
             cwds2 = conn.get_active_terminal_cwds()
         self.assertEqual(cwds2, ["/sub"])
 
@@ -1225,7 +1229,8 @@ class TestBugFixRegressions(unittest.TestCase):
 
         before = set(os.listdir(tempfile.gettempdir()))
         # Case 1: no terminal emulator -> early return with info dialog, no temp files
-        with patch("nodehop.ui.remote_pane.shutil.which", return_value=None), \
+        with patch("nodehop.ui.remote_pane.sys.platform", "linux"), \
+             patch("nodehop.ui.remote_pane.shutil.which", return_value=None), \
              patch.object(QMessageBox, "information") as info_mock:
             pane.open_ssh_terminal_here("/home/u")
             info_mock.assert_called_once()
@@ -1233,7 +1238,8 @@ class TestBugFixRegressions(unittest.TestCase):
         self.assertEqual({p for p in (after_none - before) if "nodehop" in p}, set())
 
         # Case 2: terminal found in which, sshpass present, Popen raises -> temp files cleaned
-        with patch("nodehop.ui.remote_pane.shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("xterm", "sshpass") else None), \
+        with patch("nodehop.ui.remote_pane.sys.platform", "linux"), \
+             patch("nodehop.ui.remote_pane.shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("xterm", "sshpass") else None), \
              patch("nodehop.ui.remote_pane.subprocess.Popen", side_effect=OSError("spawn failed")), \
              patch.object(QMessageBox, "information") as info_mock:
             pane.open_ssh_terminal_here("/home/u")
@@ -1433,17 +1439,23 @@ class TestBugFixRegressions(unittest.TestCase):
 
         # 3) open_ssh_terminal_here with spaces in TMPDIR produces valid bash syntax
         with tempfile.TemporaryDirectory(prefix="nodehop dir ") as spaced_tmp:
-            with patch.dict(os.environ, {"TMPDIR": spaced_tmp}), \
+            with patch("nodehop.ui.remote_pane.sys.platform", "linux"), \
+                 patch.dict(os.environ, {"TMPDIR": spaced_tmp}), \
                  patch("nodehop.ui.remote_pane.shutil.which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("xterm", "sshpass") else None), \
                  patch("nodehop.ui.remote_pane.subprocess.Popen") as mock_popen:
                 pane.open_ssh_terminal_here("/home/u")
                 script_path = mock_popen.call_args[0][0][-1]
-            chk = subprocess.run(["bash", "-n", script_path], capture_output=True, text=True)
-            self.assertEqual(chk.returncode, 0, chk.stderr)
+            if os.name == "posix" and shutil.which("bash"):
+                chk = subprocess.run(["bash", "-n", script_path], capture_output=True, text=True)
+                self.assertEqual(chk.returncode, 0, chk.stderr)
             with open(script_path) as sf:
                 content = sf.read()
             self.assertIn("trap _nodehop_cleanup EXIT HUP INT TERM", content)
             self.assertIn(" -- u@hpc ", content)
+            try:
+                os.remove(script_path)
+            except OSError:
+                pass
         pane.close()
 
     def test_editor_readonly_blocks_tab_and_replace_and_utf16_decode(self):
@@ -1505,6 +1517,179 @@ class TestBugFixRegressions(unittest.TestCase):
         self.assertFalse(bar._dragging)
         self.assertIsNone(QApplication.overrideCursor())
         bar.close()
+
+    def test_windows_compatibility_helpers(self):
+        """Verifies Windows-specific paths: FileZilla APPDATA, SSH launcher, test_server containment, and WinPty."""
+        from nodehop import config as cfg_mod
+        from nodehop.ui.local_pane import _copy_local_items
+        import test_server
+
+        # 1) FileZilla import checks %APPDATA%\FileZilla\sitemanager.xml on Windows
+        xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<FileZilla3><Servers><Server><Host>win.example</Host><Port>2200</Port>'
+            '<Name>WinSite</Name><User>alice</User><Pass encoding="base64">c2VjcmV0</Pass>'
+            '</Server></Servers></FileZilla3>\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            fz_dir = os.path.join(td, "FileZilla")
+            os.makedirs(fz_dir, exist_ok=True)
+            with open(os.path.join(fz_dir, "sitemanager.xml"), "w", encoding="utf-8") as f:
+                f.write(xml)
+            with patch("nodehop.config.sys.platform", "win32"), \
+                 patch.dict(os.environ, {"APPDATA": td}), \
+                 patch.object(cfg_mod.Path, "home", return_value=cfg_mod.Path(os.path.join(td, "emptyhome"))):
+                parsed = cfg_mod.parse_filezilla_sites()
+            self.assertEqual(len(parsed), 1)
+            self.assertEqual(parsed[0]["host"], "win.example")
+            self.assertEqual(parsed[0]["port"], 2200)
+            self.assertEqual(parsed[0]["password"], "secret")
+
+        # 2) test_server._real_path stays strictly inside ROOT_DIR on Windows
+        with tempfile.TemporaryDirectory() as td:
+            iface = test_server.StubSFTPInterface(server=MagicMock())
+            with patch.object(test_server, "ROOT_DIR", td):
+                self.assertEqual(iface._real_path("/"), td)
+                sub = iface._real_path("/ornek_proje/slurm_job.sh")
+                self.assertTrue(os.path.normcase(sub).startswith(os.path.normcase(td)))
+                escaped = iface._real_path("/../../etc/passwd")
+                self.assertTrue(os.path.normcase(escaped).startswith(os.path.normcase(td)))
+
+        # 3) RemotePane Windows desktop SSH terminal launcher builds valid PowerShell launcher
+        conn = MagicMock()
+        conn.is_connected = True
+        conn.current_site_info = {
+            "host": "cluster.example", "port": 2222, "username": "alice",
+            "auth_type": "password", "use_jump": True,
+            "jump_host": "jump.example", "jump_port": 2202, "jump_user": "bastion",
+            "jump_auth_type": "password",
+        }
+        pane = RemotePane(conn)
+        pane.current_path = "/scratch/alice/run 1"
+        with patch("nodehop.ui.remote_pane.sys.platform", "win32"), \
+             patch("nodehop.ui.remote_pane.shutil.which", side_effect=lambda b: f"C:\\Windows\\{b}.exe" if b in ("ssh", "wt", "powershell") else None), \
+             patch("nodehop.ui.remote_pane.subprocess.Popen") as mock_popen:
+            pane.open_ssh_terminal_here()
+            self.assertTrue(mock_popen.called)
+            cmd = mock_popen.call_args[0][0]
+            self.assertEqual(cmd[0], "C:\\Windows\\wt.exe")
+            ps1_path = cmd[-1]
+            self.assertTrue(ps1_path.endswith(".ps1"))
+            with open(ps1_path, "r", encoding="utf-8-sig") as f:
+                ps1 = f.read()
+            self.assertIn("'-p', '2222'", ps1)
+            self.assertIn("'-J', 'bastion@jump.example:2202'", ps1)
+            self.assertIn("'alice@cluster.example'", ps1)
+            self.assertIn("'cd ''/scratch/alice/run 1'' && exec $SHELL -l'", ps1)
+            os.remove(ps1_path)
+        pane.close()
+
+        # 4) _copy_local_items refuses copying a directory into itself / child
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "parent")
+            child = os.path.join(src, "child")
+            os.makedirs(child, exist_ok=True)
+            errs, created = _copy_local_items([src], child)
+            self.assertEqual(created, [])
+            self.assertTrue(any("into itself" in e for e in errs))
+
+        # 5) Real Windows ConPTY smoke test when running on Windows with pywinpty installed
+        from nodehop.ui import embedded_terminal as et
+        if sys.platform == "win32" and et._WIN_PTY:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+                ch = et.WinPtyChannel(td)
+                try:
+                    ch.resize_pty(100, 30)
+                    ch.send("echo NODEHOP_WIN_OK\r")
+                    deadline = time.monotonic() + 8.0
+                    buf = b""
+                    while time.monotonic() < deadline and b"NODEHOP_WIN_OK" not in buf:
+                        if ch.recv_ready():
+                            buf += ch.recv(4096)
+                        else:
+                            time.sleep(0.05)
+                    self.assertIn(b"NODEHOP_WIN_OK", buf)
+                finally:
+                    ch.close()
+                    end_wait = time.monotonic() + 2.0
+                    while time.monotonic() < end_wait and ch._pty.isalive():
+                        time.sleep(0.05)
+                    self.assertFalse(ch._pty.isalive())
+
+    def test_macos_compatibility_helpers(self):
+        """Verifies macOS-specific paths (mocked): Terminal.app SSH launcher, Finder AppleScript, lsof cwd, notifications."""
+        from nodehop.utils import formatters
+        from nodehop.ui.embedded_terminal import LocalPtyChannel
+        from nodehop.ui.slurm_monitor import SlurmJobMonitorWidget
+
+        # 1) RemotePane macOS desktop SSH terminal creates .command script and opens Terminal.app
+        conn = MagicMock()
+        conn.is_connected = True
+        conn.current_site_info = {
+            "host": "cluster.edu", "port": 2222, "username": "alice",
+            "auth_type": "password", "password": "pw",
+            "use_jump": True, "jump_host": "bastion.edu", "jump_port": 22, "jump_user": "gate",
+            "jump_auth_type": "password",
+        }
+        pane = RemotePane(conn)
+        pane.current_path = "/scratch/alice/run 1"
+        with patch("nodehop.ui.remote_pane.sys.platform", "darwin"), \
+             patch("nodehop.ui.remote_pane.shutil.which", return_value=None), \
+             patch("nodehop.ui.remote_pane.subprocess.Popen") as mock_popen:
+            pane.open_ssh_terminal_here()
+            self.assertTrue(mock_popen.called)
+            cmd = mock_popen.call_args[0][0]
+            self.assertEqual(cmd[:3], ["open", "-a", "Terminal"])
+            script_path = cmd[3]
+            self.assertTrue(script_path.endswith(".command"))
+            with open(script_path, "r", encoding="utf-8") as f:
+                script = f.read()
+            self.assertIn("#!/usr/bin/env bash", script)
+            self.assertIn("-p 2222", script)
+            self.assertIn("bastion.edu", script)
+            self.assertIn("alice@cluster.edu", script)
+            self.assertIn("/scratch/alice/run 1", script)
+            self.assertIn("exec $SHELL -l", script)
+            os.remove(script_path)
+        pane.close()
+
+        # 2) Finder open windows via osascript
+        with tempfile.TemporaryDirectory() as td:
+            fake_out = f"{td}/\n/nonexistent/nodehop/path/\n{td}\n"
+            with patch("nodehop.utils.formatters.sys.platform", "darwin"), \
+                 patch("nodehop.utils.formatters.subprocess.check_output", return_value=fake_out):
+                dirs = formatters.get_open_file_manager_dirs()
+            self.assertEqual(dirs, [td])
+
+        # 3) macOS Terminal.app window title CWD detection in SftpConnection
+        sconn = SftpConnection()
+        sconn.is_connected = True
+        sconn.current_site_info = {"username": "alice", "host": "cluster.edu"}
+        sconn.get_home_dir = MagicMock(return_value="/home/alice")
+        sconn.exec_command = MagicMock(return_value=(0, "", ""))
+        with patch("nodehop.sftp_engine.sys.platform", "darwin"), \
+             patch("nodehop.sftp_engine.subprocess.check_output", return_value="alice@cluster.edu:~/runs\n"):
+            cwds = sconn.get_active_terminal_cwds()
+        self.assertEqual(cwds, ["/home/alice/runs"])
+
+        # 4) LocalPtyChannel.cwd() on macOS parses lsof -Fn output
+        dummy_ch = object.__new__(LocalPtyChannel)
+        dummy_ch.proc = MagicMock(pid=4242)
+        with patch("nodehop.ui.embedded_terminal.sys.platform", "darwin"), \
+             patch("nodehop.ui.embedded_terminal.subprocess.check_output", return_value="p4242\nfcwd\nn/Users/alice/work\n"):
+            self.assertEqual(dummy_ch.cwd(), "/Users/alice/work")
+
+        # 5) SLURM notification on macOS calls osascript safely via argv
+        mon = SlurmJobMonitorWidget(conn)
+        with patch("nodehop.ui.slurm_monitor.sys.platform", "darwin"), \
+             patch("nodehop.ui.slurm_monitor.shutil.which", side_effect=lambda b: "/usr/bin/osascript" if b == "osascript" else None), \
+             patch("nodehop.ui.slurm_monitor.subprocess.Popen") as mock_popen:
+            mon._send_system_notification('Job "1" done', "State: COMPLETED")
+            self.assertTrue(mock_popen.called)
+            args = mock_popen.call_args[0][0]
+            self.assertEqual(args[0], "osascript")
+            self.assertEqual(args[-2:], ['Job "1" done', "State: COMPLETED"])
+        mon.close()
 
 
 if __name__ == "__main__":

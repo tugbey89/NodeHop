@@ -1,6 +1,7 @@
 import os
 import shutil
 import subprocess
+import sys
 import posixpath
 import shlex
 import time
@@ -526,6 +527,12 @@ class RemotePane(BrowserPane):
         if not self.conn.is_connected or not self.conn.current_site_info:
             self.status_message_requested.emit("Connect to a server first.")
             return
+        if sys.platform == "win32":
+            self._open_ssh_terminal_windows(path)
+            return
+        if sys.platform == "darwin":
+            self._open_ssh_terminal_macos(path)
+            return
 
         import tempfile
         import stat
@@ -645,6 +652,213 @@ class RemotePane(BrowserPane):
             except OSError:
                 pass
         QMessageBox.information(self, "Terminal", "No supported terminal emulator was found on this system.")
+
+    def _open_ssh_terminal_windows(self, path: Optional[str] = None):
+        """Windows desktop SSH terminal launcher using OpenSSH (ssh.exe) + Windows Terminal / PowerShell."""
+        import tempfile
+
+        ssh_bin = shutil.which("ssh")
+        if not ssh_bin:
+            QMessageBox.information(
+                self, "Terminal",
+                "OpenSSH client (ssh.exe) was not found on PATH.\n\n"
+                "Enable the Windows 'OpenSSH Client' optional feature or use the built-in SSH Terminal tab.",
+            )
+            return
+
+        ps_bin = shutil.which("pwsh") or shutil.which("powershell")
+        wt_bin = shutil.which("wt")
+        if not ps_bin:
+            QMessageBox.information(self, "Terminal", "No supported terminal emulator was found on this system.")
+            return
+
+        site = self.conn.current_site_info
+        host = site.get("host", "")
+        port = int(site.get("port", 22) or 22)
+        username = site.get("username", "")
+        auth_type = site.get("auth_type", "password")
+        key_path = site.get("key_path", "") if auth_type == "key" else ""
+
+        use_jump = site.get("use_jump", False)
+        jump_host = site.get("jump_host", "")
+        jump_port = int(site.get("jump_port", 22) or 22)
+        jump_user = site.get("jump_user", "")
+        jump_auth_type = site.get("jump_auth_type", "password")
+        jump_key_path = site.get("jump_key_path", "") if jump_auth_type == "key" else ""
+
+        target = f"{username}@{host}" if username else host
+        start_dir = path or self.current_path
+
+        ssh_args = ["-t", "-o", "StrictHostKeyChecking=accept-new"]
+        if port != 22:
+            ssh_args.extend(["-p", str(port)])
+        if key_path and os.path.exists(key_path):
+            ssh_args.extend(["-i", key_path])
+        if use_jump and jump_host:
+            jump_target = f"{jump_user}@{jump_host}" if jump_user else jump_host
+            if jump_key_path and os.path.exists(jump_key_path):
+                quoted_key = f'"{jump_key_path}"'
+                proxy_cmd = (f"ssh -W %h:%p -p {jump_port} -i {quoted_key} "
+                             f"-o StrictHostKeyChecking=accept-new -- {jump_target}")
+                ssh_args.extend(["-o", f"ProxyCommand={proxy_cmd}"])
+            else:
+                jump_spec = f"{jump_target}:{jump_port}" if jump_port != 22 else jump_target
+                ssh_args.extend(["-J", jump_spec])
+
+        ssh_args.append("--")
+        ssh_args.append(target)
+        cd_cmd = f"cd -- {shlex.quote(start_dir)}" if start_dir.startswith("-") else f"cd {shlex.quote(start_dir)}"
+        ssh_args.append(f"{cd_cmd} && exec $SHELL -l")
+
+        def _ps_quote(s: str) -> str:
+            return "'" + s.replace("'", "''") + "'"
+
+        ps_args_literal = ", ".join(_ps_quote(a) for a in ssh_args)
+        script_content = (
+            "# NodeHop SSH Terminal Launcher\n"
+            "try {\n"
+            f"    $sshArgs = @({ps_args_literal})\n"
+            f"    & {_ps_quote(ssh_bin)} @sshArgs\n"
+            "    if ($LASTEXITCODE -ne 0) {\n"
+            "        Write-Host ''\n"
+            "        Write-Host 'SSH session closed or failed to connect.'\n"
+            "        Read-Host 'Press Enter to exit'\n"
+            "    }\n"
+            "} finally {\n"
+            "    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\n"
+            "}\n"
+        )
+
+        fd, script_path = tempfile.mkstemp(prefix="nodehop_ssh_", suffix=".ps1")
+        with os.fdopen(fd, "w", encoding="utf-8-sig") as f:
+            f.write(script_content)
+
+        ps_cmd = [ps_bin, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path]
+        launch_attempts = []
+        if wt_bin:
+            launch_attempts.append(([wt_bin, "--", *ps_cmd], 0))
+        launch_attempts.append((ps_cmd, getattr(subprocess, "CREATE_NEW_CONSOLE", 0)))
+
+        for cmd, flags in launch_attempts:
+            try:
+                subprocess.Popen(cmd, creationflags=flags)
+                self.status_message_requested.emit(f"Launched SSH terminal to {start_dir}")
+                return
+            except OSError:
+                continue
+
+        try:
+            os.remove(script_path)
+        except OSError:
+            pass
+        QMessageBox.information(self, "Terminal", "No supported terminal emulator was found on this system.")
+
+    def _open_ssh_terminal_macos(self, path: Optional[str] = None):
+        """macOS desktop SSH terminal launcher using Terminal.app (.command script)."""
+        import stat
+        import tempfile
+
+        site = self.conn.current_site_info
+        host = site.get("host", "")
+        port = int(site.get("port", 22) or 22)
+        username = site.get("username", "")
+        password = site.get("password", "")
+        auth_type = site.get("auth_type", "password")
+        key_path = site.get("key_path", "") if auth_type == "key" else ""
+
+        use_jump = site.get("use_jump", False)
+        jump_host = site.get("jump_host", "")
+        jump_port = int(site.get("jump_port", 22) or 22)
+        jump_user = site.get("jump_user", "")
+        jump_pass = site.get("jump_password", "")
+        jump_auth_type = site.get("jump_auth_type", "password")
+        jump_key_path = site.get("jump_key_path", "") if jump_auth_type == "key" else ""
+
+        has_sshpass = bool(shutil.which("sshpass"))
+        target = f"{username}@{host}" if username else host
+        start_dir = path or self.current_path
+
+        script_lines = [
+            "#!/usr/bin/env bash",
+            "# NodeHop SSH Terminal Launcher (macOS)",
+        ]
+        cleanup_paths = []
+        temp_files = []
+
+        proxy_clause = ""
+        if use_jump and jump_host:
+            jump_target = f"{jump_user}@{jump_host}" if jump_user else jump_host
+            if jump_pass and has_sshpass and jump_auth_type == "password":
+                pfd, pass_file = tempfile.mkstemp(prefix="nodehop_jp_")
+                with os.fdopen(pfd, "w") as pf:
+                    pf.write(jump_pass)
+                try:
+                    os.chmod(pass_file, stat.S_IRUSR | stat.S_IWUSR)
+                except OSError:
+                    pass
+                temp_files.append(pass_file)
+                cleanup_paths.append(pass_file)
+                proxy_cmd = (f"sshpass -f {shlex.quote(pass_file)} ssh -W %h:%p -p {jump_port} "
+                             f"-o StrictHostKeyChecking=accept-new -- {shlex.quote(jump_target)}")
+            else:
+                key_arg = f"-i {shlex.quote(jump_key_path)}" if jump_key_path else ""
+                proxy_cmd = f"ssh -W %h:%p -p {jump_port} {key_arg} -o StrictHostKeyChecking=accept-new -- {shlex.quote(jump_target)}"
+            proxy_clause = f"-o ProxyCommand={shlex.quote(proxy_cmd)}"
+
+        ssh_parts = ["ssh", "-t", "-o", "StrictHostKeyChecking=accept-new"]
+        if port != 22:
+            ssh_parts.extend(["-p", str(port)])
+        if key_path and os.path.exists(key_path):
+            ssh_parts.extend(["-i", shlex.quote(key_path)])
+        if proxy_clause:
+            ssh_parts.append(proxy_clause)
+
+        ssh_parts.append("--")
+        ssh_parts.append(shlex.quote(target))
+        cd_cmd = f"cd -- {shlex.quote(start_dir)}" if start_dir.startswith("-") else f"cd {shlex.quote(start_dir)}"
+        ssh_parts.append(shlex.quote(f"{cd_cmd} && exec $SHELL -l"))
+
+        ssh_full_line = " ".join(ssh_parts)
+        if password and has_sshpass and auth_type == "password":
+            script_lines.append(f"export SSHPASS={shlex.quote(password)}")
+            script_lines.append(f"sshpass -e {ssh_full_line}")
+        else:
+            script_lines.append(ssh_full_line)
+
+        script_lines.extend([
+            "if [ $? -ne 0 ]; then",
+            "    echo ''",
+            "    echo 'SSH session closed or failed to connect.'",
+            "    read -p 'Press Enter to exit...' _",
+            "fi",
+        ])
+
+        cleanup_args = " ".join(['"$0"'] + [shlex.quote(p) for p in cleanup_paths])
+        script_lines[2:2] = [
+            f"_nodehop_cleanup() {{ rm -f {cleanup_args}; }}",
+            "trap _nodehop_cleanup EXIT HUP INT TERM",
+        ]
+        script_content = "\n".join(script_lines) + "\n"
+
+        fd, script_path = tempfile.mkstemp(prefix="nodehop_ssh_", suffix=".command")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(script_content)
+        os.chmod(script_path, stat.S_IRWXU)
+        temp_files.append(script_path)
+
+        try:
+            subprocess.Popen(["open", "-a", "Terminal", script_path], start_new_session=True)
+            self.status_message_requested.emit(f"Launched SSH terminal to {start_dir}")
+            return
+        except OSError:
+            pass
+
+        for tmp_path in temp_files:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        QMessageBox.information(self, "Terminal", "Could not open Terminal.app on this Mac.")
 
     def _on_editor_saved(self, _path: str, _is_remote: bool):
         self.refresh()

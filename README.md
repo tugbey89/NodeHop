@@ -70,7 +70,11 @@ Launch from the terminal on Linux:
 ```
 Or install the launcher once with `./platforms/linux/install_desktop.sh` and open **NodeHop** from your desktop application launcher.
 
-Windows (`platforms\windows\run.bat`) and macOS (`platforms/macos/run.command`) launchers are in [platforms/](platforms/README.md); they are not tested yet.
+Launch on Windows by double-clicking `platforms\windows\run.bat` or running it from a terminal:
+```bat
+platforms\windows\run.bat
+```
+See [platforms/windows/README.md](platforms/windows/README.md) for Windows details (and [platforms/](platforms/README.md) for macOS).
 
 ---
 

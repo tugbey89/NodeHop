@@ -1,4 +1,5 @@
 import os
+import sys
 import json
 import time
 import base64
@@ -92,9 +93,15 @@ DEFAULT_SITES = [
 ]
 
 def parse_filezilla_sites() -> List[Dict[str, Any]]:
-    """Imports saved sites from ~/.config/filezilla/sitemanager.xml if available."""
-    fz_file = Path.home() / ".config" / "filezilla" / "sitemanager.xml"
-    if not fz_file.exists():
+    """Imports saved sites from FileZilla's sitemanager.xml if available."""
+    candidates: List[Path] = []
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            candidates.append(Path(appdata) / "FileZilla" / "sitemanager.xml")
+    candidates.append(Path.home() / ".config" / "filezilla" / "sitemanager.xml")
+    fz_file = next((p for p in candidates if p.exists()), None)
+    if fz_file is None:
         return []
 
     imported_sites = []

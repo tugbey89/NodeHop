@@ -6,13 +6,15 @@ import time
 import shlex
 import shutil
 import subprocess
+import sys
 import threading
 from typing import Dict, Any, List, Optional
 
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
+    QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox,
-    QMessageBox, QAbstractItemView, QDialog, QTextEdit, QMenu, QStackedWidget
+    QMessageBox, QAbstractItemView, QDialog, QTextEdit, QMenu, QStackedWidget,
+    QSystemTrayIcon
 )
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QKeySequence, QShortcut
@@ -831,8 +833,42 @@ class SlurmJobMonitorWidget(QWidget):
             try:
                 proc = subprocess.Popen(["notify-send", "-a", "NodeHop", title, message], start_new_session=True)
                 threading.Thread(target=proc.wait, name="nodehop-notify-reap", daemon=True).start()
+                return
             except Exception:
                 pass
+        if sys.platform == "darwin" and shutil.which("osascript"):
+            try:
+                proc = subprocess.Popen(
+                    [
+                        "osascript",
+                        "-e", "on run {t, m}",
+                        "-e", "display notification m with title t",
+                        "-e", "end run",
+                        "--", title, message,
+                    ],
+                    start_new_session=True,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                threading.Thread(target=proc.wait, name="nodehop-notify-reap", daemon=True).start()
+                return
+            except Exception:
+                pass
+        # Windows / fallback: native OS toast via Qt system tray
+        try:
+            app = QApplication.instance()
+            if app is None or not QSystemTrayIcon.isSystemTrayAvailable():
+                return
+            tray = getattr(app, "_nodehop_tray_icon", None)
+            if tray is None:
+                tray = QSystemTrayIcon(app.windowIcon(), app)
+                tray.setToolTip("NodeHop")
+                app._nodehop_tray_icon = tray
+                app.aboutToQuit.connect(tray.hide)
+            if not tray.isVisible():
+                tray.show()
+            tray.showMessage(title, message, QSystemTrayIcon.MessageIcon.Information, 6000)
+        except Exception:
+            pass
 
 
 class SlurmSwitcher(QWidget):

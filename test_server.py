@@ -12,6 +12,7 @@ Password: testpassword
 
 import sys
 import os
+import posixpath
 import time
 import socket
 import threading
@@ -110,11 +111,12 @@ class StubSFTPInterface(paramiko.SFTPServerInterface):
         super().__init__(server, *args, **kwargs)
 
     def _real_path(self, path):
-        # Prevent escaping ROOT_DIR
-        clean = os.path.normpath("/" + path.lstrip("/"))
+        # Prevent escaping ROOT_DIR (always normalize as POSIX SFTP path, even on Windows)
+        clean = posixpath.normpath("/" + (path or "").replace("\\", "/").lstrip("/"))
         if clean == "/":
             return ROOT_DIR
-        return os.path.join(ROOT_DIR, clean.lstrip("/"))
+        rel_parts = [p for p in clean.lstrip("/").split("/") if p and p != ".."]
+        return os.path.join(ROOT_DIR, *rel_parts) if rel_parts else ROOT_DIR
 
     def list_folder(self, path):
         rpath = self._real_path(path)
@@ -147,7 +149,7 @@ class StubSFTPInterface(paramiko.SFTPServerInterface):
         rpath = self._real_path(path)
         try:
             mode = (attr.st_mode & 0o777) if (attr and attr.st_mode) else 0o644
-            fd = os.open(rpath, flags, mode)
+            fd = os.open(rpath, flags | getattr(os, "O_BINARY", 0), mode)
             if flags & os.O_RDWR:
                 pymode = "ab+" if (flags & os.O_APPEND) else "r+b"
             elif flags & os.O_WRONLY:
@@ -181,7 +183,7 @@ class StubSFTPInterface(paramiko.SFTPServerInterface):
         rold = self._real_path(oldpath)
         rnew = self._real_path(newpath)
         try:
-            os.rename(rold, rnew)
+            os.replace(rold, rnew)
             return paramiko.SFTP_OK
         except Exception:
             return paramiko.SFTP_PERMISSION_DENIED

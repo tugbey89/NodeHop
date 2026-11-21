@@ -1,6 +1,9 @@
 import os
 import shutil
+import stat
+import string
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -29,6 +32,9 @@ def _scan_local_dir(path: str, show_hidden: bool) -> List[Dict[str, Any]]:
                 is_link = de.is_symlink()
                 is_dir = de.is_dir(follow_symlinks=True)
                 st = de.stat(follow_symlinks=True)
+                if (not show_hidden and sys.platform == "win32"
+                        and (getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_HIDDEN", 0))):
+                    continue
                 size, mtime = (0 if is_dir else st.st_size), st.st_mtime
             except OSError:
                 is_link, is_dir, size, mtime = True, False, 0, 0
@@ -74,7 +80,10 @@ def _copy_local_items(paths: List[str], dest_dir: str):
             is_dir = os.path.isdir(src) and not os.path.islink(src)
             if is_dir:
                 src_real = os.path.realpath(src)
-                if src_real == os.sep or dest_real == src_real or dest_real.startswith(src_real + os.sep):
+                src_norm = os.path.normcase(src_real).rstrip(os.sep)
+                dest_norm = os.path.normcase(dest_real).rstrip(os.sep)
+                if (os.path.dirname(src_real) == src_real or dest_norm == src_norm
+                        or dest_norm.startswith(src_norm + os.sep)):
                     errors.append(f"{name}: cannot copy a folder into itself")
                     continue
             new_name = unique_copy_name(name, taken)
@@ -90,6 +99,80 @@ def _copy_local_items(paths: List[str], dest_dir: str):
         except (OSError, shutil.Error) as e:
             errors.append(f"{name}: {e}")
     return errors, created
+
+
+def _list_windows_drives() -> List[str]:
+    """Returns available Windows drive roots such as ['C:\\\\', 'D:\\\\']."""
+    drives: List[str] = []
+    try:
+        import ctypes
+        mask = ctypes.windll.kernel32.GetLogicalDrives()
+        for i, letter in enumerate(string.ascii_uppercase):
+            if mask & (1 << i):
+                drives.append(f"{letter}:\\")
+        if drives:
+            return drives
+    except Exception:
+        pass
+    for letter in string.ascii_uppercase:
+        root = f"{letter}:\\"
+        if os.path.exists(root):
+            drives.append(root)
+    return drives
+
+
+def open_local_desktop_terminal(folder: str) -> bool:
+    """Launch the OS desktop terminal emulator in ``folder``. Returns True if started."""
+    folder = folder if folder and os.path.isdir(folder) else os.path.expanduser("~")
+    if sys.platform == "win32":
+        norm = os.path.normpath(folder)
+        if shutil.which("wt"):
+            try:
+                subprocess.Popen(["wt", "-d", norm])
+                return True
+            except OSError:
+                pass
+        create_new = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+        for ps in ("pwsh", "powershell"):
+            if shutil.which(ps):
+                escaped = norm.replace("'", "''")
+                try:
+                    subprocess.Popen(
+                        [ps, "-NoExit", "-Command", f"Set-Location -LiteralPath '{escaped}'"],
+                        cwd=norm, creationflags=create_new,
+                    )
+                    return True
+                except OSError:
+                    continue
+        if shutil.which("cmd"):
+            try:
+                subprocess.Popen(["cmd", "/K"], cwd=norm, creationflags=create_new)
+                return True
+            except OSError:
+                pass
+        return False
+    if sys.platform == "darwin":
+        try:
+            subprocess.Popen(["open", "-a", "Terminal", folder], start_new_session=True)
+            return True
+        except OSError:
+            return False
+    for term_cmd in (
+        ["gnome-terminal", f"--working-directory={folder}"],
+        ["kgx", f"--working-directory={folder}"],
+        ["konsole", f"--workdir={folder}"],
+        ["xfce4-terminal", f"--working-directory={folder}"],
+        ["x-terminal-emulator"],
+        ["xterm"],
+    ):
+        if shutil.which(term_cmd[0]) is None:
+            continue
+        try:
+            subprocess.Popen(term_cmd, cwd=folder, start_new_session=True)
+            return True
+        except OSError:
+            continue
+    return False
 
 
 class LocalPane(BrowserPane):
@@ -112,6 +195,9 @@ class LocalPane(BrowserPane):
         self.btn_upload.setProperty("iconColor", "accent")
         for b in (self.btn_upload, self.btn_new_folder, self.btn_open_fm, self.btn_sync):
             self.actions_layout.addWidget(b)
+        if sys.platform == "win32":
+            self.btn_drives = make_icon_button("server", "Switch drive (C:\\, D:\\…)", self._show_drives_menu)
+            self.path_row.insertWidget(2, self.btn_drives)
         self._on_theme_changed(theme.current())
         self.set_remote_connected(False)
 
@@ -181,7 +267,7 @@ class LocalPane(BrowserPane):
         self._watch(self.current_path)
 
     def _on_dir_changed(self, path: str):
-        if path == self.current_path:
+        if os.path.normcase(os.path.normpath(path)) == os.path.normcase(os.path.normpath(self.current_path)):
             self._watch_debounce.start()  # a copy creates many events; refresh once
 
     def auto_refresh_tick(self):
@@ -211,6 +297,17 @@ class LocalPane(BrowserPane):
 
     def go_home(self):
         self.navigate_to(str(Path.home()))
+
+    def _show_drives_menu(self):
+        menu = QMenu(self)
+        cur_drive = os.path.normcase(os.path.splitdrive(self.current_path)[0])
+        for drv in _list_windows_drives():
+            act = menu.addAction(drv)
+            act.setCheckable(True)
+            act.setChecked(os.path.normcase(os.path.splitdrive(drv)[0]) == cur_drive)
+            act.triggered.connect(lambda _=False, d=drv: self.navigate_to(d))
+        if hasattr(self, "btn_drives"):
+            menu.exec(self.btn_drives.mapToGlobal(self.btn_drives.rect().bottomLeft()))
 
     def home_path(self) -> Optional[str]:
         return str(Path.home())
@@ -381,10 +478,18 @@ class LocalPane(BrowserPane):
         def done(open_dirs):
             self.set_busy("")
             if not open_dirs:
-                self.status_message_requested.emit("No open file manager window (Nautilus, Nemo, Dolphin…) was found.")
+                if sys.platform == "win32":
+                    msg = "No open File Explorer window was found."
+                elif sys.platform == "darwin":
+                    msg = "No open Finder window was found."
+                else:
+                    msg = "No open file manager window (Nautilus, Nemo, Dolphin…) was found."
+                self.status_message_requested.emit(msg)
                 return
-            if self.current_path in open_dirs:
-                idx = (open_dirs.index(self.current_path) + 1) % len(open_dirs)
+            cur_norm = os.path.normcase(os.path.normpath(self.current_path))
+            norm_dirs = [os.path.normcase(os.path.normpath(d)) for d in open_dirs]
+            if cur_norm in norm_dirs:
+                idx = (norm_dirs.index(cur_norm) + 1) % len(open_dirs)
             else:
                 idx = 0
             target = open_dirs[idx]
@@ -397,18 +502,27 @@ class LocalPane(BrowserPane):
 
     def open_in_file_manager(self, folder: Optional[str] = None, select: Optional[List[str]] = None):
         """Open ``folder`` (default: the current one) in the desktop file manager. With ``select``,
-        open their folder with those items highlighted (FileManager1 D-Bus API; Nautilus, Nemo,
-        Dolphin, Caja, Thunar...), falling back to just opening the folder."""
+        open their folder with those items highlighted, falling back to just opening the folder."""
         if select:
             fallback = os.path.dirname(select[0].rstrip(os.sep + "/")) or self.current_path
         else:
             fallback = folder or self.current_path
 
-        def xdg_open():
-            subprocess.Popen(["xdg-open", fallback], start_new_session=True,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
         def work():
+            if sys.platform == "win32":
+                if select:
+                    subprocess.Popen(["explorer.exe", f"/select,{os.path.normpath(select[0])}"])
+                else:
+                    os.startfile(os.path.normpath(fallback))
+                return
+            if sys.platform == "darwin":
+                if select:
+                    subprocess.Popen(["open", "-R", select[0]], start_new_session=True,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                else:
+                    subprocess.Popen(["open", fallback], start_new_session=True,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return
             if select and shutil.which("gdbus"):
                 uris = ", ".join('"%s"' % QUrl.fromLocalFile(p).toString(QUrl.ComponentFormattingOption.FullyEncoded)
                                  for p in select)
@@ -422,33 +536,25 @@ class LocalPane(BrowserPane):
                         return
                 except (OSError, subprocess.TimeoutExpired):
                     pass
-            xdg_open()
+            subprocess.Popen(["xdg-open", fallback], start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
         run_async(work, on_error=lambda m: self.status_message_requested.emit(f"Could not open the file manager: {m}"),
                   owner=self)
         self.status_message_requested.emit(f"Opening in file manager: {fallback}")
 
     def _open_terminal_here(self):
-        for term_cmd in (
-            ["gnome-terminal", f"--working-directory={self.current_path}"],
-            ["kgx", f"--working-directory={self.current_path}"],
-            ["konsole", f"--workdir={self.current_path}"],
-            ["xfce4-terminal", f"--working-directory={self.current_path}"],
-            ["x-terminal-emulator"],
-            ["xterm"],
-        ):
-            if shutil.which(term_cmd[0]) is None:
-                continue
-            try:
-                subprocess.Popen(term_cmd, cwd=self.current_path, start_new_session=True)
-                return
-            except OSError:
-                continue
-        QMessageBox.information(self, "Terminal", "No supported terminal emulator was found.")
+        if not open_local_desktop_terminal(self.current_path):
+            QMessageBox.information(self, "Terminal", "No supported terminal emulator was found.")
 
     def _open_file(self, path: str):
         try:
-            subprocess.Popen(["xdg-open", path], start_new_session=True)
+            if sys.platform == "win32":
+                os.startfile(os.path.normpath(path))
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", path], start_new_session=True)
+            else:
+                subprocess.Popen(["xdg-open", path], start_new_session=True)
         except OSError as e:
             QMessageBox.warning(self, "Open error", f"Could not open file:\n{e}")
 
@@ -457,8 +563,8 @@ class LocalPane(BrowserPane):
         name = name.strip()
         if not ok or not name:
             return
-        if "/" in name:
-            QMessageBox.warning(self, "Invalid name", "Folder names cannot contain '/'.")
+        if "/" in name or (os.name == "nt" and "\\" in name):
+            QMessageBox.warning(self, "Invalid name", "Folder names cannot contain path separators.")
             return
         try:
             os.makedirs(os.path.join(self.current_path, name), exist_ok=False)
@@ -471,8 +577,8 @@ class LocalPane(BrowserPane):
         name = name.strip()
         if not ok or not name:
             return
-        if "/" in name:
-            QMessageBox.warning(self, "Invalid name", "File names cannot contain '/'.")
+        if "/" in name or (os.name == "nt" and "\\" in name):
+            QMessageBox.warning(self, "Invalid name", "File names cannot contain path separators.")
             return
         try:
             # "x" = create only; never truncate an existing file with the same name
@@ -492,8 +598,8 @@ class LocalPane(BrowserPane):
         new_name = new_name.strip()
         if not ok or not new_name or new_name == old_name:
             return
-        if "/" in new_name:
-            QMessageBox.warning(self, "Invalid name", "Names cannot contain '/'.")
+        if "/" in new_name or (os.name == "nt" and "\\" in new_name):
+            QMessageBox.warning(self, "Invalid name", "Names cannot contain path separators.")
             return
         new_path = os.path.join(os.path.dirname(old_path), new_name)
         if os.path.lexists(new_path):
