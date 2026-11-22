@@ -107,6 +107,15 @@ def main():
     for s in LARGE_SIZES:
         render_png(os.path.join(HERE, "icon.svg"), s, os.path.join(icons_dir, f"nodehop-{s}.png"))
 
+    repo_root = os.path.dirname(ASSETS)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from nodehop.utils.win_taskbar import ICO_SIZES, build_ico_from_pngs
+    build_ico_from_pngs(
+        [os.path.join(icons_dir, f"nodehop-{s}.png") for s in ICO_SIZES],
+        os.path.join(icons_dir, "nodehop.ico"),
+    )
+
     render_png(os.path.join(HERE, "icon.svg"), 512, os.path.join(ASSETS, "icon.png"))
     with open(os.path.join(HERE, "logo-light.svg"), encoding="utf-8") as f:
         light = f.read()

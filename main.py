@@ -69,11 +69,8 @@ def main():
     sys.excepthook = _excepthook
     if sys.platform == "win32":
         # Give NodeHop its own Windows taskbar identity/icon instead of grouping under python.exe
-        try:
-            import ctypes
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("NodeHopApp.NodeHop")
-        except Exception:
-            pass
+        from nodehop.utils import win_taskbar
+        win_taskbar.set_process_app_user_model_id()
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
 
     app = QApplication(sys.argv)
@@ -96,6 +93,20 @@ def main():
 
     from nodehop.ui.main_window import MainWindow
     window = MainWindow()
+    if sys.platform == "win32" and app.platformName() == "windows":
+        # Attach relaunch command, display name, icon (.ico) and explicit AppUserModelID
+        # to the native HWND before showing, so pinning NodeHop to the Windows taskbar
+        # keeps the NodeHop icon and launches NodeHop instead of bare pythonw.exe.
+        from nodehop.utils import win_taskbar
+        hwnd = int(window.winId())
+        ico_path = win_taskbar.ensure_ico_file(BASE_DIR)
+        relaunch_cmd = win_taskbar.resolve_relaunch_command(os.path.abspath(__file__))
+        if win_taskbar.apply_window_taskbar_properties(
+            hwnd,
+            relaunch_command=relaunch_cmd,
+            icon_path=ico_path,
+        ):
+            window._win_taskbar_hwnd = hwnd
     window.show()
 
     # If the window ever freezes, log where the GUI thread was stuck (see nodehop.log)

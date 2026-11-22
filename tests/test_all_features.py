@@ -1616,6 +1616,76 @@ class TestBugFixRegressions(unittest.TestCase):
                         time.sleep(0.05)
                     self.assertFalse(ch._pty.isalive())
 
+    def test_windows_taskbar_pinning_and_ico(self):
+        """Verifies multi-resolution nodehop.ico generation and Windows taskbar relaunch helpers."""
+        import struct
+        from nodehop.utils import win_taskbar
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        ico_path = win_taskbar.ensure_ico_file(repo_root)
+        self.assertIsNotNone(ico_path)
+        self.assertTrue(os.path.isfile(ico_path))
+
+        # Verify ICO header and multi-resolution entries
+        with open(ico_path, "rb") as f:
+            data = f.read()
+        reserved, kind, count = struct.unpack_from("<HHH", data, 0)
+        self.assertEqual((reserved, kind), (0, 1))
+        self.assertEqual(count, len(win_taskbar.ICO_SIZES))
+
+        # Verify build_ico_from_pngs builds a fresh ICO into a temp directory
+        with tempfile.TemporaryDirectory() as td:
+            out_ico = os.path.join(td, "test.ico")
+            icons_dir = os.path.join(repo_root, "assets", "icons")
+            pngs = [os.path.join(icons_dir, f"nodehop-{s}.png") for s in win_taskbar.ICO_SIZES]
+            self.assertTrue(win_taskbar.build_ico_from_pngs(pngs, out_ico))
+            self.assertTrue(os.path.isfile(out_ico))
+            self.assertGreater(os.path.getsize(out_ico), 1000)
+
+        # Verify resolve_relaunch_command prefers sibling pythonw.exe over python.exe
+        with tempfile.TemporaryDirectory() as td:
+            py_exe = os.path.join(td, "python.exe")
+            pyw_exe = os.path.join(td, "pythonw.exe")
+            script = os.path.join(td, "main.py")
+            for p in (py_exe, pyw_exe, script):
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write("")
+            cmd = win_taskbar.resolve_relaunch_command(script, executable=py_exe, frozen=False)
+            self.assertEqual(cmd, f'"{pyw_exe}" "{script}"')
+
+            # Frozen executable omits the script argument
+            frozen_cmd = win_taskbar.resolve_relaunch_command(script, executable=py_exe, frozen=True)
+            self.assertEqual(frozen_cmd, f'"{py_exe}"')
+
+        # On real Windows, verify Win32 LoadImageW + SHGetPropertyStoreForWindow on a real HWND
+        if sys.platform == "win32":
+            import ctypes
+            u32 = ctypes.windll.user32
+            for sz in win_taskbar.ICO_SIZES:
+                hicon = u32.LoadImageW(None, ico_path, 1, sz, sz, 0x10)
+                self.assertTrue(bool(hicon), f"LoadImageW failed for {sz}x{sz}")
+                u32.DestroyIcon(hicon)
+
+            # Create a lightweight native Win32 message/top-level window to verify COM IPropertyStore
+            hwnd = u32.CreateWindowExW(0, "STATIC", "NodeHopTest", 0, 0, 0, 1, 1, None, None, None, None)
+            self.assertTrue(bool(hwnd))
+            try:
+                cmd = win_taskbar.resolve_relaunch_command(os.path.join(repo_root, "main.py"))
+                self.assertTrue(
+                    win_taskbar.apply_window_taskbar_properties(hwnd, relaunch_command=cmd, icon_path=ico_path)
+                )
+                props = win_taskbar.read_window_taskbar_properties(hwnd)
+                self.assertEqual(props["app_id"], win_taskbar.APP_USER_MODEL_ID)
+                self.assertEqual(props["display_name"], win_taskbar.APP_DISPLAY_NAME)
+                self.assertEqual(props["relaunch_command"], cmd)
+                self.assertEqual(props["icon_resource"], f"{os.path.abspath(ico_path)},0")
+
+                self.assertTrue(win_taskbar.clear_window_taskbar_properties(hwnd))
+                cleared = win_taskbar.read_window_taskbar_properties(hwnd)
+                self.assertTrue(all(v is None for v in cleared.values()))
+            finally:
+                u32.DestroyWindow(hwnd)
+
     def test_macos_compatibility_helpers(self):
         """Verifies macOS-specific paths (mocked): Terminal.app SSH launcher, Finder AppleScript, lsof cwd, notifications."""
         from nodehop.utils import formatters

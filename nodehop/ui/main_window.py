@@ -635,9 +635,11 @@ class MainWindow(QMainWindow):
         dpr = self.devicePixelRatioF() if self.isVisible() else 2.0
         self.brand_logo.setPixmap(brand.logo_pixmap(BRAND_LOGO_SIZE, "small", pal, dpr))
         self.brand_name.setText(brand.wordmark_html(pal))
+        icon = brand.app_icon(pal)
+        self.setWindowIcon(icon)
         app = QApplication.instance()
         if app is not None:
-            app.setWindowIcon(brand.app_icon(pal))  # title bar / taskbar follow the accent too
+            app.setWindowIcon(icon)  # title bar / taskbar follow the accent too
 
     def _on_theme_changed(self, pal):
         self._update_brand(pal)
@@ -1417,4 +1419,9 @@ class MainWindow(QMainWindow):
         for t in threads:
             t.wait(500)
         wait_for_all(1500)
+        hwnd = getattr(self, "_win_taskbar_hwnd", None)
+        if hwnd:
+            from nodehop.utils import win_taskbar
+            win_taskbar.clear_window_taskbar_properties(hwnd)
+            self._win_taskbar_hwnd = None
         super().closeEvent(event)

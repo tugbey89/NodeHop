@@ -29,4 +29,5 @@ platforms\windows\start_test_server.bat
 - **File Explorer Integration:** Opening files/folders uses Windows Shell (`os.startfile` / `explorer.exe /select`), `Ctrl+L` detects open Windows File Explorer windows/tabs, and the local path bar includes a drive switcher (`C:\`, `D:\`, …).
 - **FileZilla Import:** Automatically checks `%APPDATA%\FileZilla\sitemanager.xml`.
 - **Notifications:** SLURM job-finished notifications use native Windows toast notifications via `QSystemTrayIcon`.
+- **Taskbar Pinning:** NodeHop registers its own Windows AppUserModelID, relaunch command, and multi-resolution icon (`assets\icons\nodehop.ico`) on the main window so right-clicking the taskbar button and choosing **Pin to taskbar** pins NodeHop with its own icon (not Python's) and launches without a console window.
 - **Direct Server-to-Server Copy:** Uses SSH agent forwarding via the Windows OpenSSH Authentication Agent service or Pageant.
