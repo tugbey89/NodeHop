@@ -147,6 +147,11 @@ class MainWindow(QMainWindow):
         # Saved sites marked "Open at startup" connect by themselves, each in its own tab
         QTimer.singleShot(250, self._open_startup_sites)
         self._set_status("idle", "Not connected")
+        # Quietly look for a newer NodeHop on GitHub once the window has settled
+        self._update_busy = False
+        self._restart_after_close = False
+        if self.cfg.settings.get("check_updates_on_startup", True):
+            QTimer.singleShot(8000, lambda: self.check_for_updates(silent=True))
 
     def _prepare_gl_surface(self):
         """Open the window with an OpenGL surface from the start. The SSH Terminal's xterm.js
@@ -442,6 +447,16 @@ class MainWindow(QMainWindow):
         act_guide = QAction("Cluster && jump host guide", self)
         act_guide.triggered.connect(self._show_guide)
         help_menu.addAction(act_guide)
+        help_menu.addSeparator()
+        self.act_check_updates = QAction("Check for updates…", self)
+        self.act_check_updates.setToolTip("Download the latest NodeHop from GitHub and restart")
+        self.act_check_updates.triggered.connect(lambda: self.check_for_updates(silent=False))
+        help_menu.addAction(self.act_check_updates)
+        self.act_auto_update_check = QAction("Check for updates at startup", self, checkable=True)
+        self.act_auto_update_check.setChecked(bool(self.cfg.settings.get("check_updates_on_startup", True)))
+        self.act_auto_update_check.toggled.connect(self._toggle_auto_update_check)
+        help_menu.addAction(self.act_auto_update_check)
+        help_menu.addSeparator()
         act_about = QAction("About NodeHop", self)
         act_about.triggered.connect(self._show_about)
         help_menu.addAction(act_about)
@@ -1358,6 +1373,109 @@ class MainWindow(QMainWindow):
             "</ul>"
         )
 
+    # ================================================================== self-update
+    def _toggle_auto_update_check(self, checked: bool):
+        self.cfg.settings["check_updates_on_startup"] = bool(checked)
+        self.cfg.save_settings()
+
+    def check_for_updates(self, silent: bool = False):
+        """Looks on GitHub for new commits. ``silent``: startup check, only speaks up
+        (as a toast) when an update can actually be installed."""
+        if self._update_busy:
+            return
+        from nodehop import updater
+        self._update_busy = True
+        self.act_check_updates.setEnabled(False)
+        if not silent:
+            self.statusBar().showMessage("Checking GitHub for updates…")
+
+        def done(st):
+            self._update_busy = False
+            self.act_check_updates.setEnabled(True)
+            if not silent:
+                self.statusBar().clearMessage()
+            self._on_update_status(st, silent)
+
+        def failed(msg):
+            done(updater.UpdateStatus(updater.ERROR, f"Could not check for updates:\n{msg}"))
+
+        run_async(updater.check, on_result=done, on_error=failed, owner=self)
+
+    def _on_update_status(self, st, silent: bool):
+        from nodehop import updater
+        if st.state == updater.AVAILABLE and not st.dirty_files:
+            if silent:
+                self.toasts.show("Update available", st.message, "info",
+                                 action_text="Update…", action=lambda: self._confirm_update(st),
+                                 timeout_ms=20000)
+            else:
+                self._confirm_update(st)
+            return
+        if silent:
+            return  # never nag at startup about errors, missing git, local edits, …
+        if st.state == updater.UP_TO_DATE:
+            QMessageBox.information(self, "Check for updates", st.message)
+        elif st.state == updater.AVAILABLE:  # but local edits block it
+            files = "\n".join(f"  {f}" for f in st.dirty_files[:10])
+            QMessageBox.warning(
+                self, "Check for updates",
+                f"{st.message}\n\nThese files were changed in this copy, so NodeHop will not "
+                f"update itself (your changes would be at risk):\n{files}\n\n"
+                "Commit or undo those changes, then try again.")
+        else:
+            QMessageBox.warning(self, "Check for updates", st.message)
+
+    def _confirm_update(self, st):
+        active = sum(x.worker.active_count() for x in self.sessions)
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Update NodeHop")
+        text = f"{st.message}\n\nDownload the update and restart NodeHop now?"
+        if active:
+            text += f"\n\n{active} transfer(s) are still running or queued and will be cancelled."
+        box.setText(text)
+        if st.commits:
+            box.setDetailedText("What's new:\n\n" + "\n".join(st.commits))
+        btn_go = box.addButton("Update and restart", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Not now", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(btn_go)
+        box.exec()
+        if box.clickedButton() is btn_go:
+            self._apply_update()
+
+    def _apply_update(self):
+        if self._update_busy:
+            return
+        from nodehop import updater
+        self._update_busy = True
+        self.act_check_updates.setEnabled(False)
+        self.statusBar().showMessage("Downloading update from GitHub…")
+
+        def done(res):
+            self._update_busy = False
+            self.act_check_updates.setEnabled(True)
+            self.statusBar().clearMessage()
+            msg = "NodeHop was updated. It will now restart."
+            if res.requirements_changed:
+                msg += ("\n\nThe update also changed requirements.txt. If NodeHop does not start, run:\n"
+                        "  pip install -r requirements.txt")
+            QMessageBox.information(self, "Update NodeHop", msg)
+            self._restart_after_close = True
+            # Transfers were already confirmed in the update dialog: don't ask a second time
+            self._skip_quit_confirm = True
+            if not self.close():
+                self._restart_after_close = False
+                self._skip_quit_confirm = False
+
+        def failed(msg):
+            self._update_busy = False
+            self.act_check_updates.setEnabled(True)
+            self.statusBar().clearMessage()
+            QMessageBox.warning(self, "Update NodeHop", f"The update could not be installed. "
+                                f"Nothing was changed.\n\n{msg}")
+
+        run_async(updater.apply, on_result=done, on_error=failed, owner=self)
+
     # ================================================================== window state
     def _restore_window_state(self):
         try:
@@ -1397,7 +1515,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         active = sum(x.worker.active_count() for x in self.sessions)
-        if active:
+        if active and not getattr(self, "_skip_quit_confirm", False):
             reply = QMessageBox.question(
                 self, "Quit NodeHop",
                 f"{active} transfer(s) are still running or queued.\nQuit anyway and cancel them?",
@@ -1425,3 +1543,12 @@ class MainWindow(QMainWindow):
             win_taskbar.clear_window_taskbar_properties(hwnd)
             self._win_taskbar_hwnd = None
         super().closeEvent(event)
+        if getattr(self, "_restart_after_close", False):
+            self._restart_after_close = False
+            try:
+                from nodehop import updater
+                updater.spawn_relaunch()
+            except OSError as e:
+                QMessageBox.warning(None, "Update NodeHop",
+                                    f"NodeHop was updated but could not restart itself:\n{e}\n\n"
+                                    "Please start it again by hand.")
