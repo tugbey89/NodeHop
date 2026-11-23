@@ -56,6 +56,7 @@ _PATHS: Dict[str, str] = {
     "info": '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5h.01"/>',
     "pause": '<rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/>',
     "import": '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M5 21h14"/>',
+    "export": '<path d="M12 15V3M7 8l5-5 5 5"/><path d="M5 21h14"/>',
 }
 
 _cache: Dict[Tuple[str, str, str, int, float], QIcon] = {}

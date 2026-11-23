@@ -354,6 +354,19 @@ class SiteManagerDialog(QDialog):
         self.btn_import_fz.clicked.connect(self._import_from_filezilla)
         left_layout.addWidget(self.btn_import_fz)
 
+        io_row = QHBoxLayout()
+        self.btn_export = QPushButton("Export…")
+        self.btn_export.setIcon(icons.icon("export"))
+        self.btn_export.setToolTip("Save your sites and groups to a file, e.g. to move them to another computer")
+        self.btn_export.clicked.connect(self._export_sites)
+        self.btn_import_file = QPushButton("Import…")
+        self.btn_import_file.setIcon(icons.icon("import"))
+        self.btn_import_file.setToolTip("Add sites from a file exported by NodeHop")
+        self.btn_import_file.clicked.connect(self._import_sites_file)
+        io_row.addWidget(self.btn_export)
+        io_row.addWidget(self.btn_import_file)
+        left_layout.addLayout(io_row)
+
         self.btn_restore = QPushButton("Restore from backup…")
         self.btn_restore.setIcon(icons.icon("retry"))
         self.btn_restore.setToolTip("Sites and groups are backed up automatically on every change")
@@ -1189,6 +1202,101 @@ class SiteManagerDialog(QDialog):
         self._update_folder_combobox()
         self._load_sites_list()
         QMessageBox.information(self, "Restored", f"Sites and groups restored from {b['saved_at']}.")
+
+    def _export_sites(self):
+        from nodehop.config import export_sites
+        import time as _time
+        if self.selected_site is not None:
+            self._save_current_site()  # include edits not saved yet
+        sites = self.cfg.sites
+        if not sites:
+            QMessageBox.information(self, "Nothing to export", "There are no saved sites yet.")
+            return
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Export sites")
+        lay = QVBoxLayout(dlg)
+        groups = self._ensure_groups()
+        lay.addWidget(QLabel(f"Export {len(sites)} site(s) and {len(groups)} group(s) to a file."))
+        chk = QCheckBox("Include passwords and key passphrases")
+        lay.addWidget(chk)
+        warn = QLabel("The file stores them as plain text. Anyone who gets the file can log in "
+                      "to these servers, so keep it private and delete it once imported.")
+        warn.setWordWrap(True)
+        warn.setStyleSheet(f"color: {theme.current()['danger']};")
+        warn.setVisible(False)
+        chk.toggled.connect(warn.setVisible)
+        lay.addWidget(warn)
+        note = QLabel("SSH key files are not copied, only their paths.")
+        note.setWordWrap(True)
+        lay.addWidget(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        buttons.addButton("Export…", QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        lay.addWidget(buttons)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        default = str(Path.home() / f"nodehop-sites-{_time.strftime('%Y%m%d')}.json")
+        path, _ = QFileDialog.getSaveFileName(self, "Export sites", default, "NodeHop sites (*.json);;All files (*)")
+        if not path:
+            return
+        if not os.path.splitext(path)[1]:
+            path += ".json"
+        try:
+            n = export_sites(path, sites, groups, include_secrets=chk.isChecked())
+        except Exception as e:
+            QMessageBox.critical(self, "Export failed", str(e))
+            return
+        self.lbl_status.setText(f"Exported {n} site(s) to {path}")
+        QMessageBox.information(self, "Export finished", f"{n} site(s) exported to:\n{path}")
+
+    def _import_sites_file(self):
+        from nodehop.config import read_sites_file
+        path, _ = QFileDialog.getOpenFileName(self, "Import sites", str(Path.home()),
+                                              "NodeHop sites (*.json);;All files (*)")
+        if not path:
+            return
+        try:
+            data = read_sites_file(path)
+        except Exception as e:
+            QMessageBox.critical(self, "Import failed", f"Could not read {os.path.basename(path)}:\n{e}")
+            return
+        sites, groups = data["sites"], data["site_groups"]
+        if not sites and not groups:
+            QMessageBox.information(self, "Nothing to import", "The file contains no sites.")
+            return
+        if QMessageBox.question(
+                self, "Import sites",
+                f"Import {len(sites)} site(s) and {len(groups)} group(s) from {os.path.basename(path)}?\n\n"
+                "Sites you already have (same host, port and username) are updated; the rest are added. "
+                "Your saved passwords are kept when the file has none. Your current sites are backed "
+                "up first, so this can be undone with “Restore from backup…”.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        if self.selected_site is not None:
+            self._save_current_site()
+        try:
+            c = self.cfg.import_sites(sites, groups)
+        except Exception as e:
+            QMessageBox.critical(self, "Import failed", str(e))
+            return
+        self._ensure_groups()
+        self._update_folder_combobox()
+        self._load_sites_list()
+        missing_keys = sorted({
+            p for s in sites for p in (s.get("key_path"), s.get("jump_key_path"))
+            if p and not os.path.exists(os.path.expanduser(p))
+        })
+        msg = (f"{c['added']} new site(s), {c['updated']} updated, "
+               f"{c['unchanged']} already up to date.")
+        if missing_keys:
+            msg += ("\n\nThese SSH key files are not on this computer; copy them over or pick "
+                    "other keys in the sites:\n" + "\n".join(missing_keys[:8]))
+            if len(missing_keys) > 8:
+                msg += f"\n… and {len(missing_keys) - 8} more"
+        QMessageBox.information(self, "Import finished", msg)
 
     def _import_from_filezilla(self):
         from nodehop.config import parse_filezilla_sites

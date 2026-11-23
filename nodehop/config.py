@@ -222,6 +222,67 @@ def _newest_backup() -> Optional[Dict[str, Any]]:
     return None
 
 
+# ------------------------------------------------------------- export / import
+EXPORT_FORMAT = "nodehop-sites"
+EXPORT_VERSION = 1
+SECRET_FIELDS = ("password", "jump_password")  # passwords, or key passphrases for key sites
+
+
+def export_sites(path: str, sites: List[Dict[str, Any]], groups: List[str],
+                 include_secrets: bool = False) -> int:
+    """Writes sites + groups to a file another NodeHop can import. Passwords and key
+    passphrases are left out unless asked for. Returns the number of sites written."""
+    out = []
+    for s in sites:
+        if not isinstance(s, dict):
+            continue
+        s = dict(s)
+        if not include_secrets:
+            for k in SECRET_FIELDS:
+                s.pop(k, None)
+        out.append(s)
+    data = {
+        "format": EXPORT_FORMAT,
+        "version": EXPORT_VERSION,
+        "exported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "includes_passwords": bool(include_secrets),
+        "site_groups": [g for g in groups if isinstance(g, str) and g],
+        "sites": out,
+    }
+    # 0600 either way: even without passwords it lists hosts and usernames
+    _atomic_write_json(Path(path), data, private=True)
+    return len(out)
+
+
+def read_sites_file(path: str) -> Dict[str, Any]:
+    """Reads a NodeHop export. Also accepts a sites.json (a bare list) or an automatic
+    backup, so those can be brought over too. Returns {"sites": [...], "site_groups": [...]}."""
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if isinstance(data, list):
+        sites, groups = data, []
+    elif isinstance(data, dict) and isinstance(data.get("sites"), list):
+        if data.get("format") not in (None, EXPORT_FORMAT):
+            raise ValueError("This is not a NodeHop sites file.")
+        sites, groups = data["sites"], data.get("site_groups") or []
+    else:
+        raise ValueError("This is not a NodeHop sites file.")
+    sites = [s for s in sites if isinstance(s, dict) and (s.get("host") or s.get("name"))]
+    for s in sites:
+        if not isinstance(s.get("folder", ""), str):
+            s["folder"] = ""
+    groups = [g for g in groups if isinstance(g, str) and g.strip()]
+    return {"sites": sites, "site_groups": groups}
+
+
+def _site_match_key(s: Dict[str, Any]):
+    try:
+        port = int(s.get("port") or 22)
+    except (TypeError, ValueError):
+        port = 22
+    return ((s.get("host") or "").strip().lower(), port, (s.get("username") or "").strip())
+
+
 class ConfigManager:
     """Manages application settings, site bookmarks, and recent connections."""
     _shared: Optional["ConfigManager"] = None
@@ -380,6 +441,70 @@ class ConfigManager:
         except Exception as e:
             print(f"Error saving settings: {e}")
         self.save_sites([s for s in sites if isinstance(s, dict)])
+
+    def import_sites(self, sites: List[Dict[str, Any]], groups: List[str]) -> Dict[str, int]:
+        """Merges imported sites into the saved ones. A site with the same id, or else the
+        same host, port and username, is updated; others are added. What belongs to this
+        machine is kept: saved passwords the file leaves out, the local start folder and
+        the open-at-startup choice. Returns counts of added / updated / unchanged sites."""
+        import uuid
+        self.backup_sites()  # the state before the import can be restored
+        current = self.sites
+        by_id = {s.get("id"): s for s in current if s.get("id")}
+        by_key = {}
+        for s in current:
+            by_key.setdefault(_site_match_key(s), s)
+        counts = {"added": 0, "updated": 0, "unchanged": 0}
+        for imp in sites:
+            imp = dict(imp)
+            existing = by_id.get(imp.get("id")) if imp.get("id") else None
+            if existing is None:
+                existing = by_key.get(_site_match_key(imp))
+            if existing is not None:
+                merged = dict(existing)
+                merged.update(imp)
+                merged["id"] = existing.get("id") or imp.get("id")
+                for k in SECRET_FIELDS:
+                    if not imp.get(k) and existing.get(k):
+                        merged[k] = existing[k]
+                for k in ("local_dir", "open_at_startup"):
+                    if k in existing:
+                        merged[k] = existing[k]
+                    else:
+                        merged.pop(k, None)
+                if merged == existing:
+                    counts["unchanged"] += 1
+                    continue
+                current[current.index(existing)] = merged
+                if merged.get("id"):
+                    by_id[merged["id"]] = merged
+                by_key[_site_match_key(merged)] = merged
+                counts["updated"] += 1
+            else:
+                if not imp.get("id") or imp["id"] in by_id:
+                    imp["id"] = str(uuid.uuid4())
+                imp["open_at_startup"] = False  # opening sessions at startup is this machine's choice
+                local = imp.get("local_dir") or ""
+                if local and not os.path.isdir(local):
+                    imp["local_dir"] = ""  # a folder from the other machine
+                current.append(imp)
+                by_id[imp["id"]] = imp
+                by_key.setdefault(_site_match_key(imp), imp)
+                counts["added"] += 1
+
+        known = self.settings.get("site_groups")
+        known = list(known) if isinstance(known, list) else []
+        wanted = list(groups) + [(s.get("folder") or "").strip() for s in sites]
+        for g in wanted:
+            if g and g not in known:
+                known.append(g)
+        self.settings["site_groups"] = known
+        try:
+            _atomic_write_json(CONFIG_FILE, self.settings)
+        except Exception as e:
+            print(f"Error saving settings: {e}")
+        self.save_sites(current)
+        return counts
 
     def get_site_by_id(self, site_id: str) -> Optional[Dict[str, Any]]:
         for site in self.sites:
