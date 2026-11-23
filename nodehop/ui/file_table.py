@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import QMimeDatabase
 
 from nodehop.ui import icons, theme
+from nodehop.ui.async_utils import call_later
 from nodehop.ui.path_bar import PathBar
 from nodehop.utils.formatters import format_size, format_time
 
@@ -1031,7 +1032,7 @@ class BrowserPane(QFrame):
         reveal, self._reveal_name = self._reveal_name, None
         if reveal and self.reveal_entry(reveal):
             # Row heights are laid out lazily; scroll again once the view has settled
-            QTimer.singleShot(0, self, lambda name=reveal: self.reveal_entry(name))
+            call_later(self, 0, lambda name=reveal: self.reveal_entry(name))
         elif same_folder:
             # A refresh of the same folder keeps the scroll position instead of jumping to the top
             self.table.verticalScrollBar().setValue(old_scroll)

@@ -17,7 +17,7 @@ from PyQt6.QtGui import QColor, QDropEvent, QTextLayout, QTextOption
 
 from nodehop.sftp_engine import SftpConnection
 from nodehop.ui import icons, theme
-from nodehop.ui.async_utils import run_async
+from nodehop.ui.async_utils import call_later, run_async
 from nodehop.ui.widgets import PortEdit
 
 
@@ -190,7 +190,7 @@ class SiteTreeWidget(QTreeWidget):
         moved = self._moved_id or ""
         self._moved_id = None
         if moved:
-            QTimer.singleShot(0, self, lambda: self.drag_finished.emit(moved))
+            call_later(self, 0, lambda: self.drag_finished.emit(moved))
 
     def execute_move(self, dragged_item: QTreeWidgetItem, target_item: Optional[QTreeWidgetItem], indicator):
         if not dragged_item or target_item == dragged_item:

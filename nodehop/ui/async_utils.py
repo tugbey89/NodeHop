@@ -15,7 +15,7 @@ import time
 import traceback
 from typing import Any, Callable, Optional
 
-from PyQt6.QtCore import QCoreApplication, QObject, Qt, pyqtSignal
+from PyQt6.QtCore import QCoreApplication, QObject, Qt, QTimer, pyqtSignal
 
 try:
     from PyQt6 import sip
@@ -106,6 +106,15 @@ def _alive(obj: Optional[QObject]) -> bool:
         return not sip.isdeleted(obj)
     except Exception:
         return False
+
+
+def call_later(owner: QObject, msec: int, fn: Callable[[], Any]) -> None:
+    """Runs ``fn`` on the GUI thread after ``msec`` ms, unless ``owner`` was deleted by then.
+    PyQt6 has no QTimer.singleShot(msec, context, slot) overload, so use this instead."""
+    def _fire():
+        if _alive(owner):
+            fn()
+    QTimer.singleShot(msec, _fire)
 
 
 def run_async(fn: Callable, *args,

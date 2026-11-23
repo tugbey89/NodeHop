@@ -14,7 +14,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, QSize, QTimer
 from PyQt6.QtGui import QPixmap, QImage, QKeySequence, QShortcut
 
-from nodehop.ui.async_utils import run_async
+from nodehop.ui.async_utils import call_later, run_async
 from nodehop.utils.formatters import format_size
 
 MAX_PREVIEW_BYTES = 64 * 1024 * 1024  # images larger than this are not previewed
@@ -175,7 +175,7 @@ class ImagePreviewDialog(QDialog):
         super().showEvent(event)
         if getattr(self, "_needs_fit_on_show", False):
             self._needs_fit_on_show = False
-            QTimer.singleShot(0, self, self._fit_to_window)
+            call_later(self, 0, self._fit_to_window)
 
     def _fit_to_window(self):
         if self.original_pixmap.isNull():
