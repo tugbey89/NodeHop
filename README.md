@@ -1,62 +1,92 @@
-# 🌐 NodeHop - HPC & Multi-Hop SFTP File Transfer Client
+# NodeHop — HPC & Multi-Hop SFTP Client
 
 <div align="center">
-  <img src="assets/logo.svg" alt="NodeHop logo" width="200" />
-  <p><strong>Seamless multi-hop file transfer across networks, firewalls, and HPC clusters.</strong></p>
+  <img src="assets/logo.svg" alt="NodeHop logo" width="180" />
+  <p><strong>Fast, modern dual-pane SFTP client &amp; HPC workspace with ProxyJump, server-to-server copy, embedded SSH terminal, and live SLURM monitoring.</strong></p>
 </div>
 
 ---
 
-**NodeHop** is a modern, dual-pane SFTP client engineered specifically for researchers, engineers, and scientists working with HPC clusters (TRUBA, UHeM, university computing labs, cloud servers). It features built-in **SSH Jump Host (ProxyJump / Node-Hop)** support, in-place file editing without downloading, and one-click active terminal synchronization.
+**NodeHop** is a cross-platform desktop SFTP client built specifically for researchers, engineers, and computational scientists working with HPC clusters (TRUBA, UHeM, university computing labs, and cloud servers). It combines **multi-hop SSH Jump Host (ProxyJump)** tunneling, **server-to-server transfers**, **in-place code editing**, an **embedded SSH/local terminal**, **live SLURM job monitoring**, and a **guided interactive onboarding tour** in one clean interface.
 
 ---
 
 ## ✨ Features
 
-* **Multi-Hop / SSH Jump Host (ProxyJump / Bastion):**
-  - Connect directly to internal lab and university clusters through an intermediate bastion or lab PC in a single click.
-  - Files do not touch the intermediate computer's disk; transfers stream purely in-memory between your local machine and the destination cluster.
-* **Dual-Pane Browser (FileZilla Style):**
-  - Local computer on the left, remote cluster on the right.
-  - Multi-selection, drag-and-drop, path bar, and keyboard shortcuts.
-* **Direct In-Place File Editing with Syntax Highlighting (Remote & Local):**
-  - Right-click any file and select **Edit (F4)** or press **Space** to view and edit files without manual downloading.
-  - Multi-language syntax highlighting for Python, Bash/Shell/SLURM, C/C++, Fortran, JSON, YAML, and Markdown.
-  - Line numbers, search and replace (`Ctrl+F`), dirty-state tracking, and direct Ctrl+S remote/local saving.
-* **Live Streaming Output / Logs (`tail -f`):**
-  - Right-click any remote log or output file (`.log`, `.out`, `.err`) to open a live streaming tail viewer with auto-scroll and pause/resume.
-* **Quick Look / Space Preview:**
-  - Press **Space** on any file: instant preview for images (PNG, JPG, SVG, BMP) with zoom/fit, or tabular data (CSV, TSV) with interactive sorting and search.
-* **Embedded Interactive SSH Terminal:**
-  - Dedicated interactive shell session tab right inside NodeHop's bottom panel.
-* **SLURM Job Monitor Tab:**
-  - Real-time tracking of your active jobs (`squeue -u $USER`), execution time, nodes, job details, cancellation (`scancel`), and desktop notification on job completion.
+### Connections & Multi-Server Workspace
+* **Multi-Hop / SSH Jump Host (ProxyJump & Bastion):**
+  - Reach internal lab and university clusters through a bastion or lab PC in a single click.
+  - Transfers stream purely in memory — files never touch the intermediate computer's disk.
+* **Multi-Server Connection Tabs (`Ctrl+Shift+T` / `Ctrl+W`):**
+  - Open multiple clusters side by side, each in its own independent tab with separate local/remote panes, transfer queue, activity log, SSH terminal, SLURM monitor, and automatic reconnect watchdog.
+* **Server-to-Server Copy (Mount a Second Computer on the Left):**
+  - Click the **Plug** icon on the left pane to replace your local computer with a second remote server.
+  - Copies files **directly server-to-server** using SSH agent forwarding when possible, or relays cleanly in memory otherwise.
+* **Site Manager (`Ctrl+S`):**
+  - Organize clusters into folder groups, configure per-site local and remote start directories, test connections before saving, and mark favorite clusters to auto-connect at startup (**File → Startup connections…**).
+  - **Export & Import** site lists across machines, restore from automatic timestamped backups, and **auto-import** existing profiles from FileZilla (`sitemanager.xml`).
+
+### File Browsing, Editing & Inspection
+* **Dual-Pane Browser with Breadcrumbs & Auto-Refresh:**
+  - Drag & drop files and folders between panes, onto parent breadcrumb segments, or directly from your desktop file manager — or copy/paste across panes with `Ctrl+C` / `Ctrl+V`.
+  - Pinned **`..`** parent row stays accessible at the top even in directories with thousands of files, and both panes auto-refresh as files arrive or change.
+* **Per-Server Bookmarks (`Ctrl+B`) & Instant Row Filter (`Ctrl+F`):**
+  - Save frequently used folders with one click; remote bookmarks are stored separately per server, and `Ctrl+B` works from anywhere in the window (except inside the terminal).
+  - Filter large directories live as you type (`Ctrl+F`, press `Esc` to clear).
+* **In-Place File Editor (`F4` / `Ctrl+E`):**
+  - Edit local or remote files without manual downloading and re-uploading.
+  - Syntax highlighting for Python, Bash/Shell/SLURM, C/C++, Fortran, JSON, YAML, and Markdown, plus line numbers, search & replace (`Ctrl+F`), and direct `Ctrl+S` save.
+* **Quick Look Preview (`Space`) & Live Logs (`tail -f`):**
+  - Press **`Space`** for instant preview of images (PNG, JPG, SVG, BMP with zoom/fit) and tabular files (CSV, TSV with numeric sorting and search).
+  - Right-click any remote `.log`, `.out`, or `.err` file to stream live output with auto-scroll and pause/resume.
 * **Remote Archive & Extract:**
-  - Compress selected remote files/folders to `.tar.gz` or `.zip` directly on the server, or extract archives in place with one click.
-* **Folder Bookmarks & Favorites (`Ctrl + B`):**
-  - Save frequently accessed local and remote paths for 1-click navigation. `Ctrl + B` works anywhere in the window except the terminal.
-* **Instant Row Filter Bar (`Ctrl + F`):**
-  - Quickly filter large file listings as you type, keeping the parent directory row pinned on top.
-* **Remote Disk Quota & Usage:**
-  - Real-time disk and quota utilization indicator on the status bar.
-* **Active Terminal & File Manager Synchronization:**
-  - Remote: **`Ctrl + G`** jumps to your open SSH terminal's working directory on the cluster (cycles if multiple are open).
-  - Local: **`Ctrl + L`** jumps to the directory open in your desktop file manager (Nautilus/Dolphin).
-* **Resumable Transfers & Adaptive Concurrency:**
-  - Large files ($\ge$ 100 MB) transfer exclusively for maximum throughput; small files batch up to 10 in parallel.
-  - Automatic offset-based resume for interrupted transfers.
-* **Automatic FileZilla Site Import:**
-  - Automatically detects and imports existing sites and credentials from FileZilla's `sitemanager.xml`.
-* **HPC & SLURM Tools Console (`Ctrl + T`):**
-  - Monitor cluster workload with built-in commands:
-    - `squeue -u $USER` (My active jobs)
-    - `sinfo` (Cluster partitions & node states)
-    - `nvidia-smi` (GPU utilization & memory)
-    - `df -h` (Disk space & quotas)
-* **Multi-Channel Background Transfer Queue:**
-  - Non-blocking asynchronous transfers with real-time speed (MB/s), progress bars, and ETA calculations.
-* **Modern Themes:**
-  - Clean Light and Dark theme modes with instant switching.
+  - Compress selected remote files/folders into `.tar.gz` or `.zip` directly on the server, or extract archives in place with one click.
+* **One-Click Terminal & File Manager Sync (`Ctrl+G` / `Ctrl+L`):**
+  - **Remote (`Ctrl+G`):** Jump straight to your open SSH terminal's current working directory on the cluster (cycles across multiple open terminals), or open a desktop SSH terminal right in the current remote folder.
+  - **Local (`Ctrl+L`):** Jump straight to the folder open in your desktop file manager (Nautilus, Dolphin, Finder, Explorer).
+
+### Transfers, Embedded Terminal & HPC / SLURM Tools
+* **Resumable Multi-Channel Transfer Queue:**
+  - Non-blocking background queue with live progress bars, throughput (MB/s), and ETA.
+  - Adaptive concurrency: large files (≥ 100 MB) transfer exclusively for peak speed; small files batch up to 10 in parallel. Interrupted transfers resume automatically from their byte offset.
+  - Server-side operations (compress, extract, delete, copy) are tracked right alongside transfers.
+* **Built-In Interactive Terminal:**
+  - Embedded terminal right inside the bottom panel supporting your remote server, a mounted left-side server, **and** a local shell on your computer — all switchable in one tab, with right-click menu and independent color schemes (**View → Terminal colors**).
+* **Live SLURM Job Monitor & Notifications:**
+  - Real-time `squeue -u $USER` tracking, `scontrol` job inspection, right-click actions to jump directly to a job's working directory or open a terminal there, and persistent finished-job history.
+  - In-window toast notifications when jobs start or finish — including **away reports** for jobs that finished while disconnected — all saved in the header **Notification History** bell.
+  - Also monitors SLURM jobs on a mounted left-side server when active.
+* **HPC Console (`Ctrl+T`) & Remote Disk Quota:**
+  - Quick cluster snapshots for `squeue -u $USER`, `sinfo`, `nvidia-smi`, and `df -h`, plus a clickable real-time disk/quota indicator in the status bar.
+
+### Personalization, Onboarding & Updates
+* **Interactive 13-Step Onboarding Tutorial (`Help → Interactive Tutorial`, `F1`):**
+  - First-run hands-on spotlight tour that highlights real UI controls, lets you try features live, and can be replayed anytime with `F1`.
+* **Light / Dark Themes & Custom Accent Colors:**
+  - Switch between Light and Dark modes anytime, choose from **10 accent colors** under **View → Accent color**, or keep **"Different every day"** so the interface and desktop/dock launcher icon automatically refresh each weekday.
+* **One-Click Self-Update (`Help → Check for updates…`):**
+  - Checks GitHub for newer releases and updates & restarts NodeHop in one click (safely skipping updates if you have uncommitted local edits).
+
+---
+
+## ⌨️ Keyboard Shortcuts
+
+| Shortcut | Action |
+| :--- | :--- |
+| `Ctrl+S` | Open Site Manager |
+| `Ctrl+Shift+T` / `Ctrl+W` | New connection tab / Close current tab |
+| `Ctrl+B` | Open Bookmarks for the active pane (per-server on remote) |
+| `Ctrl+F` | Toggle instant row filter bar |
+| `Ctrl+Shift+L` | Edit path bar directly |
+| `F4` / `Ctrl+E` | Edit selected file in place |
+| `Space` | Quick Look preview (images & CSV/TSV tables) |
+| `F2` / `Delete` | Rename / Delete selected items |
+| `Ctrl+Shift+N` / `Ctrl+Alt+N` | Create new folder / Create new file |
+| `Ctrl+G` | Remote: jump to open SSH terminal folder |
+| `Ctrl+L` | Local: jump to desktop file manager folder |
+| `Ctrl+T` | Open HPC & SLURM console |
+| `Ctrl+H` / `F5` | Toggle hidden files / Refresh both panes |
+| `F1` | Start or replay the Interactive Tutorial |
 
 ---
 
@@ -64,33 +94,40 @@
 
 ### 1. Launch NodeHop
 
-Launch from the terminal on Linux:
+**Linux:**
 ```bash
 ./platforms/linux/run.sh
 ```
-Or install the launcher once with `./platforms/linux/install_desktop.sh` and open **NodeHop** from your desktop application launcher.
+Or install a desktop launcher once with `./platforms/linux/install_desktop.sh` and launch **NodeHop** from your application menu.
 
-Launch on Windows by double-clicking `platforms\windows\run.bat` or running it from a terminal:
+**Windows:**
+Double-click `platforms\windows\run.bat` or run it from a terminal:
 ```bat
 platforms\windows\run.bat
 ```
-See [platforms/windows/README.md](platforms/windows/README.md) for Windows details (and [platforms/](platforms/README.md) for macOS).
+See [platforms/windows/README.md](platforms/windows/README.md) for Windows details (including taskbar pinning).
+
+**macOS:**
+```bash
+./platforms/macos/run.command
+```
+See [platforms/README.md](platforms/README.md) for per-OS launcher notes.
 
 ---
 
-### 2. Connecting to Clusters (UHeM, TRUBA, Lab Clusters)
+### 2. Connect to a Cluster
 
-1. Open NodeHop.
-2. Click **🗂 Sites** on the top toolbar (or press `Ctrl + S`).
-3. Select an existing or imported profile, or create a new profile with Jump Host enabled.
-4. Click **🚀 Connect**!
+1. Launch **NodeHop** (on first run, you can take the 2-minute interactive tour or press `F1` anytime).
+2. Click **Site Manager** in the header (or press `Ctrl+S`).
+3. Pick an existing/imported profile, or create a new one (enable **Jump Host** if your cluster sits behind a bastion or lab PC — see [docs/REMOTE_ACCESS_GUIDE.md](docs/REMOTE_ACCESS_GUIDE.md)).
+4. Click **Connect**.
 
 ---
 
 ### 3. Local Testing
 
-To test NodeHop without external servers:
+To try NodeHop locally without connecting to an external cluster:
 ```bash
 ./start_test_server.sh
 ```
-Then open Site Manager in NodeHop and select **"Local Test (Localhost / Test Server)"**.
+Then open **Site Manager (`Ctrl+S`)** and connect to **"Local Test (Localhost / Test Server)"**.
