@@ -27,7 +27,7 @@ PART_SUFFIX = ".nodehop-part"
 # 'push' = left computer (peer) -> server, 'pull' = server -> left computer (peer)
 RELAY_TYPES = ("push", "pull")
 # File operations shown in the transfer list next to transfers (they run in the panes, not here)
-OP_TYPES = ("compress", "extract", "delete", "copy")
+OP_TYPES = ("compress", "extract", "delete", "copy", "move")
 
 # Statuses
 QUEUED, RUNNING, COMPLETED, FAILED, CANCELLED = "Queued", "Running", "Completed", "Failed", "Cancelled"
@@ -183,7 +183,8 @@ class TransferWorker(QObject):
             task.status = FAILED if error else COMPLETED
             task.error_msg = error or ""
             self.version += 1
-        verb = {"compress": "Compressed", "extract": "Extracted", "delete": "Deleted", "copy": "Copied"}
+        verb = {"compress": "Compressed", "extract": "Extracted", "delete": "Deleted", "copy": "Copied",
+                "move": "Moved"}
         if error:
             self.log_event.emit("ERROR", f"{task.filename}: {error.strip().splitlines()[0] if error.strip() else 'failed'}")
         else:

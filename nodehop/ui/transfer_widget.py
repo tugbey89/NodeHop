@@ -18,10 +18,10 @@ from nodehop.utils.formatters import format_eta, format_size, format_speed
 COLS = ["", "File", "Size", "Progress", "Speed", "ETA", "Status"]
 COL_TYPE, COL_FILE, COL_SIZE, COL_PROGRESS, COL_SPEED, COL_ETA, COL_STATUS = range(7)
 TASK_ROLE = Qt.ItemDataRole.UserRole + 10
-# File operations (compress, extract, delete, copy on the server) listed next to transfers
-OP_ICONS = {"compress": "archive", "extract": "folder", "delete": "trash", "copy": "copy"}
+# File operations (compress, extract, delete, copy, move) listed next to transfers
+OP_ICONS = {"compress": "archive", "extract": "folder", "delete": "trash", "copy": "copy", "move": "folder"}
 OP_RUNNING = {"compress": "Compressing…", "extract": "Extracting…", "delete": "Deleting…",
-              "copy": "Copying…"}
+              "copy": "Copying…", "move": "Moving…"}
 
 
 class TransferModel(QAbstractTableModel):

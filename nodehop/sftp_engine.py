@@ -1,3 +1,4 @@
+import errno
 import os
 import sys
 import posixpath
@@ -706,6 +707,66 @@ class SftpConnection:
             if not self.is_connected or not self.sftp:
                 raise RuntimeError("Not connected to server.")
             self.sftp.rename(old_path, new_path)
+
+    def lstat(self, remote_path: str):
+        """Returns lstat attributes for ``remote_path``, or None if it does not exist."""
+        with self._lock:
+            sftp = self.sftp
+            if not self.is_connected or not sftp:
+                raise RuntimeError("Not connected to server.")
+            try:
+                return sftp.lstat(remote_path)
+            except FileNotFoundError:
+                return None
+            except IOError as e:
+                if getattr(e, "errno", None) == errno.ENOENT:
+                    return None
+                raise
+
+    def normalize_path(self, remote_path: str) -> str:
+        """Resolves ``remote_path`` to its canonical path on the server."""
+        with self._lock:
+            sftp = self.sftp
+            if not self.is_connected or not sftp:
+                raise RuntimeError("Not connected to server.")
+            return sftp.normalize(remote_path)
+
+    def move_entry(self, src: str, dst: str, overwrite: bool = False):
+        """Moves a remote file or folder from ``src`` to ``dst``.
+
+        Uses SFTP ``rename`` first (atomic and works on SFTP-only servers). Falls back to
+        ``mv`` over SSH when ``rename`` fails (e.g. across mount points / filesystems).
+        Refuses to overwrite an existing ``dst`` unless ``overwrite=True``.
+        """
+        existing = self.lstat(dst)
+        if existing is not None:
+            if not overwrite:
+                raise FileExistsError(f"'{posixpath.basename(dst)}' already exists in destination.")
+            if stat.S_ISDIR(existing.st_mode) and not stat.S_ISLNK(existing.st_mode):
+                self.remove_tree(dst)
+            else:
+                self.remove_file(dst)
+        try:
+            self.rename(src, dst)
+            return
+        except Exception as rename_err:
+            # Cross-filesystem moves (EXDEV) cannot be done via SFTP rename; try shell mv.
+            q_src, q_dst = shlex.quote(src), shlex.quote(dst)
+            if overwrite:
+                cmd = f"mv -- {q_src} {q_dst}"
+            else:
+                cmd = (f"if [ -e {q_dst} ] || [ -L {q_dst} ]; then "
+                       f"echo 'already exists' >&2; exit 1; fi; mv -- {q_src} {q_dst}")
+            try:
+                code, out, err = self.exec_command(cmd, timeout=3600)
+            except Exception:
+                raise rename_err
+            if code != 0:
+                msg = err.strip() or out.strip()
+                raise RuntimeError(msg) if msg else rename_err
+            # Verify the move actually took place (a restricted/stub shell may exit 0 without acting)
+            if self.lstat(dst) is None:
+                raise rename_err
 
     def exec_command(self, cmd: str, timeout: int = 30) -> Tuple[int, str, str]:
         """

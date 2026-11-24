@@ -5,16 +5,17 @@ Shared building blocks for the local and remote file browser panes:
 """
 import json
 import os
+import posixpath
 from typing import Any, Dict, List, Optional
 
 from PyQt6.QtCore import (
     QAbstractTableModel, QItemSelection, QItemSelectionModel, QMimeData, QModelIndex, QSize, Qt, QTimer,
     QUrl, pyqtSignal
 )
-from PyQt6.QtGui import QColor, QDrag, QFont, QIcon, QKeySequence, QShortcut
+from PyQt6.QtGui import QColor, QDrag, QFont, QIcon, QKeySequence, QPainter, QShortcut
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-    QMenu, QStackedWidget, QTableView, QToolButton,
+    QMenu, QMessageBox, QStackedWidget, QTableView, QToolButton,
     QVBoxLayout, QWidget
 )
 from PyQt6.QtCore import QMimeDatabase
@@ -140,24 +141,61 @@ class PinnedParentRow(QFrame):
             QFrame#pinnedParentRow:hover {{
                 background-color: {pal["surface_hover"]};
             }}
+            QFrame#pinnedParentRow[dropHover="true"] {{
+                background-color: {pal["accent_soft"]};
+                border: 1px solid {pal["accent"]};
+            }}
         """)
+
+    def _set_drop_hover(self, hovering: bool):
+        if bool(self.property("dropHover")) == hovering:
+            return
+        self.setProperty("dropHover", hovering)
+        self.style().unpolish(self)
+        self.style().polish(self)
+        self.update()
+
+    def _drop_action(self, md: QMimeData) -> Optional[Qt.DropAction]:
+        if not self.table.parent_entry:
+            return None
+        return self.table.drop_action_for(md, self.table.parent_entry["path"])
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             self.activated.emit()
 
     def dragEnterEvent(self, event):
-        if self.table._accepts(event.mimeData()):
-            event.setDropAction(Qt.DropAction.CopyAction)
+        action = self._drop_action(event.mimeData())
+        if action is not None:
+            self._set_drop_hover(True)
+            event.setDropAction(action)
             event.accept()
         else:
             event.ignore()
 
+    def dragMoveEvent(self, event):
+        action = self._drop_action(event.mimeData())
+        if action is not None:
+            self._set_drop_hover(True)
+            event.setDropAction(action)
+            event.accept()
+        else:
+            self._set_drop_hover(False)
+            event.ignore()
+
+    def dragLeaveEvent(self, event):
+        self._set_drop_hover(False)
+        event.accept()
+
     def dropEvent(self, event):
-        if self.table.parent_entry and self.table._accepts(event.mimeData()):
-            event.setDropAction(Qt.DropAction.CopyAction)
+        self._set_drop_hover(False)
+        action = self._drop_action(event.mimeData())
+        if self.table.parent_entry and action is not None:
+            event.setDropAction(action)
             event.accept()
             self.files_dropped.emit(event.mimeData(), self.table.parent_entry["path"])
+        else:
+            event.ignore()
 
 
 PINNED_ROW_H = 30
@@ -245,16 +283,24 @@ class FileTable(QTableView):
     files_dropped = pyqtSignal(object, str)  # QMimeData, target dir ('' = current dir)
     itemSelectionChanged = pyqtSignal()
 
-    def __init__(self, columns: List[str], accept_formats: List[str], own_format: str, parent=None):
+    def __init__(self, columns: List[str], accept_formats: List[str], own_format: str, parent=None,
+                 posix: bool = False):
         super().__init__(parent)
         self.accept_formats = accept_formats
         self.own_format = own_format
+        self.posix = posix
         self.entries: List[Dict[str, Any]] = []
         self.parent_entry: Optional[Dict[str, Any]] = None
         self._sort_col = 0
         self._sort_desc = False
         self.drag_payload_fn = None  # callable(entries) -> QMimeData
+        self.own_origin_fn = None  # optional callable() -> str (guards cross-window remote drags)
         self._hidden_rows: set = set()
+        self._drop_target_row: int = -1
+        self._drag_scroll_dir: int = 0
+        self._drag_scroll_timer = QTimer(self)
+        self._drag_scroll_timer.setInterval(50)
+        self._drag_scroll_timer.timeout.connect(self._on_drag_scroll_tick)
 
         self._model = FileTableModel(columns, self)
         self.setModel(self._model)
@@ -411,6 +457,7 @@ class FileTable(QTableView):
         rows = self._sorted_entries()
         self.hold_auto_resize()
         try:
+            self._set_drop_target_row(-1)
             self._clear_hidden_rows()
             self._model.set_rows(rows)
             if selected_names or current_name is not None:
@@ -549,6 +596,58 @@ class FileTable(QTableView):
         super().keyPressEvent(event)
 
     # ----------------------------------------------------------- drag & drop
+    def _set_drop_target_row(self, row: int):
+        if self._drop_target_row != row:
+            self._drop_target_row = row
+            self.viewport().update()
+
+    def _stop_drag_scroll(self):
+        self._drag_scroll_dir = 0
+        if self._drag_scroll_timer.isActive():
+            self._drag_scroll_timer.stop()
+
+    def _update_drag_scroll(self, y: float):
+        vh = self.viewport().height()
+        margin = 28
+        if 0 <= y < margin:
+            self._drag_scroll_dir = -1
+        elif vh - margin < y <= vh:
+            self._drag_scroll_dir = 1
+        else:
+            self._stop_drag_scroll()
+            return
+        if not self._drag_scroll_timer.isActive():
+            self._drag_scroll_timer.start()
+
+    def _on_drag_scroll_tick(self):
+        if not self._drag_scroll_dir:
+            self._stop_drag_scroll()
+            return
+        bar = self.verticalScrollBar()
+        bar.setValue(bar.value() + self._drag_scroll_dir * 24)
+
+    def hideEvent(self, event):
+        self._stop_drag_scroll()
+        self._set_drop_target_row(-1)
+        super().hideEvent(event)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        row = self._drop_target_row
+        if 0 <= row < self.rowCount() and not self.isRowHidden(row):
+            y = self.rowViewportPosition(row)
+            h = self.rowHeight(row)
+            w = self.viewport().width()
+            if h > 0 and y + h > 0 and y < self.viewport().height():
+                painter = QPainter(self.viewport())
+                pal = theme.current()
+                fill = QColor(pal["accent"])
+                fill.setAlpha(38)
+                painter.fillRect(1, y, w - 2, h, fill)
+                painter.setPen(QColor(pal["accent"]))
+                painter.drawRect(1, y, w - 3, h - 1)
+                painter.end()
+
     def startDrag(self, supported_actions):
         entries = self.selected_entries()
         if not entries or not self.drag_payload_fn:
@@ -560,38 +659,130 @@ class FileTable(QTableView):
             if idx.isValid() else None
         if isinstance(icon, QIcon) and not icon.isNull():
             drag.setPixmap(icon.pixmap(24, 24))
-        drag.exec(Qt.DropAction.CopyAction)
+        drag.exec(Qt.DropAction.CopyAction | Qt.DropAction.MoveAction, Qt.DropAction.CopyAction)
 
-    def _accepts(self, md: QMimeData) -> bool:
+    def _accepts_foreign(self, md: QMimeData) -> bool:
         if md.hasFormat(self.own_format):
-            return False  # dropped onto itself
+            return False
         return any(md.hasFormat(f) for f in self.accept_formats)
 
+    def _accepts(self, md: QMimeData) -> bool:
+        return self._accepts_foreign(md)
+
+    def _own_drag_paths(self, md: QMimeData) -> List[str]:
+        if self.own_format == MIME_LOCAL:
+            return urls_to_paths(md)
+        return [e["path"] for e in decode_entries(md.data(self.own_format)) if e.get("path")]
+
+    def _is_own_drag(self, md: QMimeData) -> bool:
+        if not md.hasFormat(self.own_format):
+            return False
+        if self.own_origin_fn is not None and md.hasFormat(MIME_REMOTE_ORIGIN):
+            origin = bytes(md.data(MIME_REMOTE_ORIGIN)).decode("utf-8", "replace")
+            if origin and origin != self.own_origin_fn():
+                return False
+        return bool(self._own_drag_paths(md))
+
+    def _can_move_own_to(self, md: QMimeData, target_dir: str) -> bool:
+        if not target_dir or not self._is_own_drag(md):
+            return False
+        paths = self._own_drag_paths(md)
+        if not paths:
+            return False
+        if self.posix:
+            tgt = posixpath.normpath(target_dir.rstrip("/") or "/")
+            for p in paths:
+                src = posixpath.normpath(p.rstrip("/") or "/")
+                if src == "/" or tgt == src or tgt.startswith(src + "/"):
+                    return False
+                if posixpath.dirname(src) == tgt:
+                    return False
+            return True
+        tgt = os.path.normcase(os.path.normpath(target_dir))
+        tgt_cmp = tgt.rstrip(os.sep)
+        for p in paths:
+            src = os.path.normcase(os.path.normpath(p))
+            src_cmp = src.rstrip(os.sep)
+            if os.path.dirname(src) == src or tgt_cmp == src_cmp or tgt_cmp.startswith(src_cmp + os.sep):
+                return False
+            if os.path.normcase(os.path.normpath(os.path.dirname(src))) == tgt:
+                return False
+        return True
+
+    def drop_action_for(self, md: QMimeData, target_dir: str) -> Optional[Qt.DropAction]:
+        """Returns CopyAction for foreign drags, MoveAction for valid same-pane moves into
+        ``target_dir``, or None if dropping onto ``target_dir`` is not allowed."""
+        if self._accepts_foreign(md):
+            return Qt.DropAction.CopyAction
+        if target_dir and self._can_move_own_to(md, target_dir):
+            return Qt.DropAction.MoveAction
+        return None
+
+    def _folder_at_pos(self, pos):
+        row = self.rowAt(int(pos.y()))
+        e = self.entry_at_row(row) if row >= 0 else None
+        if e and e["is_dir"] and e["name"] != "..":
+            return row, e["path"]
+        return -1, ""
+
     def dragEnterEvent(self, event):
-        if self._accepts(event.mimeData()):
+        md = event.mimeData()
+        if self._accepts_foreign(md):
+            row, target = self._folder_at_pos(event.position())
+            self._set_drop_target_row(row if target else -1)
             event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+        elif self._is_own_drag(md):
+            # Must accept dragEnterEvent so Qt keeps delivering dragMoveEvent across rows
+            row, target = self._folder_at_pos(event.position())
+            if target and self._can_move_own_to(md, target):
+                self._set_drop_target_row(row)
+                event.setDropAction(Qt.DropAction.MoveAction)
+            else:
+                self._set_drop_target_row(-1)
+                event.setDropAction(Qt.DropAction.IgnoreAction)
             event.accept()
         else:
             event.ignore()
 
     def dragMoveEvent(self, event):
-        if self._accepts(event.mimeData()):
+        md = event.mimeData()
+        pos = event.position()
+        row, target = self._folder_at_pos(pos)
+        if self._accepts_foreign(md):
+            self._update_drag_scroll(pos.y())
+            self._set_drop_target_row(row if target else -1)
             event.setDropAction(Qt.DropAction.CopyAction)
             event.accept()
+        elif self._is_own_drag(md):
+            self._update_drag_scroll(pos.y())
+            if target and self._can_move_own_to(md, target):
+                self._set_drop_target_row(row)
+                event.setDropAction(Qt.DropAction.MoveAction)
+                event.accept()
+            else:
+                self._set_drop_target_row(-1)
+                event.ignore()
         else:
+            self._stop_drag_scroll()
+            self._set_drop_target_row(-1)
             event.ignore()
 
+    def dragLeaveEvent(self, event):
+        self._stop_drag_scroll()
+        self._set_drop_target_row(-1)
+        event.accept()
+
     def dropEvent(self, event):
+        self._stop_drag_scroll()
+        self._set_drop_target_row(-1)
         md = event.mimeData()
-        if not self._accepts(md):
+        _row, target = self._folder_at_pos(event.position())
+        action = self.drop_action_for(md, target)
+        if action is None:
             event.ignore()
             return
-        target = ""
-        row = self.rowAt(int(event.position().y()))
-        e = self.entry_at_row(row) if row >= 0 else None
-        if e and e["is_dir"] and e["name"] != "..":
-            target = e["path"]
-        event.setDropAction(Qt.DropAction.CopyAction)
+        event.setDropAction(action)
         event.accept()
         self.files_dropped.emit(md, target)
 
@@ -673,7 +864,8 @@ class BrowserPane(QFrame):
         pathrow.addWidget(self.btn_up)
         pathrow.addWidget(self.btn_home)
         self.path_bar = PathBar(self.path_edit, posix=self.POSIX_PATHS, home_fn=self.home_path,
-                                accepts_drop=lambda md: self.table._accepts(md))
+                                accepts_drop=lambda md: self.table._accepts(md),
+                                drop_action=lambda md, folder: self.table.drop_action_for(md, folder))
         self.path_bar.navigate_requested.connect(self._on_crumb_clicked)
         self.path_bar.files_dropped.connect(lambda md, folder: self._on_files_dropped(md, folder))
         pathrow.addWidget(self.path_bar, 1)
@@ -705,7 +897,7 @@ class BrowserPane(QFrame):
 
         # Body
         self.stack = QStackedWidget()
-        self.table = FileTable(self.COLUMNS, accept_formats, own_format)
+        self.table = FileTable(self.COLUMNS, accept_formats, own_format, posix=self.POSIX_PATHS)
         self.table.activated_entry.connect(self._on_entry_activated)
         self.table.customContextMenuRequested.connect(self._show_context_menu)
         self.table.itemSelectionChanged.connect(self._update_footer)
@@ -1210,6 +1402,32 @@ class BrowserPane(QFrame):
 
     def _on_files_dropped(self, md: QMimeData, target: str):
         pass
+
+    def confirm_move_conflicts(self, conflict_names: List[str], total_count: int, dest_dir: str) -> str:
+        """Ask what to do when moving items whose names already exist in ``dest_dir``.
+        Returns 'replace', 'skip', or 'cancel'."""
+        dest_name = (posixpath.basename(dest_dir.rstrip("/")) if self.POSIX_PATHS
+                     else os.path.basename(dest_dir.rstrip(os.sep + "/"))) or dest_dir
+        if len(conflict_names) == 1:
+            msg = f"'{conflict_names[0]}' already exists in '{dest_name}'.\n\nReplace the existing item?"
+        else:
+            shown = ", ".join(conflict_names[:5]) + ("…" if len(conflict_names) > 5 else "")
+            msg = (f"{len(conflict_names)} item(s) already exist in '{dest_name}':\n\n"
+                   f"{shown}\n\nReplace the existing items?")
+        box = QMessageBox(QMessageBox.Icon.Question, "Move", msg, parent=self)
+        btn_replace = box.addButton("Replace", QMessageBox.ButtonRole.DestructiveRole)
+        btn_skip = None
+        if len(conflict_names) < total_count:
+            btn_skip = box.addButton("Skip existing", QMessageBox.ButtonRole.AcceptRole)
+        btn_cancel = box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(btn_cancel)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is btn_replace:
+            return "replace"
+        if btn_skip is not None and clicked is btn_skip:
+            return "skip"
+        return "cancel"
 
 
 def encode_entries(entries: List[Dict[str, Any]]) -> bytes:

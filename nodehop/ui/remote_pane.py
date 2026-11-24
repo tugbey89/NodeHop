@@ -53,6 +53,7 @@ class RemotePane(BrowserPane):
         super().__init__(self.PANE_TITLE, self.PANE_ICON, accept_formats=self.ACCEPT_FORMATS,
                          own_format=self.OWN_FORMAT, parent=parent)
         self.conn = sftp_connection
+        self.table.own_origin_fn = self.origin_id
         self.peer_pane: Optional["RemotePane"] = None  # the other remote side of the tab, if any
         self.current_path = "/"
         self.bookmark_kind = "remote"
@@ -263,6 +264,7 @@ class RemotePane(BrowserPane):
     def _make_drag_payload(self, entries: List[Dict[str, Any]]) -> QMimeData:
         md = QMimeData()
         md.setData(self.OWN_FORMAT, encode_entries(entries))
+        md.setData(MIME_REMOTE_ORIGIN, self.origin_id().encode("utf-8"))
         return md
 
     # ----------------------------------------------------------- clipboard
@@ -350,6 +352,15 @@ class RemotePane(BrowserPane):
         if not self.conn.is_connected:
             self.status_message_requested.emit("Connect to a server before uploading.")
             return
+        if md.hasFormat(self.OWN_FORMAT):
+            origin = (bytes(md.data(MIME_REMOTE_ORIGIN)).decode("utf-8", "replace")
+                      if md.hasFormat(MIME_REMOTE_ORIGIN) else "")
+            if origin and origin != self.origin_id():
+                return
+            entries = decode_entries(md.data(self.OWN_FORMAT))
+            if entries and target:
+                self._move_remote_entries(entries, target)
+            return
         if md.hasFormat(self.PEER_FORMAT):
             entries = decode_entries(md.data(self.PEER_FORMAT))
             if entries:
@@ -358,6 +369,114 @@ class RemotePane(BrowserPane):
         paths = urls_to_paths(md)
         if paths:
             self.upload_drop_requested.emit(paths, target or self.current_path)
+
+    def _move_remote_entries(self, entries: List[Dict[str, Any]], dest: str):
+        """Move files/folders to ``dest`` on the remote server itself (SFTP rename / mv)."""
+        if not self.conn.is_connected or not entries or not dest:
+            return
+        dest_norm = posixpath.normpath(dest.rstrip("/") or "/")
+        jobs = []
+        for e in entries:
+            raw_path = (e.get("path") or "").rstrip("/") or "/"
+            src = posixpath.normpath(raw_path)
+            name = e.get("name") or posixpath.basename(src)
+            if not name or posixpath.dirname(src) == dest_norm:
+                continue
+            is_real_dir = bool(e.get("is_dir") and not e.get("is_link"))
+            if is_real_dir and (src == "/" or dest_norm == src or dest_norm.startswith(src + "/")):
+                QMessageBox.warning(self, "Move", f"Cannot move the folder '{name}' into itself.")
+                return
+            jobs.append((src, posixpath.join(dest_norm, name), name, is_real_dir))
+        if not jobs:
+            return
+
+        self._busy_ops += 1
+        self.set_busy(f"Preparing to move {len(jobs)} item(s)…")
+
+        def _finish_busy():
+            self._busy_ops = max(0, self._busy_ops - 1)
+            if self._busy_ops == 0:
+                self.set_busy("")
+
+        def preflight():
+            try:
+                dest_real = posixpath.normpath(self.conn.normalize_path(dest_norm))
+            except Exception:
+                dest_real = dest_norm
+            parent_cache: Dict[str, str] = {}
+            valid_jobs = []
+            conflicts = []
+            plan_errors = []
+            for src, dst, name, is_real_dir in jobs:
+                src_parent = posixpath.dirname(src) or "/"
+                if src_parent not in parent_cache:
+                    try:
+                        parent_cache[src_parent] = posixpath.normpath(self.conn.normalize_path(src_parent))
+                    except Exception:
+                        parent_cache[src_parent] = src_parent
+                if parent_cache[src_parent] == dest_real:
+                    continue  # same real directory (e.g. symlink to current folder)
+                if is_real_dir:
+                    try:
+                        src_real = posixpath.normpath(self.conn.normalize_path(src))
+                    except Exception:
+                        src_real = src
+                    if src_real == "/" or dest_real == src_real or dest_real.startswith(src_real + "/"):
+                        plan_errors.append(f"{name}: cannot move a folder into itself")
+                        continue
+                valid_jobs.append((src, dst, name))
+                if self.conn.lstat(dst) is not None:
+                    conflicts.append((src, dst, name))
+            return valid_jobs, conflicts, plan_errors
+
+        def preflight_done(res):
+            _finish_busy()
+            if not self.conn.is_connected:
+                return
+            valid_jobs, conflicts, plan_errors = res
+            if not valid_jobs:
+                if plan_errors:
+                    QMessageBox.warning(self, "Move", "\n".join(plan_errors[:10]))
+                return
+            overwrite = False
+            run_jobs = list(valid_jobs)
+            if conflicts:
+                choice = self.confirm_move_conflicts([c[2] for c in conflicts], len(valid_jobs), dest_norm)
+                if choice == "cancel":
+                    return
+                if choice == "skip":
+                    conflict_srcs = {c[0] for c in conflicts}
+                    run_jobs = [j for j in valid_jobs if j[0] not in conflict_srcs]
+                    if not run_jobs:
+                        return
+                elif choice == "replace":
+                    overwrite = True
+
+            def work():
+                errors = list(plan_errors)
+                for src, dst, name in run_jobs:
+                    try:
+                        self.conn.move_entry(src, dst, overwrite=overwrite)
+                    except Exception as ex:  # noqa: BLE001
+                        errors.append(f"{name}: {ex}")
+                if errors:
+                    raise RuntimeError("Some items could not be moved:\n\n" + "\n".join(errors[:10]))
+
+            dest_name = posixpath.basename(dest_norm.rstrip("/")) or dest_norm
+            self._run_remote_op(
+                f"Moving {len(run_jobs)} item(s) on the server…", work, "Move",
+                op=("move", self.op_label([j[2] for j in run_jobs]),
+                    "\n".join(f"{j[0]} → {j[1]}" for j in run_jobs[:10])),
+                on_success=lambda: self.status_message_requested.emit(
+                    f"Moved {len(run_jobs)} item(s) into {dest_name}"
+                ),
+            )
+
+        def preflight_failed(msg):
+            _finish_busy()
+            QMessageBox.critical(self, "Move", msg)
+
+        run_async(preflight, on_result=preflight_done, on_error=preflight_failed, owner=self)
 
     # ----------------------------------------------------------- context menu
     def build_context_menu(self, menu: QMenu, selected: List[Dict[str, Any]]):
@@ -871,7 +990,7 @@ class RemotePane(BrowserPane):
         editor.show()
 
     def _run_remote_op(self, busy_text: str, fn, error_title: str, reveal: Optional[str] = None,
-                       op: Optional[Tuple[str, str, str]] = None):
+                       op: Optional[Tuple[str, str, str]] = None, on_success=None):
         """``op`` = (kind, label, detail): also list it in the Transfers tab until it ends."""
         self._busy_ops += 1
         self.set_busy(busy_text)
@@ -887,6 +1006,8 @@ class RemotePane(BrowserPane):
         def done(_):
             self.op_end(op_id)
             _finish_busy()
+            if on_success is not None:
+                on_success()
             if self.current_path == folder and self._request_id == req_at_start:
                 if reveal:
                     self._reveal_name = reveal  # show the new file once the list is refreshed

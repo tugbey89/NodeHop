@@ -22,10 +22,12 @@ from nodehop.ui import icons, theme
 class _CrumbButton(QToolButton):
     dropped = pyqtSignal(object, str)  # QMimeData, folder
 
-    def __init__(self, text: str, path: str, accepts: Callable[[QMimeData], bool]):
+    def __init__(self, text: str, path: str, accepts: Callable[[QMimeData], bool],
+                 drop_action: Optional[Callable[[QMimeData, str], Optional[Qt.DropAction]]] = None):
         super().__init__()
         self.path = path
         self._accepts = accepts
+        self._drop_action = drop_action
         self.setObjectName("crumbBtn")
         self.setText(text)
         self.setToolTip(path)
@@ -34,12 +36,29 @@ class _CrumbButton(QToolButton):
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setAcceptDrops(True)
 
+    def _resolve_action(self, md: QMimeData) -> Optional[Qt.DropAction]:
+        if self._drop_action is not None:
+            return self._drop_action(md, self.path)
+        if self._accepts(md):
+            return Qt.DropAction.CopyAction
+        return None
+
     def dragEnterEvent(self, event):
-        if self._accepts(event.mimeData()):
-            event.setDropAction(Qt.DropAction.CopyAction)
+        action = self._resolve_action(event.mimeData())
+        if action is not None:
+            event.setDropAction(action)
             event.accept()
             self.setDown(True)
         else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        action = self._resolve_action(event.mimeData())
+        if action is not None:
+            event.setDropAction(action)
+            event.accept()
+        else:
+            self.setDown(False)
             event.ignore()
 
     def dragLeaveEvent(self, event):
@@ -47,7 +66,11 @@ class _CrumbButton(QToolButton):
 
     def dropEvent(self, event):
         self.setDown(False)
-        event.setDropAction(Qt.DropAction.CopyAction)
+        action = self._resolve_action(event.mimeData())
+        if action is None:
+            event.ignore()
+            return
+        event.setDropAction(action)
         event.accept()
         self.dropped.emit(event.mimeData(), self.path)
 
@@ -58,12 +81,14 @@ class PathBar(QStackedWidget):
     files_dropped = pyqtSignal(object, str)
 
     def __init__(self, path_edit: QLineEdit, posix: bool, home_fn: Callable[[], Optional[str]],
-                 accepts_drop: Callable[[QMimeData], bool], parent=None):
+                 accepts_drop: Callable[[QMimeData], bool], parent=None,
+                 drop_action: Optional[Callable[[QMimeData, str], Optional[Qt.DropAction]]] = None):
         super().__init__(parent)
         self.path_edit = path_edit
         self.posix = posix
         self.home_fn = home_fn
         self.accepts_drop = accepts_drop
+        self.drop_action = drop_action
         self._shown_path: Optional[str] = None
         self._trail: str = ""  # deepest path visited along the current branch (kept after going up)
         self._return_pending: bool = False
@@ -335,7 +360,7 @@ class PathBar(QStackedWidget):
                 sep = QLabel("/")
                 sep.setObjectName("crumbSep")
                 self.crumb_layout.addWidget(sep)
-            btn = _CrumbButton(label, full, self.accepts_drop)
+            btn = _CrumbButton(label, full, self.accepts_drop, self.drop_action)
             btn.setProperty("current", i == cur_index)
             btn.setProperty("trail", i > cur_index)
             if icon_name:

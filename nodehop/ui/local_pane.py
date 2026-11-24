@@ -101,6 +101,65 @@ def _copy_local_items(paths: List[str], dest_dir: str):
     return errors, created
 
 
+def _plan_local_move(paths: List[str], dest_dir: str):
+    """Validate local move targets and find name collisions without modifying disk.
+    Returns (valid_jobs, conflicts, errors), where each job is (src_clean, target, name)."""
+    valid_jobs = []
+    conflicts = []
+    errors = []
+    dest_real = os.path.realpath(dest_dir)
+    dest_real_norm = os.path.normcase(dest_real).rstrip(os.sep)
+    for src in paths:
+        src_clean = src.rstrip(os.sep + "/") or src
+        name = os.path.basename(src_clean) or src
+        try:
+            if not os.path.lexists(src_clean):
+                errors.append(f"{name}: source not found")
+                continue
+            src_parent_real = os.path.realpath(os.path.dirname(src_clean))
+            if os.path.normcase(src_parent_real).rstrip(os.sep) == dest_real_norm:
+                continue  # already in dest_dir (including via symlinked dir)
+            is_dir = os.path.isdir(src_clean) and not os.path.islink(src_clean)
+            if is_dir:
+                src_real = os.path.realpath(src_clean)
+                src_real_norm = os.path.normcase(src_real).rstrip(os.sep)
+                if (os.path.dirname(src_real) == src_real or dest_real_norm == src_real_norm
+                        or dest_real_norm.startswith(src_real_norm + os.sep)):
+                    errors.append(f"{name}: cannot move a folder into itself")
+                    continue
+            target = os.path.join(dest_dir, name)
+            valid_jobs.append((src_clean, target, name))
+            if os.path.lexists(target):
+                conflicts.append((src_clean, name))
+        except OSError as e:
+            errors.append(f"{name}: {e}")
+    return valid_jobs, conflicts, errors
+
+
+def _move_local_items(paths: List[str], dest_dir: str, overwrite: bool = False):
+    """Move files/folders into ``dest_dir``; returns (errors, moved_names).
+    Refuses to overwrite existing targets unless ``overwrite=True``."""
+    valid_jobs, _conflicts, errors = _plan_local_move(paths, dest_dir)
+    moved = []
+    for src_clean, target, name in valid_jobs:
+        try:
+            if os.path.lexists(target):
+                if not overwrite:
+                    errors.append(f"{name}: already exists in destination")
+                    continue
+                if os.path.normcase(os.path.realpath(src_clean)) == os.path.normcase(os.path.realpath(target)):
+                    continue
+                if os.path.isdir(target) and not os.path.islink(target):
+                    shutil.rmtree(target)
+                else:
+                    os.unlink(target)
+            shutil.move(src_clean, target)
+            moved.append(name)
+        except (OSError, shutil.Error) as e:
+            errors.append(f"{name}: {e}")
+    return errors, moved
+
+
 def _list_windows_drives() -> List[str]:
     """Returns available Windows drive roots such as ['C:\\\\', 'D:\\\\']."""
     drives: List[str] = []
@@ -395,9 +454,79 @@ class LocalPane(BrowserPane):
         run_async(_copy_local_items, paths, dest, on_result=done, on_error=failed, owner=self)
 
     def _on_files_dropped(self, md: QMimeData, target: str):
+        if md.hasFormat(MIME_LOCAL):
+            if target:
+                paths = urls_to_paths(md)
+                if paths:
+                    self._move_local_entries(paths, target)
+            return
         entries = decode_entries(md.data(MIME_REMOTE))
         if entries:
             self.download_drop_requested.emit(entries, target or self.current_path)
+
+    def _move_local_entries(self, paths: List[str], dest: str):
+        if not dest or not os.path.isdir(dest):
+            QMessageBox.warning(self, "Move", f"Destination folder not found:\n{dest}")
+            return
+        if not os.access(dest, os.W_OK):
+            QMessageBox.warning(self, "Move", f"This folder is not writable:\n{dest}")
+            return
+        self.set_busy(f"Preparing to move {len(paths)} item(s)…")
+
+        def planned(res):
+            self.set_busy("")
+            valid_jobs, conflicts, plan_errors = res
+            if not valid_jobs:
+                if plan_errors:
+                    QMessageBox.warning(self, "Move", "\n".join(plan_errors[:10]))
+                return
+            overwrite = False
+            move_paths = [j[0] for j in valid_jobs]
+            if conflicts:
+                choice = self.confirm_move_conflicts([c[1] for c in conflicts], len(valid_jobs), dest)
+                if choice == "cancel":
+                    return
+                if choice == "skip":
+                    conflict_set = {c[0] for c in conflicts}
+                    move_paths = [p for p in move_paths if p not in conflict_set]
+                    if not move_paths:
+                        return
+                elif choice == "replace":
+                    overwrite = True
+            self._execute_local_move(move_paths, dest, overwrite=overwrite, prior_errors=plan_errors)
+
+        def plan_failed(msg):
+            self.set_busy("")
+            QMessageBox.warning(self, "Move", msg)
+
+        run_async(_plan_local_move, paths, dest, on_result=planned, on_error=plan_failed, owner=self)
+
+    def _execute_local_move(self, paths: List[str], dest: str, overwrite: bool = False,
+                            prior_errors: Optional[List[str]] = None):
+        self.set_busy(f"Moving {len(paths)} item(s)…")
+        names = [os.path.basename(p.rstrip(os.sep + "/")) or p for p in paths]
+        op_id = self.op_begin("move", self.op_label(names),
+                              "\n".join(f"{p} → {dest}" for p in paths[:10]))
+
+        def done(res):
+            errors, moved = res
+            all_errors = list(prior_errors or []) + list(errors)
+            self.op_end(op_id, "\n".join(all_errors) if all_errors else None)
+            self.set_busy("")
+            self.refresh()
+            dest_name = os.path.basename(dest.rstrip(os.sep + "/")) or dest
+            if all_errors:
+                QMessageBox.warning(self, "Move", "Some items could not be moved:\n\n" + "\n".join(all_errors[:10]))
+            elif moved:
+                self.status_message_requested.emit(f"Moved {len(moved)} item(s) into {dest_name}")
+
+        def failed(msg):
+            self.op_end(op_id, msg or "failed")
+            self.set_busy("")
+            self.refresh()
+            QMessageBox.warning(self, "Move", msg)
+
+        run_async(_move_local_items, paths, dest, overwrite, on_result=done, on_error=failed, owner=self)
 
     # ----------------------------------------------------------- context menu
     def build_context_menu(self, menu: QMenu, selected: List[Dict[str, Any]]):
