@@ -314,7 +314,8 @@ class ConfigManager:
             "keepalive_interval": 30,
             "last_local_dir": str(Path.home()),
             "recent_sites": [],
-            "site_groups": []
+            "site_groups": [],
+            "onboarding_tutorial_seen": False,
         }
         if CONFIG_FILE.exists():
             try:

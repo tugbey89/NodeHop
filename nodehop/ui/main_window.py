@@ -18,6 +18,7 @@ from nodehop.ui.async_utils import run_async, wait_for_all
 from nodehop.ui.file_table import make_icon_button, retint_buttons
 from nodehop.ui.session import Session
 from nodehop.ui.toast import NotificationHistoryPopup, ToastManager
+from nodehop.ui.onboarding_tour import OnboardingTour
 from nodehop.ui.site_manager_dialog import SiteManagerDialog
 from nodehop.ui.slurm_dialog import HpcToolsDialog
 
@@ -122,6 +123,7 @@ class MainWindow(QMainWindow):
         self.toasts = ToastManager(self)
         self.toasts.history_changed.connect(self._update_bell)
         self._update_bell()
+        self.onboarding_tour = OnboardingTour(self, on_mark_seen=self.mark_tutorial_seen)
 
 
         # Folder changes are saved once browsing pauses, not on every click (each save is
@@ -152,6 +154,7 @@ class MainWindow(QMainWindow):
         self._restart_after_close = False
         if self.cfg.settings.get("check_updates_on_startup", True):
             QTimer.singleShot(8000, lambda: self.check_for_updates(silent=True))
+        self._schedule_first_run_tutorial()
 
     def _prepare_gl_surface(self):
         """Open the window with an OpenGL surface from the start. The SSH Terminal's xterm.js
@@ -228,6 +231,7 @@ class MainWindow(QMainWindow):
         hp = s.host_pane
         btn_other = make_icon_button("plug", "Use another computer on this side (over SSH)…")
         btn_other.clicked.connect(lambda _=False, s=s, b=btn_other: self._show_host_menu(s, b))
+        lp.btn_other_host = btn_other
         lp.actions_layout.addWidget(btn_other)
         btn_switch = make_icon_button("plug", "Switch to a different computer…")
         btn_switch.clicked.connect(lambda _=False, s=s, b=btn_switch: self._show_host_menu(s, b))
@@ -371,6 +375,7 @@ class MainWindow(QMainWindow):
         file_menu.addAction(act_exit)
 
         view_menu = menubar.addMenu("&View")
+        self.view_menu = view_menu
         self.act_hidden = QAction("Show hidden files", self, checkable=True)
         self.act_hidden.setShortcut(QKeySequence("Ctrl+H"))
         self.act_hidden.setChecked(bool(self.cfg.settings.get("show_hidden_files", False)))
@@ -444,6 +449,11 @@ class MainWindow(QMainWindow):
         tools_menu.addAction(act_sync_local)
 
         help_menu = menubar.addMenu("&Help")
+        self.act_tutorial = QAction("Interactive &Tutorial", self)
+        self.act_tutorial.setShortcut(QKeySequence("F1"))
+        self.act_tutorial.setToolTip("Guided hands-on tour of NodeHop's features and shortcuts (F1)")
+        self.act_tutorial.triggered.connect(self.start_onboarding_tutorial)
+        help_menu.addAction(self.act_tutorial)
         act_guide = QAction("Cluster && jump host guide", self)
         act_guide.triggered.connect(self._show_guide)
         help_menu.addAction(act_guide)
@@ -1338,7 +1348,29 @@ class MainWindow(QMainWindow):
         else:
             s.refresh_local_timer.start()
 
-    # ================================================================== help
+    # ================================================================== help & tutorial
+    def is_tutorial_seen(self) -> bool:
+        return bool(self.cfg.settings.get("onboarding_tutorial_seen", False))
+
+    def mark_tutorial_seen(self):
+        if not self.cfg.settings.get("onboarding_tutorial_seen", False):
+            self.cfg.settings["onboarding_tutorial_seen"] = True
+            self.cfg.save_settings()
+
+    def start_onboarding_tutorial(self):
+        """Starts or replays the 13-step interactive hands-on tutorial (Help -> Interactive Tutorial, F1)."""
+        self.onboarding_tour.start(0)
+
+    def _schedule_first_run_tutorial(self):
+        if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            return
+        if not self.is_tutorial_seen():
+            QTimer.singleShot(1600, self._maybe_prompt_first_run_tutorial)
+
+    def _maybe_prompt_first_run_tutorial(self):
+        if not self.is_tutorial_seen() and self.isVisible():
+            self.onboarding_tour.prompt_first_run()
+
     def _show_guide(self):
         msg = (
             "<h3>Clusters &amp; jump hosts</h3>"
@@ -1525,6 +1557,8 @@ class MainWindow(QMainWindow):
                 return
         self._watchdog.stop()
         self._settings_save_timer.stop()
+        if hasattr(self, "onboarding_tour"):
+            self.onboarding_tour.stop(mark_seen=False)
         self._save_window_state()  # also writes any pending settings
         for x in self.sessions:
             x.shutdown()
