@@ -432,6 +432,139 @@ class TestUIAndIntegration(unittest.TestCase):
         self.assertTrue(sconn.exec_command.called)
         self.assertIn("mv -- /home/a/x.txt /scratch/a/x.txt", sconn.exec_command.call_args[0][0])
 
+    def test_download_warns_when_file_or_folder_exists_in_destination(self):
+        """Downloading files/folders that already exist locally or on a left-side host warns first."""
+        import stat
+        import time
+        from PyQt6.QtWidgets import QMessageBox
+
+        window = MainWindow()
+        try:
+            s = window.session
+            s.conn.is_connected = True
+            s.worker.add_transfer = MagicMock()
+
+            dest_dir = os.path.join(self.temp_dir, "downloads")
+            os.makedirs(dest_dir)
+            with open(os.path.join(dest_dir, "existing.txt"), "w") as f:
+                f.write("old")
+            os.makedirs(os.path.join(dest_dir, "existing_dir"))
+
+            e_new = {"name": "fresh.txt", "path": "/remote/fresh.txt", "is_dir": False, "size": 10}
+            e_file = {"name": "existing.txt", "path": "/remote/existing.txt", "is_dir": False, "size": 20}
+            e_dir = {"name": "existing_dir", "path": "/remote/existing_dir", "is_dir": True, "size": 0}
+
+            # 1) No conflict -> queues directly without prompting
+            with patch.object(window, "_confirm_download_conflicts") as mock_confirm:
+                window._handle_download([e_new], dest_dir, s)
+                mock_confirm.assert_not_called()
+                s.worker.add_transfer.assert_called_once_with("download", "/remote/fresh.txt", dest_dir,
+                                                              is_dir=False, size=10)
+
+            # 2) Existing file + Cancel -> nothing queued
+            s.worker.add_transfer.reset_mock()
+            with patch.object(window, "_confirm_download_conflicts", return_value="cancel") as mock_confirm:
+                window._handle_download([e_file], dest_dir, s)
+                mock_confirm.assert_called_once()
+                conflicts_arg, total_arg, dest_arg = mock_confirm.call_args[0]
+                self.assertEqual(total_arg, 1)
+                self.assertEqual(dest_arg, dest_dir)
+                self.assertEqual([(c[1], c[2]) for c in conflicts_arg], [("existing.txt", False)])
+                s.worker.add_transfer.assert_not_called()
+
+            # 3) Existing folder + Cancel -> detected as directory and not queued
+            s.worker.add_transfer.reset_mock()
+            with patch.object(window, "_confirm_download_conflicts", return_value="cancel") as mock_confirm:
+                window._handle_download([e_dir], dest_dir, s)
+                mock_confirm.assert_called_once()
+                conflicts_arg = mock_confirm.call_args[0][0]
+                self.assertEqual([(c[1], c[2]) for c in conflicts_arg], [("existing_dir", True)])
+                s.worker.add_transfer.assert_not_called()
+
+            # 4) Existing folder + Overwrite -> queued
+            s.worker.add_transfer.reset_mock()
+            with patch.object(window, "_confirm_download_conflicts", return_value="overwrite"):
+                window._handle_download([e_dir], dest_dir, s)
+                s.worker.add_transfer.assert_called_once_with("download", "/remote/existing_dir", dest_dir,
+                                                              is_dir=True, size=0)
+
+            # 5) Mixed (existing file + existing folder + new file) + Skip existing -> only new file queued
+            s.worker.add_transfer.reset_mock()
+            with patch.object(window, "_confirm_download_conflicts", return_value="skip") as mock_confirm:
+                window._handle_download([e_file, e_dir, e_new], dest_dir, s)
+                mock_confirm.assert_called_once()
+                conflicts_arg, total_arg, _ = mock_confirm.call_args[0]
+                self.assertEqual(total_arg, 3)
+                self.assertEqual([c[1] for c in conflicts_arg], ["existing.txt", "existing_dir"])
+                s.worker.add_transfer.assert_called_once_with("download", "/remote/fresh.txt", dest_dir,
+                                                              is_dir=False, size=10)
+
+            # 6) Verify _confirm_download_conflicts dialog buttons, text, and return values
+            from PyQt6.QtCore import QTimer
+            captured = {}
+            orig_exec = QMessageBox.exec
+
+            def fake_exec_pick(label):
+                def _exec(box):
+                    captured["icon"] = box.icon()
+                    captured["text"] = box.text()
+                    captured["buttons"] = [b.text() for b in box.buttons()]
+                    captured["default"] = box.defaultButton()
+                    for b in box.buttons():
+                        if b.text() == label or (
+                            label == "Cancel" and box.standardButton(b) == QMessageBox.StandardButton.Cancel
+                        ):
+                            QTimer.singleShot(0, b.click)
+                            break
+                    return orig_exec(box)
+                return _exec
+
+            with patch.object(QMessageBox, "exec", fake_exec_pick("Cancel")):
+                res = window._confirm_download_conflicts([(e_file, "existing.txt", False)], 1, dest_dir)
+                self.assertEqual(res, "cancel")
+                self.assertEqual(captured["icon"], QMessageBox.Icon.Warning)
+                self.assertIn("existing.txt", captured["text"])
+                self.assertIn("Overwrite", captured["buttons"])
+                self.assertNotIn("Skip existing", captured["buttons"])
+
+            with patch.object(QMessageBox, "exec", fake_exec_pick("Skip existing")):
+                res = window._confirm_download_conflicts(
+                    [(e_file, "existing.txt", False), (e_dir, "existing_dir", True)], 3, dest_dir
+                )
+                self.assertEqual(res, "skip")
+                self.assertIn("existing_dir/", captured["text"])
+                self.assertIn("Skip existing", captured["buttons"])
+
+            with patch.object(QMessageBox, "exec", fake_exec_pick("Overwrite")):
+                res = window._confirm_download_conflicts([(e_dir, "existing_dir", True)], 1, dest_dir)
+                self.assertEqual(res, "overwrite")
+                self.assertIn("folder 'existing_dir'", captured["text"])
+
+            # 7) Relay pull (uses_host=True): checks destination on host_conn via lstat
+            s.worker.add_transfer.reset_mock()
+            s.host_site = {"name": "LeftBox", "host": "left.example"}
+            s.left_stack.setCurrentWidget(s.host_pane)
+            s.host_conn.is_connected = True
+            s.host_pane.current_path = "/left/dest"
+            s.host_conn.lstat = MagicMock(side_effect=lambda p: (
+                MagicMock(st_mode=stat.S_IFDIR | 0o755) if p.endswith("/existing_dir") else None
+            ))
+            with patch.object(window, "_confirm_download_conflicts", return_value="skip") as mock_confirm:
+                window._handle_download([e_dir, e_new], "", s)
+                deadline = time.time() + 5
+                while not s.worker.add_transfer.called and time.time() < deadline:
+                    QApplication.processEvents()
+                    time.sleep(0.02)
+                mock_confirm.assert_called_once()
+                conflicts_arg, total_arg, dest_arg = mock_confirm.call_args[0]
+                self.assertEqual(total_arg, 2)
+                self.assertEqual(dest_arg, "/left/dest")
+                self.assertEqual([(c[1], c[2]) for c in conflicts_arg], [("existing_dir", True)])
+                s.worker.add_transfer.assert_called_once_with("pull", "/remote/fresh.txt", "/left/dest",
+                                                              is_dir=False, size=10)
+        finally:
+            window.close()
+
 
 if __name__ == "__main__":
     unittest.main()

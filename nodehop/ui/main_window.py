@@ -1,5 +1,7 @@
 import os
+import posixpath
 import re
+import stat
 import weakref
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -1297,9 +1299,71 @@ class MainWindow(QMainWindow):
             s.worker.add_transfer("upload", p, dest_dir, is_dir=is_dir, size=size)
         s.transfer_widget.tabs.setCurrentIndex(0)
 
+    def _confirm_download_conflicts(
+        self,
+        conflicts: List[tuple],
+        total_count: int,
+        dest_dir: str,
+        posix_dest: bool = False,
+    ) -> str:
+        """Warn when files or folders to download already exist in ``dest_dir``.
+        Each conflict is ``(entry, name, existing_is_dir)``.
+        Returns ``'overwrite'``, ``'skip'``, or ``'cancel'``."""
+        dest_name = (
+            posixpath.basename(dest_dir.rstrip("/")) if posix_dest
+            else os.path.basename(dest_dir.rstrip(os.sep + "/"))
+        ) or dest_dir
+        if len(conflicts) == 1:
+            entry, name, existing_is_dir = conflicts[0]
+            incoming_is_dir = bool(entry.get("is_dir"))
+            if existing_is_dir and incoming_is_dir:
+                msg = (f"The folder '{name}' already exists in '{dest_name}'.\n\n"
+                       "Merge into it and overwrite any matching files inside?")
+            elif not existing_is_dir and not incoming_is_dir:
+                msg = f"The file '{name}' already exists in '{dest_name}'.\n\nOverwrite the existing file?"
+            else:
+                existing_kind = "folder" if existing_is_dir else "file"
+                msg = (f"A {existing_kind} named '{name}' already exists in '{dest_name}'.\n\n"
+                       "Continue downloading anyway?")
+        else:
+            labels = [
+                f"{name}/" if (existing_is_dir or entry.get("is_dir")) else name
+                for entry, name, existing_is_dir in conflicts
+            ]
+            shown = ", ".join(labels[:5]) + ("…" if len(labels) > 5 else "")
+            all_dirs = all(existing_is_dir and bool(entry.get("is_dir")) for entry, _, existing_is_dir in conflicts)
+            all_files = all(
+                not existing_is_dir and not bool(entry.get("is_dir")) for entry, _, existing_is_dir in conflicts
+            )
+            if all_dirs:
+                question = "Merge into the existing folders and overwrite any matching files?"
+            elif all_files:
+                question = "Overwrite the existing files?"
+            else:
+                question = "Overwrite existing files and merge into existing folders?"
+            msg = (f"{len(conflicts)} item(s) already exist in '{dest_name}':\n\n"
+                   f"{shown}\n\n{question}")
+
+        box = QMessageBox(QMessageBox.Icon.Warning, "Download", msg, parent=self)
+        btn_overwrite = box.addButton("Overwrite", QMessageBox.ButtonRole.DestructiveRole)
+        btn_skip = None
+        if len(conflicts) < total_count:
+            btn_skip = box.addButton("Skip existing", QMessageBox.ButtonRole.AcceptRole)
+        btn_cancel = box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(btn_cancel)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is btn_overwrite:
+            return "overwrite"
+        if btn_skip is not None and clicked is btn_skip:
+            return "skip"
+        return "cancel"
+
     def _handle_download(self, remote_entries: List[Dict[str, Any]], target_local_dir: str,
                          s: Optional[Session] = None):
         s = s or self.session
+        if not remote_entries:
+            return
         if s.uses_host:
             # The left side is another computer: copy there instead of to this one
             self._handle_relay("pull", remote_entries, target_local_dir, s)
@@ -1311,7 +1375,25 @@ class MainWindow(QMainWindow):
         if not os.access(dest_dir, os.W_OK):
             QMessageBox.warning(self, "Download", f"The local folder is not writable:\n{dest_dir}")
             return
+        conflicts = []
         for entry in remote_entries:
+            name = (entry.get("name") or posixpath.basename(str(entry.get("path", "")).rstrip("/"))).strip("/")
+            if not name:
+                continue
+            target_path = os.path.join(dest_dir, name)
+            if os.path.lexists(target_path):
+                conflicts.append((entry, name, os.path.isdir(target_path)))
+        entries_to_download = list(remote_entries)
+        if conflicts:
+            choice = self._confirm_download_conflicts(conflicts, len(remote_entries), dest_dir)
+            if choice == "cancel":
+                return
+            if choice == "skip":
+                conflict_paths = {e["path"] for e, _, _ in conflicts}
+                entries_to_download = [e for e in remote_entries if e["path"] not in conflict_paths]
+                if not entries_to_download:
+                    return
+        for entry in entries_to_download:
             s.worker.add_transfer("download", entry["path"], dest_dir,
                                   is_dir=bool(entry.get("is_dir")), size=int(entry.get("size") or 0))
         s.transfer_widget.tabs.setCurrentIndex(0)
@@ -1329,10 +1411,54 @@ class MainWindow(QMainWindow):
             return
         dest_pane = s.remote_pane if kind == "push" else s.host_pane
         dest_dir = target_dir or dest_pane.current_path
-        for entry in entries:
-            s.worker.add_transfer(kind, entry["path"], dest_dir,
-                                  is_dir=bool(entry.get("is_dir")), size=int(entry.get("size") or 0))
-        s.transfer_widget.tabs.setCurrentIndex(0)
+
+        def enqueue(selected_entries: List[Dict[str, Any]]):
+            for entry in selected_entries:
+                s.worker.add_transfer(kind, entry["path"], dest_dir,
+                                      is_dir=bool(entry.get("is_dir")), size=int(entry.get("size") or 0))
+            s.transfer_widget.tabs.setCurrentIndex(0)
+
+        if kind != "pull":
+            enqueue(entries)
+            return
+
+        entries_copy = list(entries)
+
+        def preflight():
+            found = []
+            for entry in entries_copy:
+                name = (entry.get("name") or posixpath.basename(str(entry.get("path", "")).rstrip("/"))).strip("/")
+                if not name:
+                    continue
+                dst_path = posixpath.join(dest_dir, name)
+                st = s.host_conn.lstat(dst_path)
+                if st is not None:
+                    found.append((entry, name, stat.S_ISDIR(getattr(st, "st_mode", None) or 0)))
+            return found
+
+        def done(conflicts):
+            if s.closed or not s.conn.is_connected or not s.uses_host or not s.host_conn.is_connected:
+                return
+            selected = entries_copy
+            if conflicts:
+                choice = self._confirm_download_conflicts(
+                    conflicts, len(entries_copy), dest_dir, posix_dest=True
+                )
+                if choice == "cancel":
+                    return
+                if choice == "skip":
+                    conflict_paths = {e["path"] for e, _, _ in conflicts}
+                    selected = [e for e in entries_copy if e["path"] not in conflict_paths]
+                    if not selected:
+                        return
+            enqueue(selected)
+
+        def failed(msg):
+            if s.closed:
+                return
+            QMessageBox.warning(self, "Download", f"Could not check destination folder:\n{msg}")
+
+        run_async(preflight, on_result=done, on_error=failed, owner=s.host_pane)
 
     def _on_transfer_task_completed(self, task_id: str, s: Session):
         if s.closed:
