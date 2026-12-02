@@ -7,8 +7,8 @@ the app, install a launcher, and notes on what still needs work there.
 | Folder     | Status        | Start with                          |
 |------------|---------------|-------------------------------------|
 | `linux/`   | Working       | `platforms/linux/run.sh`            |
-| `windows/` | Not tested yet| `platforms\windows\run.bat`         |
-| `macos/`   | Not tested yet| `platforms/macos/run.command`       |
+| `windows/` | Experimental  | `platforms\windows\run.bat`         |
+| `macos/`   | Experimental  | `platforms/macos/run.command`       |
 
 All three create the same `.venv` at the repo root on first run and install
 `requirements.txt` into it.

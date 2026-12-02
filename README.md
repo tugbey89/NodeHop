@@ -11,6 +11,10 @@
 
 **NodeHop** is a cross-platform desktop SFTP client built specifically for researchers, engineers, and computational scientists working with HPC clusters (TRUBA, UHeM, university computing labs, and cloud servers). It combines **multi-hop SSH Jump Host (ProxyJump)** tunneling, **2FA / interactive login**, **server-to-server transfers**, **in-place code editing**, an **embedded SSH/local terminal**, **live SLURM job monitoring**, and a **guided interactive onboarding tour** in one clean interface.
 
+<div align="center">
+  <img src="docs/screenshot.png" alt="NodeHop main window: local files on the left, a server on the right" width="860" />
+</div>
+
 ---
 
 ## ✨ Features
@@ -132,14 +136,14 @@ The launcher below creates a `.venv` and installs everything in [requirements.tx
 ```
 Or install a desktop launcher once with `./platforms/linux/install_desktop.sh` and launch **NodeHop** from your application menu.
 
-**Windows:**
+**Windows** (experimental):
 Double-click `platforms\windows\run.bat` or run it from a terminal:
 ```bat
 platforms\windows\run.bat
 ```
 See [platforms/windows/README.md](platforms/windows/README.md) for Windows details (including taskbar pinning).
 
-**macOS** (implemented, not yet verified on a real Mac):
+**macOS** (experimental, not yet verified on a real Mac):
 ```bash
 ./platforms/macos/run.command
 ```
@@ -174,4 +178,18 @@ Then open **Site Manager (`Ctrl+S`)** and connect to **"Local Test (Localhost / 
 
 ## 🔒 Settings & Saved Passwords
 
-Settings and saved sites are kept in `~/.config/nodehop/` on every system. Saved passwords and key passphrases are stored **unencrypted** in `sites.json` (and in its automatic backups), in a file readable only by your user on Linux and macOS. To keep nothing on disk, use **SSH Agent**, **Ask for password**, or **Interactive** without a saved password.
+Settings and saved sites are kept in `~/.config/nodehop/` on every system. Saved passwords and key passphrases go to the **password vault of your operating system** (Secret Service such as GNOME Keyring or KWallet on Linux, Credential Manager on Windows, Keychain on macOS); `sites.json` and its automatic backups hold only references to them. Passwords saved by older versions are moved there, backups included, the first time NodeHop starts.
+
+* **No vault, or it refuses a password:** passwords stay unencrypted in `sites.json`, and NodeHop tells you and lets you choose: try again, keep them, or don't save passwords.
+* **Locked vault:** nothing is lost; unlock it and press **Try again**.
+* **Another computer:** copying `sites.json` does not bring the passwords along. Use **Export…** with *Include passwords* (a plain text file, delete it after importing).
+* **Desktop terminal:** with `sshpass` installed, NodeHop hands a saved password over through a one-time pipe; it is not written to a file.
+* To keep nothing saved at all, use **SSH Agent**, **Ask for password**, or **Interactive** without a saved password.
+
+Updating an existing installation: run `pip install -r requirements.txt` in its `.venv` once (or `uv pip install -r requirements.txt`) to get the `keyring` package.
+
+---
+
+## 📄 License
+
+NodeHop is free software under the [GNU General Public License, version 3 or later](LICENSE), and comes without any warranty. The licenses of the included and required components are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
