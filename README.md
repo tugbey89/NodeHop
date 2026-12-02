@@ -117,7 +117,17 @@
 
 ### 1. Get NodeHop
 
-You need **Python 3.10+** and **Git**.
+**Ready-made packages** (no Python needed): download the file for your system from the [latest release](https://github.com/tugbey89/NodeHop/releases/latest):
+
+| System | File | Start |
+| :--- | :--- | :--- |
+| Linux (x86-64) | `NodeHop-…-linux-x86_64.AppImage` | `chmod +x` the file, then run it |
+| Windows (x86-64) | `NodeHop-…-windows-x86_64.zip` | unzip, run `NodeHop.exe` |
+| macOS (Apple silicon) | `NodeHop-…-macos-arm64.zip` | unzip, open `NodeHop.app` |
+
+The packages are not signed, so Windows and macOS warn at the first start (Windows: **More info → Run anyway**; macOS: try to open the app once, then **System Settings → Privacy & Security → Open Anyway**). A package does not update itself; download the newer one from the releases page. `SHA256SUMS.txt` holds the checksums.
+
+**From source** (updates itself from GitHub): you need **Python 3.10+** and **Git**.
 
 ```bash
 git clone https://github.com/tugbey89/NodeHop.git
