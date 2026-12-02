@@ -123,7 +123,7 @@ def _run(runner, command: str, timeout: Optional[float] = None,
     trans = runner.get_transport()
     if trans is None or not trans.is_active():
         raise DirectUnavailable("connection closed")
-    chan = trans.open_session(timeout=15)
+    chan = runner.open_session(15, trans)
     handler = None
     try:
         handler = paramiko.agent.AgentRequestHandler(chan)

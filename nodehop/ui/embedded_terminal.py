@@ -560,7 +560,7 @@ class EmbeddedTerminalWidget(QWidget):
             init += f"; cd -- {shlex.quote(start_dir)}"
 
         def work():
-            channel = transport.open_session(timeout=20)
+            channel = self.conn.open_session(20, transport)
             channel.get_pty(term="xterm-256color", width=120, height=32)
             channel.invoke_shell()
             channel.send(init + "\n")

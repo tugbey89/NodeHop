@@ -269,11 +269,19 @@ class SlurmJobMonitorWidget(QWidget):
         if jid not in self._notified:
             self._notified.append(jid)
 
-    def _save_finished(self):
+    def _save_finished(self, added=(), removed=()):
+        """Write only what changed: another window or tab on the same server has its own copy
+        of the list, and must not bring back jobs removed here (or drop jobs added here)."""
         if not self._origin:
             return
         store = _load_finished_store()
-        jobs = list(self._finished.values())[-MAX_FINISHED_PER_SERVER:]
+        saved = {str(j.get("id")): j for j in store.get(self._origin, []) if isinstance(j, dict) and j.get("id")}
+        for jid in removed:
+            saved.pop(jid, None)
+        for job in added:
+            saved.pop(job["id"], None)
+            saved[job["id"]] = job
+        jobs = list(saved.values())[-MAX_FINISHED_PER_SERVER:]
         if jobs:
             store[self._origin] = jobs
         else:
@@ -347,7 +355,7 @@ class SlurmJobMonitorWidget(QWidget):
         done["finished_at"] = time.time()
         self._finished.pop(jid, None)
         self._finished[jid] = done
-        self._save_finished()
+        self._save_finished(added=[done])
         self._render()
         if jid in self._notified:
             return
@@ -468,7 +476,7 @@ class SlurmJobMonitorWidget(QWidget):
                 self._finished.pop(job["id"], None)
                 self._finished[job["id"]] = job
                 self._remember_notified(job["id"])
-            self._save_finished()
+            self._save_finished(added=items)
             self._save_active(self._tracked_jobs())
             self._render()
 
@@ -500,19 +508,22 @@ class SlurmJobMonitorWidget(QWidget):
         if item is None or not item.data(FINISHED_ROLE):
             return
         self._finished.pop(item.text(), None)
-        self._save_finished()
+        self._save_finished(removed=[item.text()])
         self._render()
 
     def _clear_finished(self):
         if not self._finished:
             return
+        # Refreshing goes on behind the question: only remove the jobs it is about
+        jids, origin = list(self._finished), self._origin
         reply = QMessageBox.question(
-            self, "Clear finished jobs", f"Remove {len(self._finished)} finished job(s) from this list?",
+            self, "Clear finished jobs", f"Remove {len(jids)} finished job(s) from this list?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
-        if reply != QMessageBox.StandardButton.Yes:
+        if reply != QMessageBox.StandardButton.Yes or origin != self._origin:
             return
-        self._finished.clear()
-        self._save_finished()
+        for jid in jids:
+            self._finished.pop(jid, None)
+        self._save_finished(removed=jids)
         self._render()
 
     def _update_clear_button(self):
@@ -522,6 +533,7 @@ class SlurmJobMonitorWidget(QWidget):
         self._conn_gen += 1
         self._is_refreshing = False
         self.btn_refresh.setEnabled(True)
+        self._checking.clear()  # lookups of the old connection never report back (also on auto reconnect)
         if connected:
             self._load_finished()
             self._active = []
@@ -539,7 +551,6 @@ class SlurmJobMonitorWidget(QWidget):
             self._finished = {}
             self._unconfirmed = {}
             self._gone_misses = {}
-            self._checking.clear()
             self._origin = ""
             self._update_clear_button()
 
@@ -645,11 +656,11 @@ class SlurmJobMonitorWidget(QWidget):
         first, self._first_refresh = self._first_refresh, False
         self._prev_jobs = current_jobs
         self._active = data_lines
-        before = list(self._finished)
-        for jid in current_jobs:  # a requeued job is active again
+        requeued = [jid for jid in current_jobs if jid in self._finished]
+        for jid in requeued:  # a requeued job is active again
             self._finished.pop(jid, None)
-        if list(self._finished) != before:
-            self._save_finished()
+        if requeued:
+            self._save_finished(removed=requeued)
         if not first:
             # on the first listing the away report saves it; unconfirmed jobs are kept so a
             # restart still checks how they ended

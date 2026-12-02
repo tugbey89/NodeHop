@@ -51,7 +51,7 @@ class TailWorker(QThread):
             if transport is None or not transport.is_active():
                 self.stopped_signal.emit("SSH session is no longer active.")
                 return
-            channel = transport.open_session(timeout=10)
+            channel = self.conn.open_session(10, transport)
             with self._chan_lock:
                 self._channel = channel
             if self._stop.is_set():

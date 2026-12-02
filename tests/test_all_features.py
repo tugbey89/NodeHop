@@ -814,7 +814,7 @@ class TestBugFixRegressions(unittest.TestCase):
         chan.recv_stderr_ready.return_value = False
         src_trans = MagicMock()
         src_trans.is_active.return_value = True
-        src_trans.open_session.return_value = chan
+        src_conn.open_session.return_value = chan
         src_conn.get_transport.return_value = src_trans
 
         def cancelled():
@@ -1157,6 +1157,184 @@ class TestBugFixRegressions(unittest.TestCase):
             self.assertTrue(any("777" in m for m in reports), reports)
             mon.close()
         shutil.rmtree(cfg, ignore_errors=True)
+
+    def _slurm_env(self):
+        """(monitor factory, squeue/sacct answers, finished-job ids on disk); run_async is queued."""
+        import json as _json
+        from pathlib import Path
+        from nodehop.ui import slurm_monitor as sm
+
+        cfg = Path(tempfile.mkdtemp(prefix="slurm_cfg_"))
+        self.addCleanup(shutil.rmtree, cfg, ignore_errors=True)
+        answers = {"squeue": "", "sacct": "COMPLETED|2:00\n", "away": "", "hold": False}
+        pending, busy = [], []
+
+        def fake_run_async(fn, on_result=None, on_error=None, owner=None):
+            if answers["hold"] and "_job_left_queue" in fn.__qualname__:
+                return  # the answer never arrives
+            pending.append((fn, on_result))
+            if busy:
+                return
+            busy.append(1)
+            while pending:
+                f, cb = pending.pop(0)
+                cb(f())
+            busy.clear()
+
+        def exec_command(cmd, timeout=30):
+            kind = "squeue" if cmd.startswith("squeue") else "sacct" if cmd.startswith("sacct") else "away"
+            return 0, answers[kind], ""
+
+        for name, value in (("ACTIVE_JOBS_FILE", cfg / "a.json"), ("FINISHED_JOBS_FILE", cfg / "f.json"),
+                            ("run_async", fake_run_async)):
+            p = patch.object(sm, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+        def monitor():
+            conn = MagicMock()
+            conn.is_connected = True
+            conn.current_site_info = {"host": "h", "port": 22, "username": "u"}
+            conn.exec_command.side_effect = exec_command
+            mon = sm.SlurmJobMonitorWidget(conn)
+            mon._send_system_notification = lambda *_a: None
+            self.addCleanup(mon.close)
+            return mon
+
+        def on_disk():
+            return [j["id"] for j in _json.loads((cfg / "f.json").read_text()).get("u@h:22", [])]
+
+        return monitor, answers, on_disk
+
+    @staticmethod
+    def _squeue(*ids):
+        return "".join(f"{i}|calc|short|u|RUNNING|1:00|1|n01|/w\n" for i in ids)
+
+    def test_slurm_job_end_seen_after_auto_reconnect_cut_off_a_check(self):
+        """squeue leaves a running job out once, and an automatic reconnect (no disconnected
+        state in between) cuts off the check: its real end later must still be noticed."""
+        monitor, answers, _ = self._slurm_env()
+        mon = monitor()
+        answers["squeue"] = self._squeue("1")
+        mon.set_connected_state(True)
+        answers.update(squeue="", hold=True)
+        mon.refresh_jobs()
+        answers.update(squeue=self._squeue("1"), hold=False)
+        mon.set_connected_state(True)
+        answers["squeue"] = ""
+        mon.refresh_jobs()
+        self.assertEqual(list(mon._finished), ["1"])
+        self.assertEqual(mon._unconfirmed, {})
+
+    def test_slurm_clear_finished_keeps_job_that_ended_behind_the_question(self):
+        from nodehop.ui import slurm_monitor as sm
+        monitor, answers, on_disk = self._slurm_env()
+        mon = monitor()
+        answers["squeue"] = self._squeue("1", "2")
+        mon.set_connected_state(True)
+        answers["squeue"] = self._squeue("2")
+        mon.refresh_jobs()
+        with patch.object(sm.QMessageBox, "question", return_value=sm.QMessageBox.StandardButton.No):
+            mon.btn_clear_finished.click()
+        self.assertEqual(list(mon._finished), ["1"])
+
+        def question(*_a):
+            answers["squeue"] = ""
+            mon.refresh_jobs()  # job 2 ends while the question is open
+            return sm.QMessageBox.StandardButton.Yes
+
+        with patch.object(sm.QMessageBox, "question", side_effect=question):
+            mon.btn_clear_finished.click()
+        self.assertEqual(list(mon._finished), ["2"])
+        self.assertEqual(on_disk(), ["2"])
+        with patch.object(sm.QMessageBox, "question", return_value=sm.QMessageBox.StandardButton.Yes):
+            mon.btn_clear_finished.click()
+        self.assertEqual((mon.table.rowCount(), on_disk()), (0, []))
+        self.assertFalse(mon.btn_clear_finished.isEnabled())
+
+    def test_slurm_cleared_jobs_stay_cleared_with_two_windows(self):
+        from nodehop.ui import slurm_monitor as sm
+        monitor, answers, on_disk = self._slurm_env()
+        a, b = monitor(), monitor()
+        answers["squeue"] = self._squeue("1", "2")
+        a.set_connected_state(True)
+        b.set_connected_state(True)
+        answers["squeue"] = self._squeue("2")
+        a.refresh_jobs()
+        b.refresh_jobs()
+        with patch.object(sm.QMessageBox, "question", return_value=sm.QMessageBox.StandardButton.Yes):
+            a.btn_clear_finished.click()
+        self.assertEqual(on_disk(), [])
+        answers["squeue"] = ""
+        a.refresh_jobs()
+        b.refresh_jobs()
+        self.assertEqual(on_disk(), ["2"])
+
+    def test_idle_sftp_pool_never_blocks_commands(self):
+        """A burst of small transfers leaves idle SFTP sessions that fill the server's session
+        limit (MaxSessions): squeue & co. must still get a channel, not fail until disconnect."""
+        import socket
+        import threading
+        import paramiko
+        from nodehop.sftp_engine import SftpConnection
+
+        limit = 4
+
+        class Server(paramiko.ServerInterface):
+            transport = None
+
+            def check_auth_password(self, username, password):
+                return paramiko.AUTH_SUCCESSFUL
+
+            def check_channel_request(self, kind, chanid):
+                if len(self.transport._channels.values()) >= limit:
+                    return paramiko.OPEN_FAILED_CONNECT_FAILED  # like OpenSSH over MaxSessions
+                return paramiko.OPEN_SUCCEEDED
+
+            def check_channel_exec_request(self, channel, command):
+                def reply():
+                    channel.sendall(b"JOBID\n")
+                    channel.send_exit_status(0)
+                    channel.close()
+                threading.Timer(0.05, reply).start()
+                return True
+
+        a, b = socket.socketpair()
+        st = paramiko.Transport(a)
+        st.add_server_key(paramiko.RSAKey.generate(2048))
+        st.set_subsystem_handler("sftp", paramiko.SFTPServer)
+        srv = Server()
+        srv.transport = st
+        st.start_server(server=srv, event=threading.Event())
+        ct = paramiko.Transport(b)
+        conn = SftpConnection()
+        try:
+            ct.connect(username="u", password="p")
+            conn.target_transport = ct
+            conn.is_connected = True
+            conn.sftp = conn.open_sftp_client()
+            clients = [conn.acquire_sftp() for _ in range(limit - 1)]
+            self.assertTrue(all(clients))
+            self.assertIsNone(conn.open_sftp_client())  # the server is full
+            # all busy: fails with the server's answer, takes nothing away from the transfers
+            with patch.object(SftpConnection, "SESSION_WAIT", 0.3):
+                with self.assertRaises(paramiko.ChannelException):
+                    conn.exec_command("squeue", timeout=5)
+            self.assertTrue(all(not c.get_channel().closed for c in clients))
+            # a transfer that ends while a command waits gives its channel to that command
+            threading.Timer(0.3, conn.release_sftp, args=(clients[0],)).start()
+            self.assertEqual(conn.exec_command("squeue", timeout=5), (0, "JOBID\n", ""))
+            # idle pooled sessions make room (the browsing session stays open)
+            extra = conn.acquire_sftp()
+            for c in clients[1:] + [extra]:
+                conn.release_sftp(c)
+            self.assertEqual(len(conn._pool), limit - 1)
+            self.assertEqual(conn.exec_command("squeue", timeout=5), (0, "JOBID\n", ""))
+            self.assertFalse(conn.sftp.get_channel().closed)
+            self.assertEqual(conn._session_waiters, 0)
+        finally:
+            conn.close()
+            st.close()
 
     def test_embedded_terminal_shell_gen_drops_stale_callback(self):
         from nodehop.ui.embedded_terminal import EmbeddedTerminalWidget

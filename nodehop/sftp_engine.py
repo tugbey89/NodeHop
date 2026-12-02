@@ -580,6 +580,7 @@ class SftpConnection:
         # Pool of idle SFTP sessions reused by the transfer workers.
         self._pool: List[paramiko.SFTPClient] = []
         self._pool_lock = threading.Lock()
+        self._session_waiters = 0  # open_session() calls waiting for a channel of the pool
         self._connect_lock = threading.Lock()  # serializes connect() attempts
         self.keepalive_interval = 30
 
@@ -956,6 +957,46 @@ class SftpConnection:
         except Exception:
             return None
 
+    SESSION_WAIT = 3.0  # seconds open_session() keeps trying when the server has no free channel
+
+    def open_session(self, timeout: float = 30, transport: Optional[paramiko.Transport] = None) -> paramiko.Channel:
+        """Opens a session channel for a command or shell.
+
+        Servers limit the channels per connection (OpenSSH: MaxSessions, 10 by default), and
+        idle pooled SFTP sessions count. When the server refuses, idle ones are closed to make
+        room, so finished transfers never keep commands (squeue, terminal) from running."""
+        trans = transport or self.get_transport()
+        if trans is None or not trans.is_active():
+            raise RuntimeError("SSH session is no longer active.")
+        waiting = False
+        deadline = 0.0
+        try:
+            while True:
+                try:
+                    return trans.open_session(timeout=timeout)
+                except paramiko.ChannelException as e:
+                    if e.code not in (2, 4):  # only "connect failed" / "resource shortage"
+                        raise
+                    now = time.monotonic()
+                    if not waiting:
+                        waiting = True
+                        deadline = now + min(self.SESSION_WAIT, timeout)
+                        with self._pool_lock:
+                            self._session_waiters += 1
+                    elif now >= deadline:
+                        raise
+                with self._pool_lock:
+                    # (a retry soon after may still be refused: the server frees the channel
+                    # once its sftp process has exited)
+                    idle = self._pool.pop() if self._pool and trans is self.get_transport() else None
+                if idle is not None:
+                    self._close_objects([idle])
+                time.sleep(0.1)
+        finally:
+            if waiting:
+                with self._pool_lock:
+                    self._session_waiters -= 1
+
     def acquire_sftp(self, open_new: bool = True) -> Optional[paramiko.SFTPClient]:
         """Returns a dedicated SFTP session (reused from the pool when possible).
         ``open_new=False``: only a pooled one, never a new channel (None if none is free)."""
@@ -984,7 +1025,8 @@ class SftpConnection:
             trans = chan.get_transport() if chan is not None else None
             if chan is not None and not chan.closed and trans is not None and trans.is_active():
                 with self._pool_lock:
-                    if self.is_connected and trans is self.get_transport() and len(self._pool) < 10:
+                    if (self.is_connected and trans is self.get_transport() and len(self._pool) < 10
+                            and not self._session_waiters):  # (a command waits for this channel)
                         self._pool.append(client)
                         return
         try:
@@ -1277,7 +1319,7 @@ class SftpConnection:
         if trans is None or not trans.is_active():
             raise RuntimeError("SSH session is no longer active.")
 
-        channel = trans.open_session(timeout=timeout)
+        channel = self.open_session(timeout, trans)
         try:
             channel.settimeout(1.0)
             channel.exec_command(cmd)
