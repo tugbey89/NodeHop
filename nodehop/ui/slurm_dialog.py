@@ -25,14 +25,23 @@ class HpcToolsDialog(QDialog):
     """
 
     def __init__(self, sftp_connection, parent=None):
-        super().__init__(parent)
+        # A real window, not a dialog: window managers (GNOME) refuse to minimize or
+        # maximize dialog-type windows, whatever button hints they carry.
+        super().__init__(parent, Qt.WindowType.Window)
         self.conn = sftp_connection
+        self._server = self._current_server()
         self._running = False
         self._history = []
         self._hist_idx = 0
-        self.setWindowTitle("HPC & SLURM console")
+        host, _port, user = self._server
+        where = f"{user}@{host}" if user else host
+        self.setWindowTitle(f"HPC & SLURM console - {where}" if where else "HPC & SLURM console")
         self.resize(860, 540)
         self._init_ui()
+
+    def _current_server(self):
+        info = getattr(self.conn, "current_site_info", None) or {}
+        return info.get("host") or "", info.get("port"), info.get("username") or ""
 
     def _init_ui(self):
         layout = QVBoxLayout(self)
@@ -129,6 +138,11 @@ class HpcToolsDialog(QDialog):
             return
         if not self.conn.is_connected:
             QMessageBox.warning(self, "No connection", "Connect to a cluster to run commands.")
+            return
+        # The console stays open while the tab can be connected elsewhere
+        if self._current_server() != self._server:
+            QMessageBox.warning(self, "Different server",
+                                "The tab is now connected to another server. Open the console again to run commands there.")
             return
         pal = theme.current()
         self._append_html(f"<br><span style='color:{pal['accent']}; font-weight:600'>$ {html.escape(cmd)}</span><br>")

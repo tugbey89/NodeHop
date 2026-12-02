@@ -20,7 +20,9 @@ class DirectoryDiffDialog(QDialog):
     and lets the user selectively synchronize them.
     """
     def __init__(self, local_dir: str, remote_dir: str, sftp_conn, transfer_worker, parent=None):
-        super().__init__(parent)
+        # A real window, not a dialog: window managers (GNOME) refuse to minimize or
+        # maximize dialog-type windows, whatever button hints they carry.
+        super().__init__(parent, Qt.WindowType.Window)
         self.local_dir = local_dir
         self.remote_dir = remote_dir
         self.conn = sftp_conn

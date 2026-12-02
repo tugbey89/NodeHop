@@ -300,7 +300,9 @@ class FileEditorDialog(QDialog):
     file_saved = pyqtSignal(str, bool) # path, is_remote
 
     def __init__(self, file_path: str, is_remote: bool, sftp_conn=None, parent=None):
-        super().__init__(parent)
+        # A real window, not a dialog: window managers (GNOME) refuse to minimize or
+        # maximize dialog-type windows, whatever button hints they carry.
+        super().__init__(parent, Qt.WindowType.Window)
         self.file_path = file_path
         self.is_remote = is_remote
         self.conn = sftp_conn

@@ -143,7 +143,9 @@ class LiveLogDialog(QDialog):
     simulation progress, and SLURM stdout logs.
     """
     def __init__(self, file_path: str, sftp_conn, parent=None):
-        super().__init__(parent)
+        # A real window, not a dialog: window managers (GNOME) refuse to minimize or
+        # maximize dialog-type windows, whatever button hints they carry.
+        super().__init__(parent, Qt.WindowType.Window)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.file_path = file_path
         self.conn = sftp_conn

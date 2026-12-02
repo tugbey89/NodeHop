@@ -889,10 +889,8 @@ class MainWindow(QMainWindow):
                                     "Connect to a cluster first to use the SLURM / HPC console.")
             return
         dlg = HpcToolsDialog(self.conn, self)
-        try:
-            dlg.exec()
-        finally:
-            dlg.deleteLater()
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        dlg.show()
 
     def check_remote_quota(self, show_dialog: bool = False, s: Optional[Session] = None):
         s = s or self.session

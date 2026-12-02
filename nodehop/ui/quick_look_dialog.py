@@ -74,7 +74,9 @@ class ImagePreviewDialog(QDialog):
     (both remote and local) without manual download.
     """
     def __init__(self, file_path: str, is_remote: bool, sftp_conn=None, parent=None):
-        super().__init__(parent)
+        # A real window, not a dialog: window managers (GNOME) refuse to minimize or
+        # maximize dialog-type windows, whatever button hints they carry.
+        super().__init__(parent, Qt.WindowType.Window)
         self.file_path = file_path
         self.is_remote = is_remote
         self.conn = sftp_conn
@@ -233,7 +235,9 @@ class DataTableDialog(QDialog):
         """The dialog shows itself once the file is parsed. If the file is not tabular
         (a log that happens to end in .dat, say), it calls on_not_tabular(file_path)
         instead and deletes itself without ever appearing."""
-        super().__init__(parent)
+        # A real window, not a dialog: window managers (GNOME) refuse to minimize or
+        # maximize dialog-type windows, whatever button hints they carry.
+        super().__init__(parent, Qt.WindowType.Window)
         self.file_path = file_path
         self.is_remote = is_remote
         self.conn = sftp_conn

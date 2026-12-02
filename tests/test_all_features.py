@@ -1434,6 +1434,27 @@ class TestBugFixRegressions(unittest.TestCase):
         pane.open_quick_look({"name": "data.csv", "path": "/home/u/data.csv", "is_dir": False})
         for dlg in pane.window().findChildren(ImagePreviewDialog) + pane.window().findChildren(DataTableDialog) + pane.window().findChildren(LiveLogDialog):
             self.assertTrue(dlg.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose))
+            # dialog-type windows cannot be minimized / maximized under GNOME
+            self.assertEqual(dlg.windowType(), Qt.WindowType.Window)
+            dlg.close()
+
+        # The HPC console outlives a reconnect: it must not run commands on another server
+        from nodehop.ui.slurm_dialog import HpcToolsDialog
+        from nodehop.ui.slurm_monitor import JobDetailsDialog
+        hpc = HpcToolsDialog(conn)
+        self.assertEqual(hpc.windowTitle(), "HPC & SLURM console - u@hpc")
+        with patch("nodehop.ui.slurm_dialog.run_async") as run_mock, \
+             patch.object(QMessageBox, "warning") as warn_mock:
+            hpc.run_command("squeue")
+            run_mock.assert_called_once()
+            hpc._set_running(False)
+            conn.current_site_info = dict(conn.current_site_info, host="other")
+            hpc.run_command("scancel 1")
+            run_mock.assert_called_once()
+            warn_mock.assert_called_once()
+        details = JobDetailsDialog("1", "JobId=1")
+        for dlg in (hpc, details):
+            self.assertEqual(dlg.windowType(), Qt.WindowType.Window)
             dlg.close()
 
         with tempfile.TemporaryDirectory() as td:

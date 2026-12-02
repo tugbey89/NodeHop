@@ -62,7 +62,9 @@ def _state_level(state: str) -> str:
 class JobDetailsDialog(QDialog):
     """Shows raw scontrol show job output for a selected SLURM job."""
     def __init__(self, job_id: str, details_text: str, parent=None):
-        super().__init__(parent)
+        # A real window, not a dialog: window managers (GNOME) refuse to minimize or
+        # maximize dialog-type windows, whatever button hints they carry.
+        super().__init__(parent, Qt.WindowType.Window)
         self.setWindowTitle(f"ℹ️ SLURM Job Details: {job_id}")
         self.resize(700, 480)
 
@@ -827,10 +829,8 @@ class SlurmJobMonitorWidget(QWidget):
             if gen != self._conn_gen or origin != self._origin:
                 return
             dlg = JobDetailsDialog(job_id, details, parent=self.window())
-            try:
-                dlg.exec()
-            finally:
-                dlg.deleteLater()
+            dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+            dlg.show()
 
         def failed(msg):
             if gen != self._conn_gen or origin != self._origin:
