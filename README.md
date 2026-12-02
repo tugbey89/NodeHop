@@ -3,11 +3,13 @@
 <div align="center">
   <img src="assets/logo.svg" alt="NodeHop logo" width="180" />
   <p><strong>Fast, modern dual-pane SFTP client &amp; HPC workspace with ProxyJump, server-to-server copy, embedded SSH terminal, and live SLURM monitoring.</strong></p>
+  <p>Linux · Windows · macOS &nbsp;|&nbsp; Python 3.10+ &nbsp;|&nbsp; PyQt6</p>
+  <p><a href="#-features">Features</a> · <a href="#-quick-start">Quick Start</a> · <a href="docs/REMOTE_ACCESS_GUIDE.md">Remote Access Guide</a></p>
 </div>
 
 ---
 
-**NodeHop** is a cross-platform desktop SFTP client built specifically for researchers, engineers, and computational scientists working with HPC clusters (TRUBA, UHeM, university computing labs, and cloud servers). It combines **multi-hop SSH Jump Host (ProxyJump)** tunneling, **server-to-server transfers**, **in-place code editing**, an **embedded SSH/local terminal**, **live SLURM job monitoring**, and a **guided interactive onboarding tour** in one clean interface.
+**NodeHop** is a cross-platform desktop SFTP client built specifically for researchers, engineers, and computational scientists working with HPC clusters (TRUBA, UHeM, university computing labs, and cloud servers). It combines **multi-hop SSH Jump Host (ProxyJump)** tunneling, **2FA / interactive login**, **server-to-server transfers**, **in-place code editing**, an **embedded SSH/local terminal**, **live SLURM job monitoring**, and a **guided interactive onboarding tour** in one clean interface.
 
 ---
 
@@ -19,13 +21,16 @@
   - Transfers stream purely in memory — files never touch the intermediate computer's disk.
   - **Proxy command** (OpenSSH `ProxyCommand`, with `%h` / `%p` / `%r`) for SOCKS proxies, `ssh -W` chains or custom tunnels, alone or to reach the jump host.
 * **Logon Types (per server and per jump host):**
-  - **Password**, **SSH Key** (with OpenSSH `<key>-cert.pub` certificates; falls back to the agent and `~/.ssh/id_*`), **SSH Agent** (ssh-agent / Pageant only), **Ask for password** (asked once, kept in memory, never saved).
-  - **Interactive (2FA / verification code)** for clusters with two-factor login: every question of the server (password, one-time code, Duo…) is asked in a window. A saved password answers the password question so only the code is typed.
+  - **Password**, **SSH Key** (with OpenSSH `<key>-cert.pub` certificates; falls back to the agent and `~/.ssh/id_*`), **SSH Agent** (keys in your SSH agent only), **Ask for password** (asked once, kept in memory, never saved).
+  - **Interactive (2FA / verification code)** for clusters with two-factor login: every question of the server (password, one-time code…) is asked in a window. A saved password answers the password question so only the code is typed.
   - Servers that accept the SSH key and *then* ask for a code (`publickey,keyboard-interactive`) are handled with SSH Key / Agent too.
-  - Kerberos (GSSAPI) is not supported by the SSH library (Paramiko 4+); such clusters usually accept Interactive login, and the desktop SSH terminal uses your system `ssh` (and its Kerberos ticket).
+  - Kerberos (GSSAPI) is not supported by the SSH library NodeHop uses; such clusters usually accept Interactive login, and the desktop SSH terminal uses your system `ssh` (and its Kerberos ticket).
 * **`~/.ssh/config` Support:**
   - **Import ~/.ssh/config** in the Site Manager adds a site for every `Host` alias.
   - Per site, **Apply ~/.ssh/config** reads `HostName`, `User`, `Port`, `IdentityFile`, `CertificateFile`, `ProxyJump` (multi-hop too) and `ProxyCommand` at every connect, like the `ssh` command.
+* **Host Key Verification:**
+  - Keys in `~/.ssh/known_hosts` are honored; the key of a new server is stored on first connection.
+  - Clusters with several login nodes behind one name can have several keys. When a known server shows a key that is not stored yet, NodeHop shows the fingerprints and asks before trusting it.
 * **Multi-Server Connection Tabs (`Ctrl+Shift+T` / `Ctrl+W`):**
   - Open multiple clusters side by side, each in its own independent tab with separate local/remote panes, transfer queue, activity log, SSH terminal, SLURM monitor, and automatic reconnect watchdog.
 * **Server-to-Server Copy (Mount a Second Computer on the Left):**
@@ -33,11 +38,12 @@
   - Copies files **directly server-to-server** using SSH agent forwarding when possible, or relays cleanly in memory otherwise.
 * **Site Manager (`Ctrl+S`):**
   - Organize clusters into folder groups, configure per-site local and remote start directories, test connections before saving, and mark favorite clusters to auto-connect at startup (**File → Startup connections…**).
-  - **Export & Import** site lists across machines, restore from automatic timestamped backups, and **auto-import** existing profiles from FileZilla (`sitemanager.xml`, including its Ask for password / Interactive / Key file logon types).
+  - **Export & Import** site lists across machines (passwords are left out unless you include them), and restore from automatic timestamped backups.
 
 ### File Browsing, Editing & Inspection
 * **Dual-Pane Browser with Breadcrumbs & Auto-Refresh:**
   - Drag & drop files and folders between panes, onto parent breadcrumb segments, or directly from your desktop file manager — or copy/paste across panes with `Ctrl+C` / `Ctrl+V`.
+  - Drag items onto a folder in the same pane to move them there.
   - Pinned **`..`** parent row stays accessible at the top even in directories with thousands of files, and both panes auto-refresh as files arrive or change.
 * **Per-Server Bookmarks (`Ctrl+B`) & Instant Row Filter (`Ctrl+F`):**
   - Save frequently used folders with one click; remote bookmarks are stored separately per server, and `Ctrl+B` works from anywhere in the window (except inside the terminal).
@@ -46,24 +52,25 @@
   - Edit local or remote files without manual downloading and re-uploading.
   - Syntax highlighting for Python, Bash/Shell/SLURM, C/C++, Fortran, JSON, YAML, and Markdown, plus line numbers, search & replace (`Ctrl+F`), and direct `Ctrl+S` save.
 * **Quick Look Preview (`Space`) & Live Logs (`tail -f`):**
-  - Press **`Space`** for instant preview of images (PNG, JPG, SVG, BMP with zoom/fit) and tabular files (CSV, TSV with numeric sorting and search).
+  - Press **`Space`** for instant preview of images (PNG, JPG, GIF, WebP, SVG, BMP, ICO with zoom/fit) and tabular files (CSV, TSV, tabular DAT with numeric sorting and search).
   - Right-click any remote `.log`, `.out`, or `.err` file to stream live output with auto-scroll and pause/resume.
 * **Remote Archive & Extract:**
   - Compress selected remote files/folders into `.tar.gz` or `.zip` directly on the server, or extract archives in place with one click.
 * **One-Click Terminal & File Manager Sync (`Ctrl+G` / `Ctrl+L`):**
   - **Remote (`Ctrl+G`):** Jump straight to your open SSH terminal's current working directory on the cluster (cycles across multiple open terminals), or open a desktop SSH terminal right in the current remote folder.
-  - **Local (`Ctrl+L`):** Jump straight to the folder open in your desktop file manager (Nautilus, Dolphin, Finder, Explorer).
+  - **Local (`Ctrl+L`):** Jump straight to the folder open in your desktop file manager.
 
 ### Transfers, Embedded Terminal & HPC / SLURM Tools
 * **Resumable Multi-Channel Transfer Queue:**
   - Non-blocking background queue with live progress bars, throughput (MB/s), and ETA.
   - Adaptive concurrency: large files (≥ 100 MB) transfer exclusively for peak speed; small files batch up to 10 in parallel. Interrupted transfers resume automatically from their byte offset.
-  - Server-side operations (compress, extract, delete, copy) are tracked right alongside transfers.
+  - Downloads ask before replacing existing files or folders: **Overwrite**, **Skip existing** (when only some exist), or **Cancel**.
+  - Server-side operations (compress, extract, delete, copy, move) are tracked right alongside transfers.
 * **Built-In Interactive Terminal:**
   - Embedded terminal right inside the bottom panel supporting your remote server, a mounted left-side server, **and** a local shell on your computer — all switchable in one tab, with right-click menu and independent color schemes (**View → Terminal colors**).
 * **Live SLURM Job Monitor & Notifications:**
   - Real-time `squeue -u $USER` tracking, `scontrol` job inspection, right-click actions to jump directly to a job's working directory or open a terminal there, and persistent finished-job history.
-  - In-window toast notifications when jobs start or finish — including **away reports** for jobs that finished while disconnected — all saved in the header **Notification History** bell.
+  - Desktop and in-window notifications when jobs start or finish — including **away reports** for jobs that finished while disconnected — all saved in the header **Notification History** bell.
   - Also monitors SLURM jobs on a mounted left-side server when active.
 * **HPC Console (`Ctrl+T`) & Remote Disk Quota:**
   - Quick cluster snapshots for `squeue -u $USER`, `sinfo`, `nvidia-smi`, and `df -h`, plus a clickable real-time disk/quota indicator in the status bar.
@@ -74,7 +81,7 @@
 * **Light / Dark Themes & Custom Accent Colors:**
   - Switch between Light and Dark modes anytime, choose from **10 accent colors** under **View → Accent color**, or keep **"Different every day"** so the interface and desktop/dock launcher icon automatically refresh each weekday.
 * **One-Click Self-Update (`Help → Check for updates…`):**
-  - Checks GitHub for newer releases and updates & restarts NodeHop in one click (safely skipping updates if you have uncommitted local edits).
+  - Checks GitHub for new commits (also at startup, unless turned off) and updates & restarts NodeHop in one click. Needs Git and a cloned copy; nothing is changed if you have uncommitted local edits or your own commits.
 
 ---
 
@@ -84,11 +91,14 @@
 | :--- | :--- |
 | `Ctrl+S` | Open Site Manager |
 | `Ctrl+Shift+T` / `Ctrl+W` | New connection tab / Close current tab |
+| `Ctrl+Shift+D` / `Ctrl+Q` | Disconnect / Quit |
+| `Ctrl+C` / `Ctrl+V` | Copy / Paste files within or across panes |
+| `Backspace` / `Alt+Up` | Go to the parent folder |
 | `Ctrl+B` | Open Bookmarks for the active pane (per-server on remote) |
 | `Ctrl+F` | Toggle instant row filter bar |
 | `Ctrl+Shift+L` | Edit path bar directly |
 | `F4` / `Ctrl+E` | Edit selected file in place |
-| `Space` | Quick Look preview (images & CSV/TSV tables) |
+| `Space` | Quick Look preview (images & CSV/TSV/DAT tables) |
 | `F2` / `Delete` | Rename / Delete selected items |
 | `Ctrl+Shift+N` / `Ctrl+Alt+N` | Create new folder / Create new file |
 | `Ctrl+G` | Remote: jump to open SSH terminal folder |
@@ -101,7 +111,20 @@
 
 ## 🚀 Quick Start
 
-### 1. Launch NodeHop
+### 1. Get NodeHop
+
+You need **Python 3.10+** and **Git**.
+
+```bash
+git clone https://github.com/tugbey89/NodeHop.git
+cd NodeHop
+```
+
+The launcher below creates a `.venv` and installs everything in [requirements.txt](requirements.txt) into it on first run.
+
+---
+
+### 2. Launch NodeHop
 
 **Linux:**
 ```bash
@@ -116,15 +139,17 @@ platforms\windows\run.bat
 ```
 See [platforms/windows/README.md](platforms/windows/README.md) for Windows details (including taskbar pinning).
 
-**macOS:**
+**macOS** (implemented, not yet verified on a real Mac):
 ```bash
 ./platforms/macos/run.command
 ```
+See [platforms/macos/README.md](platforms/macos/README.md) for macOS details.
+
 See [platforms/README.md](platforms/README.md) for per-OS launcher notes.
 
 ---
 
-### 2. Connect to a Cluster
+### 3. Connect to a Cluster
 
 1. Launch **NodeHop** (on first run, you can take the 2-minute interactive tour or press `F1` anytime).
 2. Click **Site Manager** in the header (or press `Ctrl+S`).
@@ -133,10 +158,20 @@ See [platforms/README.md](platforms/README.md) for per-OS launcher notes.
 
 ---
 
-### 3. Local Testing
+### 4. Local Testing
 
-To try NodeHop locally without connecting to an external cluster:
-```bash
-./start_test_server.sh
-```
+To try NodeHop without an external cluster, launch it once (so the dependencies are installed), then start the test server in another terminal:
+
+| System | Command |
+| :--- | :--- |
+| Linux | `./start_test_server.sh` |
+| Windows | `platforms\windows\start_test_server.bat` |
+| macOS | `./platforms/macos/start_test_server.command` |
+
 Then open **Site Manager (`Ctrl+S`)** and connect to **"Local Test (Localhost / Test Server)"**.
+
+---
+
+## 🔒 Settings & Saved Passwords
+
+Settings and saved sites are kept in `~/.config/nodehop/` on every system. Saved passwords and key passphrases are stored **unencrypted** in `sites.json` (and in its automatic backups), in a file readable only by your user on Linux and macOS. To keep nothing on disk, use **SSH Agent**, **Ask for password**, or **Interactive** without a saved password.

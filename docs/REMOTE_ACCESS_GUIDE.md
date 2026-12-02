@@ -1,13 +1,13 @@
 # NodeHop: Remote Cluster & HPC Direct Access Guide
 
-This guide explains how to use **NodeHop** to streamline file transfers to high-performance computing (HPC) clusters behind institution firewalls without slow screen-sharing tools like AnyDesk.
+This guide explains how to use **NodeHop** to streamline file transfers to high-performance computing (HPC) clusters behind institution firewalls without slow screen-sharing tools.
 
 ---
 
 ## 1. The Challenge
 
 * **Firewalls & Restricted Networks:** Universities and research centers protect computational clusters behind internal network segments inaccessible from the external Internet.
-* **Legacy Workarounds (AnyDesk / TeamViewer):** Researchers typically connect to a desktop PC inside the lab via screen sharing, and then use that lab PC to reach the cluster.
+* **Legacy Workarounds (Screen Sharing):** Researchers typically connect to a desktop PC inside the lab via screen sharing, and then use that lab PC to reach the cluster.
 * **Transfer Friction:** Transferring files through screen-sharing tools is slow, prone to timeouts with large datasets, and requires double storage and copying (Home -> Lab PC -> Cluster).
 
 ---
@@ -26,7 +26,7 @@ NodeHop provides native **SSH Jump Host (ProxyJump / Bastion)** support:
 Advantages:
 1. Files do not consume storage on the intermediate computer.
 2. Direct end-to-end memory streaming between your local system and the cluster.
-3. Dual-pane interface (FileZilla style) with drag-and-drop, multi-selection, and queue management.
+3. Dual-pane interface with drag-and-drop, multi-selection, and queue management.
 4. **Direct in-place editing:** Right-click any file and choose **Edit File (F4)** to edit on the cluster without manual downloading.
 5. **Terminal path synchronization:** Click **🧭 Sync Terminal (Ctrl+G)** to immediately navigate NodeHop to the directory where your active SSH terminal shell is working!
 
@@ -34,21 +34,17 @@ Advantages:
 
 ## 3. Remote Connectivity Options
 
-### Method A: Tailscale (Recommended - 2 Minutes Setup)
+### Method A: Private Mesh VPN (Recommended)
 
-**Tailscale** provides secure, zero-config WireGuard mesh networking that traverses NAT firewalls without open ports.
+A **mesh VPN** puts your computers on one private network, usually without opening any ports, even behind NAT. Use any one your institution allows.
 
-1. **Install Tailscale on the Lab PC:**
-   - Linux:
-     ```bash
-     curl -fsSL https://tailscale.com/install.sh | sh
-     sudo tailscale up
-     ```
-   - Note the assigned Tailscale IP (e.g. `100.x.y.z`).
+1. **Set up the VPN on the Lab PC:**
+   - Install it as its documentation describes and join your private network.
+   - Note the VPN IP the Lab PC gets (e.g. `100.x.y.z`).
 
-2. **Install Tailscale on your Home PC:**
-   - Log in with the same account.
-   - You can now reach the Lab PC directly using its `100.x.x.x` address.
+2. **Set up the same VPN on your Home PC:**
+   - Join the same private network.
+   - You can now reach the Lab PC directly using its VPN IP.
 
 3. **Configure in NodeHop:**
    - Open **Site Manager** (`Ctrl + S`).
@@ -57,7 +53,7 @@ Advantages:
      * **Target User:** Your cluster login and password/key.
    - Go to the **🔀 Jump Host** tab:
      * Check *"Connect through Intermediate Host (Jump Host / ProxyJump)"*.
-     * **Jump Host IP:** The Lab PC Tailscale IP (`100.x.y.z`).
+     * **Jump Host IP:** The Lab PC VPN IP (`100.x.y.z`).
      * **Jump User / Password:** The Lab PC credentials.
    - Click **Connect**!
 
