@@ -189,7 +189,7 @@ def parse_ssh_config_sites(path: Optional[Path] = None) -> List[Dict[str, Any]]:
     and has "use_ssh_config" on, so HostName, Port, IdentityFile, ProxyJump ... are read from
     the file at every connect (later edits of the file are followed)."""
     import getpass
-    from nodehop.sftp_engine import load_ssh_config, ssh_config_hosts
+    from nodehop.sftp_engine import load_ssh_config, ssh_config_hosts, _ssh_lookup
     cfg = load_ssh_config(path)
     sites = []
     try:
@@ -197,10 +197,7 @@ def parse_ssh_config_sites(path: Optional[Path] = None) -> List[Dict[str, Any]]:
     except Exception:
         local_user = ""
     for alias in ssh_config_hosts(cfg):
-        try:
-            found = cfg.lookup(alias)
-        except Exception:
-            continue
+        found = _ssh_lookup(cfg, alias)  # without a slow DNS question per alias
         sites.append({
             "id": "sshcfg_" + hashlib.sha1(alias.encode("utf-8")).hexdigest()[:10],
             "name": alias,

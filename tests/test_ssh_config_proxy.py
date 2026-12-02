@@ -111,7 +111,10 @@ class SshConfigTests(unittest.TestCase):
         with _tempfile.NamedTemporaryFile("w", suffix=".cfg", delete=False) as f:
             f.write(SSH_CONFIG.format(key=_KEY_FILE))
         try:
-            sites = parse_ssh_config_sites(Path(f.name))
+            with patch("socket.getfqdn", return_value="me.example") as fqdn, \
+                    patch("paramiko.config._addressfamily_host_lookup", return_value=None):
+                sites = parse_ssh_config_sites(Path(f.name))
+            self.assertFalse(fqdn.called)
         finally:
             os.remove(f.name)
         by_name = {s["name"]: s for s in sites}
