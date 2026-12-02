@@ -1,16 +1,18 @@
 """
-Keyboard-interactive login prompts (password + verification code, Duo, ...).
+Login questions: keyboard-interactive prompts (password + verification code, Duo, ...) and
+whether an unknown host key may be trusted.
 
-The SFTP engine asks its questions from a background thread (paramiko's transport
-thread). ``install()`` registers a handler that shows them in a dialog on the GUI thread
-and blocks the asking thread until the user answers or cancels.
+The SFTP engine asks its questions from a background thread. ``install()`` registers
+handlers that show them in a dialog on the GUI thread and block the asking thread until
+the user answers or cancels.
 """
 import threading
-from typing import List, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 from PyQt6.QtCore import QObject, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
-    QApplication, QDialog, QDialogButtonBox, QFormLayout, QLabel, QLineEdit, QVBoxLayout,
+    QApplication, QDialog, QDialogButtonBox, QFormLayout, QLabel, QLineEdit,
+    QMessageBox, QVBoxLayout,
 )
 
 from nodehop import sftp_engine
@@ -91,6 +93,32 @@ def _run_dialog(host, user, title, instructions, prompts) -> Optional[List[str]]
     return answers
 
 
+def _run_host_key_dialog(host, new_key, known_keys) -> bool:
+    def line(key):
+        return f"{key.get_name()}  {sftp_engine.host_key_fingerprint(key)}"
+
+    parent = QApplication.activeModalWidget() or QApplication.activeWindow()
+    box = QMessageBox(QMessageBox.Icon.Warning, "Unknown host key", "", parent=parent)
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    box.setText(f"The server {host} showed a key that NodeHop does not know for this host.")
+    box.setInformativeText(
+        "Clusters with several login nodes behind one address often have a different key on "
+        "each node. A reinstalled server also changes its key. But it can also mean that "
+        "someone is intercepting the connection.\n\n"
+        "Trust it only if the fingerprint matches one published by the server's operator.\n\n"
+        f"New key:\n{line(new_key)}\n\n"
+        "Already known:\n" + "\n".join(line(k) for k in known_keys))
+    box.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+    trust = box.addButton("Trust this key too", QMessageBox.ButtonRole.DestructiveRole)
+    cancel = box.addButton(QMessageBox.StandardButton.Cancel)
+    box.setDefaultButton(cancel)
+    box.setEscapeButton(cancel)
+    box.exec()
+    ok = box.clickedButton() is trust
+    box.deleteLater()
+    return ok
+
+
 class _PromptBridge(QObject):
     request = pyqtSignal(object)
 
@@ -100,8 +128,9 @@ class _PromptBridge(QObject):
 
     def _show(self, job: dict):
         try:
-            job["answers"] = _run_dialog(job["host"], job["user"], job["title"],
-                                         job["instructions"], job["prompts"])
+            # Nobody waits for the answer any more: do not ask
+            if not job["expired"]:
+                job["answer"] = job["run"]()
         finally:
             job["event"].set()
 
@@ -111,21 +140,30 @@ _bridge: Optional[_PromptBridge] = None
 _prompt_lock = threading.Lock()
 
 
-def _handler(host: str, user: str, title: str, instructions: str,
-             prompts: Prompts) -> Optional[List[str]]:
+def _on_gui_thread(run: Callable[[], Any]) -> Any:
+    """Runs the dialog function on the GUI thread and returns its result (None: no answer)."""
     if threading.current_thread() is threading.main_thread():
-        return _run_dialog(host, user, title, instructions, prompts)
+        return run()
     bridge = _bridge
     if bridge is None:
         return None
     with _prompt_lock:
-        job = {"host": host, "user": user, "title": title, "instructions": instructions,
-               "prompts": prompts, "answers": None, "event": threading.Event()}
+        job = {"run": run, "answer": None, "expired": False, "event": threading.Event()}
         bridge.request.emit(job)
         # The server gives up after a while anyway; never leave the worker stuck forever.
         if not job["event"].wait(sftp_engine.INTERACTIVE_AUTH_TIMEOUT + 30):
+            job["expired"] = True
             return None
-        return job["answers"]
+        return job["answer"]
+
+
+def _handler(host: str, user: str, title: str, instructions: str,
+             prompts: Prompts) -> Optional[List[str]]:
+    return _on_gui_thread(lambda: _run_dialog(host, user, title, instructions, prompts))
+
+
+def _host_key_handler(host, new_key, known_keys) -> bool:
+    return bool(_on_gui_thread(lambda: _run_host_key_dialog(host, new_key, known_keys)))
 
 
 def install() -> None:
@@ -134,3 +172,4 @@ def install() -> None:
     if _bridge is None:
         _bridge = _PromptBridge()
     sftp_engine.set_interactive_prompt_handler(_handler)
+    sftp_engine.set_host_key_prompt_handler(_host_key_handler)

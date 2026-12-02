@@ -726,7 +726,8 @@ class TestBugFixRegressions(unittest.TestCase):
                 # Isolate from user's ~/.ssh/known_hosts while exercising _app_known_hosts_path
                 fake_home = os.path.join(td, "fakehome")
                 os.makedirs(fake_home, exist_ok=True)
-                with patch("nodehop.sftp_engine.Path.home", return_value=sftp_engine.Path(fake_home)):
+                with patch("nodehop.sftp_engine.Path.home", return_value=sftp_engine.Path(fake_home)), \
+                        patch("nodehop.sftp_engine._host_key_prompt_handler", None):
                     sftp_engine._verify_or_trust_host_key(host, port, key1)
                     kh = sftp_engine._app_known_hosts_path()
                     self.assertTrue(kh.is_file())

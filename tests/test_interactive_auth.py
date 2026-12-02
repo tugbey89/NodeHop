@@ -107,6 +107,7 @@ class InteractiveAuthTests(unittest.TestCase):
 
     def tearDown(self):
         set_interactive_prompt_handler(None)
+        sftp_engine.set_host_key_prompt_handler(None)
 
     def _connect(self, answer, **cfg):
         asked = []
@@ -220,6 +221,56 @@ class InteractiveAuthTests(unittest.TestCase):
             finally:
                 os.remove(_KEY_FILE + "-cert.pub")
         load_cert.assert_called_once_with(_KEY_FILE + "-cert.pub")
+
+    def test_other_login_node_with_its_own_key(self):
+        """Several login nodes behind one name: an unknown key is asked about, then all work."""
+        node2_key = paramiko.RSAKey.generate(2048)
+        asked = []
+
+        def connect(auth_type):
+            conn = SftpConnection()
+            try:
+                return conn.connect({
+                    "host": "127.0.0.1", "port": port, "username": "u", "password": "pw",
+                    "auth_type": auth_type, "key_path": _KEY_FILE})
+            finally:
+                conn.close()
+
+        for auth_type, mode in (("password", "pwonly"), ("key", "key")):
+            with self.subTest(auth_type), patch(f"{__name__}._HOST_KEY", _HOST_KEY):
+                port = _serve(mode)
+                asked.clear()
+                answer = False
+
+                def handler(label, key, known):
+                    asked.append((label, key, list(known)))
+                    return answer
+
+                sftp_engine.set_host_key_prompt_handler(handler)
+                node1_key = _HOST_KEY
+                self.assertTrue(connect(auth_type)[0])
+                self.assertEqual(asked, [])  # first connection: pinned without a question
+
+                globals()["_HOST_KEY"] = node2_key
+                self.assertEqual(connect(auth_type), (False, SftpConnection.LOGIN_CANCELLED))
+                self.assertEqual(asked, [(f"[127.0.0.1]:{port}", node2_key, [node1_key])])
+                self.assertEqual(sftp_engine._lookup_known_host_keys("127.0.0.1", port), [node1_key])
+
+                answer = True
+                self.assertTrue(connect(auth_type)[0])
+                self.assertEqual(len(asked), 2)
+                for key in (node1_key, node2_key, node1_key):  # both nodes are known now
+                    globals()["_HOST_KEY"] = key
+                    self.assertTrue(connect(auth_type)[0])
+                self.assertEqual(len(asked), 2)
+
+                # Nobody to ask: refused, with both fingerprints in the message
+                sftp_engine.set_host_key_prompt_handler(None)
+                globals()["_HOST_KEY"] = other = paramiko.RSAKey.generate(2048)
+                ok, msg = connect(auth_type)
+                self.assertFalse(ok)
+                self.assertIn(sftp_engine.host_key_fingerprint(other), msg)
+                self.assertIn(sftp_engine.host_key_fingerprint(node1_key), msg)
 
     def test_long_auth_timeout_is_used(self):
         self.assertGreaterEqual(sftp_engine.INTERACTIVE_AUTH_TIMEOUT, 120)

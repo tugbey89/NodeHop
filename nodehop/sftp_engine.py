@@ -1,4 +1,6 @@
+import base64
 import errno
+import hashlib
 import os
 import sys
 import posixpath
@@ -13,6 +15,7 @@ from typing import List, Dict, Optional, Callable, Tuple, Any
 from pathlib import Path
 
 import paramiko
+from paramiko.hostkeys import HostKeyEntry
 from nodehop.utils.formatters import format_permissions
 
 _HOST_KEYS_LOCK = threading.Lock()
@@ -38,15 +41,37 @@ def _load_host_keys_file(path: Path) -> paramiko.HostKeys:
     return hk
 
 
-def _lookup_known_host_keys(host: str, port: int) -> Dict[str, paramiko.PKey]:
+def _lookup_known_host_keys(host: str, port: int) -> List[paramiko.PKey]:
+    """Every key known for the host. One name can have several keys of the same type: clusters
+    put several login nodes, each with its own key, behind one address."""
     label = _kh_host_label(host, port)
-    found: Dict[str, paramiko.PKey] = {}
+    found: List[paramiko.PKey] = []
     for kh_path in (Path.home() / ".ssh" / "known_hosts", _app_known_hosts_path()):
         entry = _load_host_keys_file(kh_path).lookup(label)
         if entry:
-            for ktype in entry.keys():
-                found[ktype] = entry[ktype]
+            # The mapping itself only exposes the first key of each type
+            for e in entry._entries:
+                if e.key is not None and e.key not in found:
+                    found.append(e.key)
     return found
+
+
+def host_key_fingerprint(key: paramiko.PKey) -> str:
+    """SHA256 fingerprint as OpenSSH prints it."""
+    digest = hashlib.sha256(key.asbytes()).digest()
+    return "SHA256:" + base64.b64encode(digest).decode("ascii").rstrip("=")
+
+
+# Asks whether an unknown key of an already known host may be trusted as well. The GUI
+# registers it at startup: handler(host_label, new_key, known_keys) -> bool. It is called
+# from a background thread and may block. Without a handler such a key is refused.
+HostKeyPromptHandler = Callable[[str, paramiko.PKey, List[paramiko.PKey]], bool]
+_host_key_prompt_handler: Optional[HostKeyPromptHandler] = None
+
+
+def set_host_key_prompt_handler(handler: Optional[HostKeyPromptHandler]) -> None:
+    global _host_key_prompt_handler
+    _host_key_prompt_handler = handler
 
 
 def _trust_host_key(host: str, port: int, remote_key: paramiko.PKey) -> None:
@@ -54,7 +79,8 @@ def _trust_host_key(host: str, port: int, remote_key: paramiko.PKey) -> None:
     kh_path = _app_known_hosts_path()
     kh_path.parent.mkdir(parents=True, exist_ok=True)
     hk = _load_host_keys_file(kh_path)
-    hk.add(label, remote_key.get_name(), remote_key)
+    # Not hk.add(): that would replace another key of the same type
+    hk._entries.append(HostKeyEntry([label], remote_key))
     fd, tmp = tempfile.mkstemp(prefix="known_hosts.", suffix=".tmp", dir=str(kh_path.parent))
     try:
         os.close(fd)
@@ -80,14 +106,22 @@ def _verify_or_trust_host_key(host: str, port: int, remote_key: paramiko.PKey) -
     label = _kh_host_label(host, port)
     with _HOST_KEYS_LOCK:
         known = _lookup_known_host_keys(host, port)
-        if known:
-            expected = known.get(remote_key.get_name())
-            if expected != remote_key:
-                if expected is None:
-                    expected = next(iter(known.values()))
-                raise paramiko.BadHostKeyException(label, remote_key, expected)
+        if remote_key in known:
             return
-        _trust_host_key(host, port, remote_key)
+        if not known:
+            _trust_host_key(host, port, remote_key)
+            return
+    # Known host, unknown key: only the user may accept it (never hold the lock while asking)
+    handler = _host_key_prompt_handler
+    if handler is None:
+        name = remote_key.get_name()
+        expected = next((k for k in known if k.get_name() == name), known[0])
+        raise paramiko.BadHostKeyException(label, remote_key, expected)
+    if not handler(label, remote_key, known):
+        raise InteractiveAuthCancelled("Login cancelled.")
+    with _HOST_KEYS_LOCK:
+        if remote_key not in _lookup_known_host_keys(host, port):
+            _trust_host_key(host, port, remote_key)
 
 
 def _prefer_known_key_types(transport: paramiko.Transport, host: str, port: int) -> None:
@@ -95,14 +129,13 @@ def _prefer_known_key_types(transport: paramiko.Transport, host: str, port: int)
         known = _lookup_known_host_keys(host, port)
     if not known:
         return
-    keytype = next(iter(known.keys()))
     sec_opts = transport.get_security_options()
-    if keytype == "ssh-rsa":
-        if "rsa-sha2-512" in sec_opts.key_types:
-            keytype = "rsa-sha2-512"
-        elif "rsa-sha2-256" in sec_opts.key_types:
-            keytype = "rsa-sha2-256"
-    sec_opts.key_types = [keytype] + [k for k in sec_opts.key_types if k != keytype]
+    preferred: List[str] = []
+    for key in known:
+        name = key.get_name()
+        algos = ("rsa-sha2-512", "rsa-sha2-256", "ssh-rsa") if name == "ssh-rsa" else (name,)
+        preferred += [a for a in algos if a in sec_opts.key_types and a not in preferred]
+    sec_opts.key_types = preferred + [k for k in sec_opts.key_types if k not in preferred]
 
 
 class _TrustOnFirstUsePolicy(paramiko.MissingHostKeyPolicy):
@@ -117,18 +150,20 @@ class _TrustOnFirstUsePolicy(paramiko.MissingHostKeyPolicy):
         client.get_host_keys().add(hostname, key.get_name(), key)
 
 
-def _configure_ssh_client_host_keys(client: paramiko.SSHClient, host: str, port: int) -> None:
-    try:
-        client.load_system_host_keys()
-    except Exception:
-        pass
-    app_kh = _app_known_hosts_path()
-    if app_kh.is_file():
-        try:
-            client.load_host_keys(str(app_kh))
-        except Exception:
-            pass
+def _ssh_client_host_key_args(client: paramiko.SSHClient, host: str, port: int) -> Dict[str, Any]:
+    """Makes ``client`` check the server key through NodeHop; returns arguments for connect().
+
+    No known_hosts file is loaded into the client: SSHClient compares with a single key per
+    type and would refuse the other login nodes of a cluster before the policy is asked."""
     client.set_missing_host_key_policy(_TrustOnFirstUsePolicy(host, port))
+
+    def make_transport(sock, **kwargs):
+        transport = paramiko.Transport(sock, **kwargs)
+        _prefer_known_key_types(transport, host, port)
+        return transport
+
+    return {"transport_factory": make_transport}
+
 
 def replace_remote_file(sftp: paramiko.SFTPClient, src: str, dst: str):
     """Moves ``src`` over ``dst`` on the server, replacing it atomically when possible.
@@ -612,7 +647,7 @@ class SftpConnection:
                 # Step 1: Connect to Jump Host
                 if jump_auth == "password":
                     self.jump_client = paramiko.SSHClient()
-                    _configure_ssh_client_host_keys(self.jump_client, jump_host, jump_port)
+                    hk_args = _ssh_client_host_key_args(self.jump_client, jump_host, jump_port)
                     self.jump_client.connect(
                         hostname=jump_host,
                         port=jump_port,
@@ -623,7 +658,8 @@ class SftpConnection:
                         banner_timeout=20,
                         auth_timeout=30,
                         look_for_keys=False,
-                        allow_agent=False
+                        allow_agent=False,
+                        **hk_args
                     )
                 else:
                     self.jump_transport = self._open_transport(
@@ -656,7 +692,7 @@ class SftpConnection:
             elif target_auth == "password":
                 # Direct connection, saved password
                 self.ssh_client = paramiko.SSHClient()
-                _configure_ssh_client_host_keys(self.ssh_client, target_host, target_port)
+                hk_args = _ssh_client_host_key_args(self.ssh_client, target_host, target_port)
                 self.ssh_client.connect(
                     hostname=target_host,
                     port=target_port,
@@ -667,7 +703,8 @@ class SftpConnection:
                     banner_timeout=20,
                     auth_timeout=30,
                     look_for_keys=False,
-                    allow_agent=False
+                    allow_agent=False,
+                    **hk_args
                 )
                 self.sftp = self.ssh_client.open_sftp()
 
@@ -705,8 +742,9 @@ class SftpConnection:
         except paramiko.BadHostKeyException as e:
             self.close()
             return False, (
-                f"SSH host key verification failed for {e.hostname}! The server key changed "
-                f"(got {e.key.get_name()}, expected {e.expected_key.get_name()}). "
+                f"SSH host key verification failed for {e.hostname}! The server showed a key that "
+                f"is not known for this host ({e.key.get_name()}, {host_key_fingerprint(e.key)}; "
+                f"expected {e.expected_key.get_name()}, {host_key_fingerprint(e.expected_key)}). "
                 f"If this is expected, remove the old entry from known_hosts."
             )
         except paramiko.ChannelException as e:
