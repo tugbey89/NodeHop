@@ -6,6 +6,7 @@ import sys
 import posixpath
 import stat
 import time
+import select
 import socket
 import tempfile
 import threading
@@ -547,14 +548,50 @@ class ShellProxyCommand(paramiko.ProxyCommand):
         self.process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, bufsize=0, creationflags=flags)
         self.timeout = None
+        self._eof = False
+        self._closed_once = False
+        self._own_code: Optional[int] = None  # exit code, if it ended before close() stopped it
+
+    def recv(self, size):
+        """Like a socket: what is there, and b"" once the command has ended. paramiko's own
+        version never notices the end and spins until the login times out."""
+        if sys.platform == "win32":
+            return super().recv(size)
+        ready, _, _ = select.select([self.process.stdout], [], [], self.timeout)
+        if not ready:
+            raise socket.timeout()
+        data = os.read(self.process.stdout.fileno(), size)
+        if not data:
+            self._eof = True
+        return data
+
+    def close(self):
+        if self._closed_once:
+            return
+        self._closed_once = True
+        if self._eof:
+            try:
+                self.process.wait(1)  # its output is closed, so it is just ending
+            except subprocess.TimeoutExpired:
+                pass
+        self._own_code = self.process.poll()
+        if self._own_code is None:
+            self.process.terminate()
+        try:
+            self.process.stdin.close()  # ends what the shell started, too
+        except (OSError, ValueError):
+            pass
 
     def failure(self) -> str:
-        """Why the command stopped (exit code + the end of its stderr), or "" if it runs."""
-        code = self.process.poll()
+        """Why the command stopped (exit code + the end of its stderr), or "" if it ran."""
+        code = self._own_code if self._closed_once else self.process.poll()
         if code is None:
             return ""
         try:
-            err = self.process.stderr.read().decode("utf-8", "replace").strip()
+            if sys.platform != "win32":
+                # A process it left behind may keep the pipe open: take only what is there
+                os.set_blocking(self.process.stderr.fileno(), False)
+            err = (self.process.stderr.read() or b"").decode("utf-8", "replace").strip()
         except Exception:
             err = ""
         err = err[-600:]

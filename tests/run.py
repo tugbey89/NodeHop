@@ -11,7 +11,9 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 name = os.path.splitext(os.path.basename(sys.argv[1]))[0]
-result = unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromName("tests." + name))
+options = {"durations": 5} if sys.version_info >= (3, 12) else {}  # the slowest tests
+runner = unittest.TextTestRunner(**options)
+result = runner.run(unittest.defaultTestLoader.loadTestsFromName("tests." + name))
 sys.stdout.flush()
 sys.stderr.flush()
 os._exit(0 if result.wasSuccessful() and result.testsRun else 1)

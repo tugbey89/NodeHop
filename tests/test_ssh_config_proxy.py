@@ -6,6 +6,7 @@ os.environ["PYTHON_KEYRING_BACKEND"] = "keyring.backends.fail.Keyring"  # nor th
 
 import shlex
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -153,6 +154,21 @@ class ProxyCommandTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("Proxy command failed", msg)
         self.assertIn("no route to gateway", msg)
+
+    def test_proxy_command_that_ends_later_fails_at_once(self):
+        # It takes our SSH greeting first, so the write succeeds and only the read shows the end
+        for cmd in ("head -c 5 >/dev/null; sleep 0.3; echo no route >&2; exit 3",
+                    "sleep 0.3; echo no route >&2; exit 3"):
+            conn = SftpConnection()
+            start = time.monotonic()
+            try:
+                ok, msg = conn.connect({"host": "127.0.0.1", "port": self.key_port, "username": "u",
+                                        "auth_type": "key", "key_path": _KEY_FILE, "proxy_command": cmd})
+            finally:
+                conn.close()
+            self.assertFalse(ok)
+            self.assertIn("exit code 3: no route", msg)
+            self.assertLess(time.monotonic() - start, 8)
 
     def test_connect_with_ssh_config_alias(self):
         cfg_text = f"Host testalias\n    HostName 127.0.0.1\n    Port {self.key_port}\n    User u\n" \
