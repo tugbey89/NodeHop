@@ -50,6 +50,12 @@ class TestUIAndIntegration(unittest.TestCase):
         self.assertIn("SSH Terminal", tab_names)
         self.assertIn("SLURM Jobs", tab_names)
 
+        # Transfer summary and buttons show on the Transfers tab only
+        tw = window.transfer_widget
+        for i in (0, 1, 2, 3, 0):
+            tw.tabs.setCurrentIndex(i)
+            self.assertEqual(tw.corner.isHidden(), i != 0)
+
         # Check Site Manager button replaces logo on top-left
         self.assertIsNotNone(window.btn_site_manager)
         self.assertEqual(window.btn_site_manager.text(), "Site Manager")

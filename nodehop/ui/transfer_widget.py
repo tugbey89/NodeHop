@@ -254,9 +254,9 @@ class TransferWidget(QFrame):
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
 
-        # Corner: summary + actions
-        corner = QWidget()
-        cl = QHBoxLayout(corner)
+        # Corner: summary + actions (transfers only: hidden on the other tabs)
+        self.corner = QWidget()
+        cl = QHBoxLayout(self.corner)
         cl.setContentsMargins(0, 0, 4, 0)
         cl.setSpacing(4)
         self.summary_label = QLabel("")
@@ -268,7 +268,7 @@ class TransferWidget(QFrame):
         self.btn_clear_finished = self._mk_btn("Clear finished", "broom", self.worker.clear_finished)
         for b in (self.btn_retry, self.btn_cancel_all, self.btn_clear_finished):
             cl.addWidget(b)
-        self.tabs.setCornerWidget(corner, Qt.Corner.TopRightCorner)
+        self.tabs.setCornerWidget(self.corner, Qt.Corner.TopRightCorner)
 
         # Queue
         self.queue_table = QTableView()
@@ -355,6 +355,7 @@ class TransferWidget(QFrame):
 
     def _on_tab_changed(self, index: int):
         current_widget = self.tabs.widget(index)
+        self.corner.setVisible(current_widget is self.queue_table)
         if current_widget is self.terminal_box and self.terminal_box is not None:
             term = self.terminal_box.current  # server's or left-side computer's terminal
             if term.conn and term.conn.is_connected:

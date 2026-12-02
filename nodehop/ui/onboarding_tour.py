@@ -332,8 +332,8 @@ def _build_steps() -> List[TourStep]:
                 "Click the Transfers or Activity log tab below — or use the quick button to inspect the Activity log."
             ),
             after_desc=(
-                "Tip: Right-click any transfer row to retry or cancel it, and use the corner buttons "
-                "to clear finished jobs in one click."
+                "Tip: On the Transfers tab, right-click any row to retry or cancel it, and use the "
+                "corner buttons to clear finished transfers in one click."
             ),
             target_fn=lambda mw: _tab_rects_in_window(mw, mw.session.transfer_widget.tabs, [0, 1]),
             interact_widgets_fn=lambda mw: [mw.session.transfer_widget.tabs.tabBar()],
