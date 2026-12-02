@@ -411,11 +411,34 @@ def ssh_config_hosts(cfg: Optional[paramiko.SSHConfig]) -> List[str]:
     return out
 
 
+class _LookupConfig(paramiko.SSHConfig):
+    """paramiko asks DNS for this computer's full name (%l) whenever a value *could* hold
+    it, e.g. every IdentityFile. Where DNS is slow (often on macOS) that is ~35 s per
+    lookup, so only ask when the value really contains %l."""
+
+    _skip_fqdn = threading.local()
+
+    def _allowed_tokens(self, key):
+        tokens = super()._allowed_tokens(key)
+        if getattr(self._skip_fqdn, "on", False):
+            tokens = [t for t in tokens if t != "%l"]
+        return tokens
+
+    def _tokenize(self, config, target_hostname, key, value):
+        self._skip_fqdn.on = "%l" not in str(value)
+        try:
+            return super()._tokenize(config, target_hostname, key, value)
+        finally:
+            self._skip_fqdn.on = False
+
+
 def _ssh_lookup(cfg: Optional[paramiko.SSHConfig], host: str) -> Dict[str, Any]:
     if cfg is None or not host:
         return {}
     try:
-        return dict(cfg.lookup(host))
+        fast = _LookupConfig()
+        fast._config = cfg._config
+        return dict(fast.lookup(host))
     except Exception:
         return {}
 

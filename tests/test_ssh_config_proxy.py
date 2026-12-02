@@ -66,6 +66,17 @@ class SshConfigTests(unittest.TestCase):
         self.assertEqual(cfg["jump_auth_type"], "key")
         self.assertEqual(used, ["HostName", "User", "Port", "IdentityFile", "ProxyJump"])
 
+    def test_lookup_asks_dns_only_for_percent_l(self):
+        # Asking DNS for this computer's name can take ~35 s (seen on macOS)
+        with patch("socket.getfqdn", return_value="me.example") as fqdn, \
+                patch("paramiko.config._addressfamily_host_lookup", return_value=None):
+            resolve_with_ssh_config({"host": "hpc", "auth_type": "key"}, _cfg())
+            self.assertFalse(fqdn.called)
+            cfg = paramiko.SSHConfig.from_text("Host x\n    IdentityFile ~/.ssh/%l.key\n")
+            key = sftp_engine._ssh_lookup(cfg, "x")["identityfile"][0]
+            self.assertTrue(fqdn.called)
+        self.assertTrue(key.endswith("me.example.key"), key)
+
     def test_site_values_win(self):
         site = {"host": "hpc", "port": 2300, "username": "bob", "auth_type": "password",
                 "use_jump": True, "jump_host": "mine"}
