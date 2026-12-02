@@ -25,7 +25,7 @@ AUTH_TYPES = ["password", "key", "agent", "ask_password", "interactive"]
 AUTH_LABELS = [
     "Password",
     "SSH Key (Private Key)",
-    "SSH Agent (ssh-agent / Pageant)",
+    "SSH Agent",
     "Ask for password",
     "Interactive (2FA / verification code)",
 ]
@@ -34,8 +34,8 @@ AUTH_TIP = (
     "Ask for password: asked at the first login, kept in memory only (never saved).\n"
     "SSH Key: a private key file (a matching <key>-cert.pub certificate is used too).\n"
     "    Without a key file, the SSH agent and ~/.ssh/id_* keys are tried.\n"
-    "SSH Agent: only the keys loaded in ssh-agent / Pageant (ssh-add).\n"
-    "Interactive: every question of the server (password, one-time code, Duo …)\n"
+    "SSH Agent: only the keys loaded in your SSH agent (e.g. with ssh-add).\n"
+    "Interactive: every question of the server (password, one-time code …)\n"
     "    is asked in a window at each login. For clusters with two-factor auth.\n\n"
     "If a server accepts the key and then asks for a code, the code is asked too.")
 
@@ -371,9 +371,9 @@ class SiteManagerDialog(QDialog):
         btn_grid.addWidget(self.btn_delete, 1, 1)
         left_layout.addLayout(btn_grid)
 
-        self.btn_import_fz = QPushButton("Import from FileZilla")
+        self.btn_import_fz = QPushButton("Import from SFTP app")
         self.btn_import_fz.setIcon(icons.icon("import"))
-        self.btn_import_fz.setToolTip("Import saved sites and credentials from FileZilla")
+        self.btn_import_fz.setToolTip("Add the sites and passwords another SFTP client saved on this computer")
         self.btn_import_fz.clicked.connect(self._import_from_filezilla)
         self.btn_import_sshcfg = QPushButton("Import ~/.ssh/config")
         self.btn_import_sshcfg.setIcon(icons.icon("import"))
@@ -1373,7 +1373,7 @@ class SiteManagerDialog(QDialog):
         from nodehop.config import parse_filezilla_sites
         fz_sites = parse_filezilla_sites()
         if not fz_sites:
-            QMessageBox.information(self, "Notice", "FileZilla sitemanager.xml file was not found.")
+            QMessageBox.information(self, "Notice", "No saved sites of another SFTP client were found on this computer.")
             return
 
         added = updated = 0
@@ -1393,7 +1393,7 @@ class SiteManagerDialog(QDialog):
         self._load_sites_list()
         QMessageBox.information(
             self, "Import finished",
-            f"FileZilla import finished: {added} new site(s), {updated} existing site(s) updated."
+            f"Import finished: {added} new site(s), {updated} existing site(s) updated."
         )
 
     def _import_from_ssh_config(self):

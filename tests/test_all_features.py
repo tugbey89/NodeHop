@@ -889,6 +889,15 @@ class TestBugFixRegressions(unittest.TestCase):
             self.assertEqual(parsed[1]["port"], 2222)
             self.assertEqual(parsed[1]["password"], "top")
             self.assertNotEqual(parsed[0]["id"], parsed[1]["id"])
+            self.assertEqual([p["name"] for p in parsed], ["A", "B"])
+
+        # Labels of older builds lose the program name; other sites are left alone
+        old = {"name": "Lab (FileZilla)", "notes": "Imported via FileZilla sitemanager.xml (Lab)"}
+        cfg_mod._neutral_import_labels(old)
+        self.assertEqual(old, {"name": "Lab", "notes": "Imported from another SFTP client (Lab)"})
+        own = {"name": "FileZilla box", "notes": "mine"}
+        cfg_mod._neutral_import_labels(own)
+        self.assertEqual(own, {"name": "FileZilla box", "notes": "mine"})
 
         cm = ConfigManager()
         before_default_name = cfg_mod.DEFAULT_SITES[0]["name"]

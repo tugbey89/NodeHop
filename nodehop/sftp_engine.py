@@ -323,7 +323,7 @@ class _KeySource:
             keys = self._agent_keys()
             if not keys:
                 self.problem = ("No SSH agent is running or it holds no keys "
-                                "(start ssh-agent / Pageant and add your key with ssh-add).")
+                                "(start your SSH agent and add your key, e.g. with ssh-add).")
             yield from keys
             return
         if self.key_path:

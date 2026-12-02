@@ -92,6 +92,21 @@ DEFAULT_SITES = [
     }
 ]
 
+IMPORT_NOTE = "Imported from another SFTP client"
+# Written by older builds into the names and notes of imported sites
+_OLD_IMPORT_SUFFIX = " (FileZilla)"
+_OLD_IMPORT_NOTE = "Imported via FileZilla sitemanager.xml"
+
+
+def _neutral_import_labels(site: Dict[str, Any]) -> None:
+    """Drops the program name older builds put into imported sites (both are display only)."""
+    name, notes = site.get("name"), site.get("notes")
+    if isinstance(name, str) and name.endswith(_OLD_IMPORT_SUFFIX):
+        site["name"] = name[:-len(_OLD_IMPORT_SUFFIX)] or name
+    if isinstance(notes, str) and notes.startswith(_OLD_IMPORT_NOTE):
+        site["notes"] = IMPORT_NOTE + notes[len(_OLD_IMPORT_NOTE):]
+
+
 def parse_filezilla_sites() -> List[Dict[str, Any]]:
     """Imports saved sites from FileZilla's sitemanager.xml if available."""
     candidates: List[Path] = []
@@ -109,7 +124,7 @@ def parse_filezilla_sites() -> List[Dict[str, Any]]:
         tree = ET.parse(fz_file)
         root = tree.getroot()
         for idx, s in enumerate(root.iter("Server")):
-            name = s.findtext("Name", f"FileZilla Site {idx+1}")
+            name = s.findtext("Name", f"Imported Site {idx+1}")
             host = s.findtext("Host", "")
             raw_port = (s.findtext("Port", "22") or "22").strip()
             try:
@@ -149,7 +164,7 @@ def parse_filezilla_sites() -> List[Dict[str, Any]]:
             site_id = "fz_" + hashlib.sha1(f"{name}|{host}|{port}|{user}".encode("utf-8")).hexdigest()[:10]
             imported_sites.append({
                 "id": site_id,
-                "name": f"{name} (FileZilla)",
+                "name": name,
                 "host": host,
                 "port": port,
                 "username": user,
@@ -159,7 +174,7 @@ def parse_filezilla_sites() -> List[Dict[str, Any]]:
                 "remote_dir": "",  # empty = start in the user's home directory
                 "local_dir": str(Path.home()),
                 "use_jump": False,
-                "notes": f"Imported via FileZilla sitemanager.xml ({name})"
+                "notes": f"{IMPORT_NOTE} ({name})"
             })
     except Exception as e:
         print(f"Error parsing FileZilla sites: {e}")
@@ -402,6 +417,7 @@ class ConfigManager:
                     # clicked(bool) argument as the folder); treat it as root level.
                     if not isinstance(s.get("folder", ""), str):
                         s["folder"] = ""
+                    _neutral_import_labels(s)
             except Exception:
                 # Never silently overwrite the user's saved sites: keep a backup copy
                 _backup_corrupt(SITES_FILE)

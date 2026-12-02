@@ -152,7 +152,7 @@ def _build_steps() -> List[TourStep]:
             title="Site Manager & Multi-Hop Jump Hosts",
             desc=(
                 "Welcome to NodeHop! Save direct clusters, multi-hop SSH Jump Host (ProxyJump) "
-                "profiles, and folder groups here. FileZilla sites import automatically, and you "
+                "profiles, and folder groups here. You "
                 "can export/import profiles or auto-connect favorites via File → Startup connections…"
             ),
             action=(
