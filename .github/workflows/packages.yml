@@ -1,0 +1,87 @@
+name: Packages
+
+# Builds the packages. For a published release they are also attached to it.
+on:
+  workflow_dispatch:
+  push:
+    branches: [dev]
+    paths: ["packaging/**", ".github/workflows/packages.yml", "requirements.txt", "main.py", "nodehop/self_test.py"]
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-22.04, name: linux-x86_64}
+          - {os: windows-latest, name: windows-x86_64}
+          - {os: macos-latest, name: macos-arm64}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Version
+        run: echo "NODEHOP_VERSION=$(sed -n 's/^APP_VERSION = "\(.*\)"/\1/p' nodehop/ui/main_window.py)" >> "$GITHUB_ENV"
+      - name: System libraries
+        if: runner.os == 'Linux'
+        run: bash packaging/linux/install_build_libs.sh
+      - run: pip install -r requirements.txt pyinstaller==6.22.3
+      - run: python -m PyInstaller --noconfirm packaging/nodehop.spec
+      - name: Pack (Linux)
+        if: runner.os == 'Linux'
+        run: packaging/linux/build_appimage.sh "$NODEHOP_VERSION"
+      - name: Pack (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path dist/NodeHop -DestinationPath "dist/NodeHop-$env:NODEHOP_VERSION-windows-x86_64.zip"
+      - name: Pack (macOS)
+        if: runner.os == 'macOS'
+        run: ditto -c -k --keepParent dist/NodeHop.app "dist/NodeHop-$NODEHOP_VERSION-macos-arm64.zip"
+      - name: Self-test (Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a dist/NodeHop-*-linux-x86_64.AppImage --appimage-extract-and-run --self-test
+      - name: Self-test (Windows)
+        if: runner.os == 'Windows'
+        run: timeout 180 ./dist/NodeHop/NodeHop.exe --self-test
+      - name: Self-test (macOS)
+        if: runner.os == 'macOS'
+        run: ./dist/NodeHop.app/Contents/MacOS/NodeHop --self-test
+      - uses: actions/upload-artifact@v7
+        with:
+          name: NodeHop-${{ matrix.name }}
+          path: |
+            dist/NodeHop-*.AppImage
+            dist/NodeHop-*.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  attach:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh run download "${{ github.run_id }}" --dir files
+          cd files
+          find . -type f -exec mv {} . \;
+          sha256sum NodeHop-*.* > SHA256SUMS.txt
+          gh release upload "$TAG" NodeHop-*.AppImage NodeHop-*.zip SHA256SUMS.txt --clobber

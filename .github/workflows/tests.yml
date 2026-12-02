@@ -1,0 +1,47 @@
+name: Tests
+
+on:
+  push:
+    branches: [master, dev]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-22.04, python: "3.10"}
+          - {os: ubuntu-24.04, python: "3.12"}
+          - {os: windows-latest, python: "3.12"}
+          - {os: macos-latest, python: "3.12"}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+      - name: System libraries
+        if: runner.os == 'Linux'
+        run: bash packaging/linux/install_build_libs.sh
+      - run: pip install -r requirements.txt
+      - name: Tests
+        run: |
+          failed=0
+          for t in tests/test_*.py; do
+            echo "::group::$t"
+            python -m unittest "$t" || { failed=1; echo "::error::$t failed"; }
+            echo "::endgroup::"
+          done
+          exit $failed

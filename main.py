@@ -8,6 +8,19 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
+# A packaged build (PyInstaller) points the library path at its own copies; programs NodeHop
+# starts (ssh, terminals, notify-send) need the system's
+if getattr(sys, "frozen", False) and sys.platform.startswith("linux"):
+    _orig = os.environ.pop("LD_LIBRARY_PATH_ORIG", None)
+    if _orig:
+        os.environ["LD_LIBRARY_PATH"] = _orig
+    else:
+        os.environ.pop("LD_LIBRARY_PATH", None)
+
+if "--self-test" in sys.argv:
+    import tempfile
+    os.environ["NODEHOP_CONFIG_DIR"] = tempfile.mkdtemp(prefix="nodehop_selftest_")
+
 # QtWebEngine must be imported before any QCoreApplication / QApplication instance is created
 try:
     import PyQt6.QtWebEngineWidgets
@@ -90,6 +103,13 @@ def main():
     if app_icon.isNull() and os.path.exists(os.path.join(BASE_DIR, "assets", "icon.png")):
         app_icon = QIcon(os.path.join(BASE_DIR, "assets", "icon.png"))
     app.setWindowIcon(app_icon)
+
+    if "--self-test" in sys.argv:
+        from nodehop.self_test import run
+        code = run()
+        if sys.stdout:  # None in a Windows package (no console)
+            sys.stdout.flush()
+        os._exit(code)
 
     from nodehop.ui.main_window import MainWindow
     window = MainWindow()
