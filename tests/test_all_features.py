@@ -2,7 +2,10 @@ import os
 # Never touch the user's real ~/.config/nodehop (sites, groups, settings)
 import tempfile as _tempfile
 os.environ["NODEHOP_CONFIG_DIR"] = _tempfile.mkdtemp(prefix="nodehop_cfg_")
+os.environ["PYTHON_KEYRING_BACKEND"] = "keyring.backends.fail.Keyring"  # nor the real password vault
 
+import re
+import stat
 import sys
 import time
 import tempfile
@@ -458,9 +461,17 @@ class TestNodeHopComprehensive(unittest.TestCase):
                 self.assertTrue(os.path.exists(script_path))
                 with open(script_path) as f:
                     content = f.read()
-                self.assertIn("export SSHPASS=", content)
-                self.assertIn("SecretPassword123!", content)
-                self.assertIn("sshpass -e ssh -t -o StrictHostKeyChecking=accept-new", content)
+                # The password is in neither the script nor a file: a pipe gives it once
+                self.assertNotIn("SecretPassword123!", content)
+                self.assertNotIn("SSHPASS", content)
+                m = re.search(r"sshpass -f (\S+) ssh -t -o StrictHostKeyChecking=accept-new", content)
+                self.assertTrue(m, content)
+                pipe = m.group(1)
+                self.assertTrue(stat.S_ISFIFO(os.stat(pipe).st_mode))
+                self.assertEqual(os.stat(os.path.dirname(pipe)).st_mode & 0o777, 0o700)
+                with open(pipe) as f:
+                    self.assertEqual(f.read(), "SecretPassword123!\n")
+                self.assertTrue(wait_until(lambda: not os.path.exists(os.path.dirname(pipe))))
                 self.assertIn("your_username@uhem.itu.edu.tr", content)
                 self.assertIn("cd /home/your_username/work && exec $SHELL -l", content)
                 try:

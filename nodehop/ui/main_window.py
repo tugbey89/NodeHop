@@ -151,7 +151,9 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, brand.update_launcher_icon)
         self._restore_window_state()
         # Saved sites marked "Open at startup" connect by themselves, each in its own tab
+        self._password_notices: set = set()
         QTimer.singleShot(250, self._open_startup_sites)
+        QTimer.singleShot(1500, self._check_password_storage)
         self._set_status("idle", "Not connected")
         # Quietly look for a newer NodeHop on GitHub once the window has settled
         self._update_busy = False
@@ -864,6 +866,55 @@ class MainWindow(QMainWindow):
                 self.connect_to_site(dlg.target_site_to_connect)
         finally:
             dlg.deleteLater()
+        self._check_password_storage()
+
+    def _check_password_storage(self):
+        """Says so (once per window) when passwords are not in the OS password vault."""
+        kind = self.cfg.password_storage_problem()
+        if not kind or kind in self._password_notices:
+            return
+        self._password_notices.add(kind)
+        if kind == "unread":
+            self.toasts.show("Saved passwords not available",
+                             "The password vault of this computer is locked or not answering.", "warning",
+                             action_text="Try again", action=self._retry_vault, timeout_ms=30000, record=False)
+        else:
+            self.toasts.show("Passwords are stored unencrypted",
+                             "The password vault of this computer could not be used.", "warning",
+                             action_text="Choose…", action=self._choose_password_storage, timeout_ms=30000,
+                             record=False)
+
+    def _retry_vault(self):
+        if self.cfg.retry_vault():
+            self._show_status_message("Saved passwords are available again.")
+        else:
+            from nodehop.vault import vault
+            QMessageBox.warning(self, "Password vault", vault.problem or "Some passwords could not be read.")
+
+    def _choose_password_storage(self):
+        from nodehop.vault import vault
+        box = QMessageBox(QMessageBox.Icon.Warning, "Saved passwords", "", parent=self)
+        box.setText("Passwords are saved unencrypted, in a file of your user account.")
+        box.setInformativeText(
+            f"{vault.problem or 'The password vault did not accept them.'}\n\n"
+            "Try again: use the vault, e.g. after unlocking it or installing the package.\n"
+            "Keep: go on saving them unencrypted.\n"
+            "Don't save: remove them from the saved sites and all automatic backups. Sites "
+            "with a password are asked for it at login; key passphrases have to be typed again. "
+            "This cannot be undone.")
+        btn_retry = box.addButton("Try again", QMessageBox.ButtonRole.AcceptRole)
+        btn_keep = box.addButton("Keep", QMessageBox.ButtonRole.ActionRole)
+        btn_never = box.addButton("Don't save", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(btn_retry)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is btn_retry:
+            self._retry_vault()
+        elif clicked is btn_keep:
+            self.cfg.set_plaintext_passwords("allow")
+        elif clicked is btn_never:
+            self.cfg.set_plaintext_passwords("never")
 
     def open_startup_sites(self):
         from nodehop.ui.startup_sites_dialog import StartupSitesDialog
@@ -1155,6 +1206,7 @@ class MainWindow(QMainWindow):
                 self.connect_host(dlg.target_site_to_connect, s)
         finally:
             dlg.deleteLater()
+        self._check_password_storage()
 
     @staticmethod
     def _cancel_relay_tasks(s: Session):
@@ -1518,8 +1570,8 @@ class MainWindow(QMainWindow):
             "an intermediate computer (bastion / lab PC). Files stream through the tunnel and are never "
             "stored on the intermediate machine.</p>"
             "<ol>"
-            "<li><b>Tailscale (recommended):</b> install Tailscale on the lab PC and on this computer. "
-            "Use the lab PC's <code>100.x.x.x</code> address as <b>Jump host</b> and the cluster's internal "
+            "<li><b>Private mesh VPN (recommended):</b> set up the same VPN on the lab PC and on this computer. "
+            "Use the lab PC's VPN address as <b>Jump host</b> and the cluster's internal "
             "address as <b>Host</b>.</li>"
             "<li><b>Direct (TRUBA / UHeM via VPN):</b> leave the jump host off and connect directly.</li>"
             "<li><b>Drag &amp; drop:</b> drag files between the two panes (or from your file manager) "
@@ -1543,6 +1595,8 @@ class MainWindow(QMainWindow):
             "<li>Automatic reconnect when the connection drops</li>"
             "<li>SLURM / GPU / disk console</li>"
             "</ul>"
+            "<p>Free software under the GNU GPL, version 3 or later, without any warranty. See the "
+            "LICENSE and THIRD_PARTY_NOTICES.md files.</p>"
         )
 
     # ================================================================== self-update

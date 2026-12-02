@@ -21,6 +21,7 @@ from nodehop.ui.file_table import (
     make_icon_button, urls_to_paths
 )
 from nodehop.ui.local_pane import unique_copy_name
+from nodehop.utils.password_pipes import PasswordPipes
 
 
 def _is_archive(filename: str) -> bool:
@@ -686,26 +687,22 @@ class RemotePane(BrowserPane):
             QMessageBox.information(self, "Terminal", "No supported terminal emulator was found on this system.")
             return
 
-        has_sshpass = bool(shutil.which("sshpass"))
+        has_sshpass = bool(shutil.which("sshpass")) and hasattr(os, "mkfifo")
         target = f"{username}@{host}" if username else host
 
         script_lines = [
             "#!/bin/bash",
             "# NodeHop SSH Terminal Launcher",
         ]
-        cleanup_paths = []
+        # "sshpass -p" would show the password in `ps`, and a file or the script would keep it
+        pipes = PasswordPipes()
         temp_files = []
 
         proxy_clause = ""
         if use_jump and jump_host:
             jump_target = f"{jump_user}@{jump_host}" if jump_user else jump_host
             if jump_pass and has_sshpass and jump_auth_type == "password":
-                # Read from a private temp file: "sshpass -p" would show the password in `ps`
-                pfd, pass_file = tempfile.mkstemp(prefix="nodehop_jp_")
-                with os.fdopen(pfd, "w") as pf:
-                    pf.write(jump_pass)
-                temp_files.append(pass_file)
-                cleanup_paths.append(pass_file)
+                pass_file = pipes.add("jump", jump_pass)
                 proxy_cmd = (f"sshpass -f {shlex.quote(pass_file)} ssh -W %h:%p -p {jump_port} "
                              f"-o StrictHostKeyChecking=accept-new -- {shlex.quote(jump_target)}")
             else:
@@ -740,8 +737,7 @@ class RemotePane(BrowserPane):
         ssh_full_line = " ".join(ssh_parts)
 
         if password and has_sshpass and auth_type == "password":
-            script_lines.append(f"export SSHPASS={shlex.quote(password)}")
-            script_lines.append(f"sshpass -e {ssh_full_line}")
+            script_lines.append(f"sshpass -f {shlex.quote(pipes.add('target', password))} {ssh_full_line}")
         else:
             script_lines.append(ssh_full_line)
 
@@ -752,9 +748,9 @@ class RemotePane(BrowserPane):
         script_lines.append("fi")
 
         # Use a shell function for cleanup so quoted paths never break an outer single-quoted trap
-        cleanup_args = " ".join(['"$0"'] + [shlex.quote(p) for p in cleanup_paths])
+        cleanup_args = " ".join(['"$0"'] + ([shlex.quote(pipes.folder)] if pipes.folder else []))
         script_lines[2:2] = [
-            f"_nodehop_cleanup() {{ rm -f {cleanup_args}; }}",
+            f"_nodehop_cleanup() {{ rm -rf {cleanup_args}; }}",
             "trap _nodehop_cleanup EXIT HUP INT TERM",
         ]
         script_content = "\n".join(script_lines) + "\n"
@@ -773,6 +769,7 @@ class RemotePane(BrowserPane):
             except OSError:
                 continue
 
+        pipes.close()
         for tmp_path in temp_files:
             try:
                 os.remove(tmp_path)
@@ -903,7 +900,7 @@ class RemotePane(BrowserPane):
         jump_auth_type = site.get("jump_auth_type", "password")
         jump_key_path = site.get("jump_key_path", "") if jump_auth_type == "key" else ""
 
-        has_sshpass = bool(shutil.which("sshpass"))
+        has_sshpass = bool(shutil.which("sshpass")) and hasattr(os, "mkfifo")
         target = f"{username}@{host}" if username else host
         start_dir = path or self.current_path
 
@@ -911,22 +908,15 @@ class RemotePane(BrowserPane):
             "#!/usr/bin/env bash",
             "# NodeHop SSH Terminal Launcher (macOS)",
         ]
-        cleanup_paths = []
+        # "sshpass -p" would show the password in `ps`, and a file or the script would keep it
+        pipes = PasswordPipes()
         temp_files = []
 
         proxy_clause = ""
         if use_jump and jump_host:
             jump_target = f"{jump_user}@{jump_host}" if jump_user else jump_host
             if jump_pass and has_sshpass and jump_auth_type == "password":
-                pfd, pass_file = tempfile.mkstemp(prefix="nodehop_jp_")
-                with os.fdopen(pfd, "w") as pf:
-                    pf.write(jump_pass)
-                try:
-                    os.chmod(pass_file, stat.S_IRUSR | stat.S_IWUSR)
-                except OSError:
-                    pass
-                temp_files.append(pass_file)
-                cleanup_paths.append(pass_file)
+                pass_file = pipes.add("jump", jump_pass)
                 proxy_cmd = (f"sshpass -f {shlex.quote(pass_file)} ssh -W %h:%p -p {jump_port} "
                              f"-o StrictHostKeyChecking=accept-new -- {shlex.quote(jump_target)}")
             else:
@@ -957,8 +947,7 @@ class RemotePane(BrowserPane):
 
         ssh_full_line = " ".join(ssh_parts)
         if password and has_sshpass and auth_type == "password":
-            script_lines.append(f"export SSHPASS={shlex.quote(password)}")
-            script_lines.append(f"sshpass -e {ssh_full_line}")
+            script_lines.append(f"sshpass -f {shlex.quote(pipes.add('target', password))} {ssh_full_line}")
         else:
             script_lines.append(ssh_full_line)
 
@@ -970,9 +959,9 @@ class RemotePane(BrowserPane):
             "fi",
         ])
 
-        cleanup_args = " ".join(['"$0"'] + [shlex.quote(p) for p in cleanup_paths])
+        cleanup_args = " ".join(['"$0"'] + ([shlex.quote(pipes.folder)] if pipes.folder else []))
         script_lines[2:2] = [
-            f"_nodehop_cleanup() {{ rm -f {cleanup_args}; }}",
+            f"_nodehop_cleanup() {{ rm -rf {cleanup_args}; }}",
             "trap _nodehop_cleanup EXIT HUP INT TERM",
         ]
         script_content = "\n".join(script_lines) + "\n"
@@ -990,6 +979,7 @@ class RemotePane(BrowserPane):
         except OSError:
             pass
 
+        pipes.close()
         for tmp_path in temp_files:
             try:
                 os.remove(tmp_path)

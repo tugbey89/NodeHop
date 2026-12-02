@@ -5,6 +5,7 @@ import unittest
 
 # Never touch the user's real ~/.config/nodehop
 os.environ["NODEHOP_CONFIG_DIR"] = tempfile.mkdtemp(prefix="nodehop_tour_cfg_")
+os.environ["PYTHON_KEYRING_BACKEND"] = "keyring.backends.fail.Keyring"  # nor the real password vault
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 try:

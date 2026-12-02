@@ -5,9 +5,12 @@ import time
 import base64
 import hashlib
 import tempfile
+import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Set
+
+from nodehop.vault import vault
 
 # NODEHOP_CONFIG_DIR lets tests use a throw-away folder instead of the real settings and sites
 DEFAULT_CONFIG_DIR = Path.home() / ".config" / "nodehop"
@@ -75,7 +78,7 @@ DEFAULT_SITES = [
         "jump_user": "lab_pc_user",
         "jump_auth_type": "password",
         "jump_key_path": "",
-        "notes": "ProxyJump through a lab PC (e.g. its Tailscale address) into an internal cluster"
+        "notes": "ProxyJump through a lab PC (e.g. its VPN address) into an internal cluster"
     },
     {
         "id": "localhost_test",
@@ -227,7 +230,7 @@ def _atomic_write_json(path: Path, data: Any, private: bool = False):
             f.flush()
             os.fsync(f.fileno())
         if private:
-            os.chmod(tmp, 0o600)  # sites.json contains credentials
+            os.chmod(tmp, 0o600)  # sites.json may contain credentials
         os.replace(tmp, path)
     except Exception:
         try:
@@ -288,6 +291,44 @@ def _newest_backup() -> Optional[Dict[str, Any]]:
 EXPORT_FORMAT = "nodehop-sites"
 EXPORT_VERSION = 1
 SECRET_FIELDS = ("password", "jump_password")  # passwords, or key passphrases for key sites
+# In sites.json and its backups a secret kept in the OS vault is only "<field>_ref". Sites in
+# memory (and exports) never carry these keys.
+REF_FIELDS = tuple((f, f + "_ref") for f in SECRET_FIELDS)
+
+
+def _refs_in(sites: Any) -> Set[str]:
+    if not isinstance(sites, list):
+        return set()
+    return {s[r] for s in sites if isinstance(s, dict) for _, r in REF_FIELDS if isinstance(s.get(r), str)}
+
+
+def _has_plain_secret(sites: List[Any]) -> bool:
+    return any(isinstance(s, dict) and s.get(f) for s in sites for f in SECRET_FIELDS)
+
+
+def _read_json(path: Path) -> Any:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def _backup_refs() -> Set[str]:
+    refs: Set[str] = set()
+    for p in BACKUP_DIR.glob("sites-*.json"):
+        data = _read_json(p)
+        if isinstance(data, dict):
+            refs |= _refs_in(data.get("sites"))
+    return refs
+
+
+def _refs_on_disk() -> Set[str]:
+    return _refs_in(_read_json(SITES_FILE)) | _backup_refs()
+
+
+def _secret_owner(site: Dict[str, Any]) -> str:
+    return str(site.get("id") or _site_match_key(site))
 
 
 def export_sites(path: str, sites: List[Dict[str, Any]], groups: List[str],
@@ -330,9 +371,16 @@ def read_sites_file(path: str) -> Dict[str, Any]:
     else:
         raise ValueError("This is not a NodeHop sites file.")
     sites = [s for s in sites if isinstance(s, dict) and (s.get("host") or s.get("name"))]
+    # References are followed only for this computer's own sites.json and backups: a file from
+    # elsewhere must not be able to attach one of our passwords to a server of its choice
+    own = CONFIG_DIR.resolve() in Path(path).resolve().parents
     for s in sites:
         if not isinstance(s.get("folder", ""), str):
             s["folder"] = ""
+        for f, r in REF_FIELDS:
+            ref = s.pop(r, None)
+            if own and isinstance(ref, str) and not s.get(f):
+                s[f] = vault.get(ref) or ""
     groups = [g for g in groups if isinstance(g, str) and g.strip()]
     return {"sites": sites, "site_groups": groups}
 
@@ -352,7 +400,11 @@ class ConfigManager:
     def __init__(self):
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         self._last_backup_key: Optional[str] = None
+        self._ref_of: Dict[str, str] = {}  # secret -> its vault reference
+        self._new_refs: Set[str] = set()  # stored by this object just now
+        self._unread_refs: Dict[Any, str] = {}  # (site, field) -> reference the vault did not answer
         self.settings = self._load_settings()
+        self.protect_backups()  # first, so that saving the sites finds an equal newest backup
         self.sites = self._load_sites()
         ConfigManager._shared = self  # the newest instance is the one the window works with
 
@@ -418,6 +470,7 @@ class ConfigManager:
                     if not isinstance(s.get("folder", ""), str):
                         s["folder"] = ""
                     _neutral_import_labels(s)
+                self._decode_secrets(loaded)
             except Exception:
                 # Never silently overwrite the user's saved sites: keep a backup copy
                 _backup_corrupt(SITES_FILE)
@@ -447,17 +500,147 @@ class ConfigManager:
     def save_sites(self, sites: List[Dict[str, Any]]):
         self.sites = sites
         try:
-            _atomic_write_json(SITES_FILE, sites, private=True)
+            encoded = self._encode_secrets(sites)
+            self._ensure_stored(encoded)
+            before = _refs_in(_read_json(SITES_FILE))
+            _atomic_write_json(SITES_FILE, encoded, private=True)
         except Exception as e:
             print(f"Error saving sites: {e}")
+            before = set()
         self.backup_sites()
+        self._new_refs.clear()
+        self._forget_unused(before)
+
+    # ------------------------------------------------------------- passwords
+    def _decode_secrets(self, sites: List[Dict[str, Any]]):
+        """Replaces the vault references of sites read from disk with the secrets."""
+        for s in sites:
+            for f, r in REF_FIELDS:
+                ref = s.pop(r, None)
+                if not isinstance(ref, str) or s.get(f):
+                    continue
+                value = vault.get(ref)
+                s[f] = value or ""
+                if value:
+                    self._ref_of.setdefault(value, ref)
+                else:
+                    self._unread_refs[(_secret_owner(s), f)] = ref
+
+    def _encode_secrets(self, sites: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Copies of ``sites`` for the disk, with secrets moved to the vault. A secret the vault
+        does not take stays in the file, unless the user chose not to save those."""
+        out = []
+        for site in sites:
+            s = dict(site)
+            for f, r in REF_FIELDS:
+                s.pop(r, None)
+                value = s.get(f)
+                if not value or not isinstance(value, str):
+                    # A vault that is locked now must not cost the user the saved password
+                    unread = self._unread_refs.get((_secret_owner(s), f))
+                    if unread:
+                        s[r] = unread
+                    continue
+                ref = self._ref_of.get(value)
+                if ref is None and vault.available():
+                    ref = uuid.uuid4().hex
+                    if vault.put(ref, value):
+                        self._ref_of[value] = ref
+                        self._new_refs.add(ref)
+                    else:
+                        ref = None
+                if ref:
+                    s[f] = ""
+                    s[r] = ref
+                elif self.settings.get("plaintext_passwords") == "never":
+                    s[f] = ""
+                    auth = "auth_type" if f == "password" else "jump_auth_type"
+                    if s.get(auth, "password") == "password":
+                        s[auth] = "ask_password"
+            out.append(s)
+        return out
+
+    def _ensure_stored(self, encoded: List[Dict[str, Any]]):
+        """Another NodeHop window may have removed a secret this one still uses: store it again."""
+        wanted = _refs_in(encoded) - self._new_refs
+        missing = wanted - _refs_on_disk() if wanted else set()
+        for value, ref in self._ref_of.items():
+            if ref in missing:
+                vault.put(ref, value)
+
+    def _forget_unused(self, refs: Set[str]):
+        """Deletes the vault entries of ``refs`` that neither sites.json nor a backup uses."""
+        if not refs:
+            return
+        for ref in refs - _refs_on_disk():
+            vault.delete(ref)
+            self._ref_of = {v: r for v, r in self._ref_of.items() if r != ref}
+
+    def protect_backups(self):
+        """Moves the passwords older builds wrote into the backups to the vault."""
+        if not vault.available() and self.settings.get("plaintext_passwords") != "never":
+            return
+        for p in BACKUP_DIR.glob("sites-*.json"):
+            data = _read_json(p)
+            if not isinstance(data, dict) or not isinstance(data.get("sites"), list):
+                continue
+            if not _has_plain_secret(data["sites"]):
+                continue
+            try:
+                sites = []
+                for s in data["sites"]:
+                    if not isinstance(s, dict):
+                        continue
+                    refs = {r: s[r] for f, r in REF_FIELDS if s.get(r) and not s.get(f)}
+                    sites.append({**self._encode_secrets([s])[0], **refs})
+                data["sites"] = sites
+                _atomic_write_json(p, data, private=True)
+            except Exception as e:
+                print(f"Error protecting {p}: {e}")
+
+    def password_storage_problem(self) -> str:
+        """Why passwords are not (all) in the OS vault; "" when there is nothing to tell."""
+        vault.available()
+        if vault.problem and self._unread_refs:
+            return "unread"
+        if self.settings.get("plaintext_passwords") in ("allow", "never"):
+            return ""
+        on_disk = _read_json(SITES_FILE)
+        return "plain" if isinstance(on_disk, list) and _has_plain_secret(on_disk) else ""
+
+    def set_plaintext_passwords(self, choice: str):
+        """"allow": keep them in the file while there is no vault; "never": do not save them."""
+        self.settings["plaintext_passwords"] = choice
+        self.save_settings()
+        self.save_sites(self.sites)
+        self.protect_backups()
+
+    def retry_vault(self) -> bool:
+        """Tries the vault again (e.g. after unlocking it) and reads what it did not answer."""
+        if not vault.retry():
+            return False
+        for s in self.sites:
+            for f, _ in REF_FIELDS:
+                ref = self._unread_refs.get((_secret_owner(s), f))
+                if not ref or s.get(f):
+                    continue
+                value = vault.get(ref)
+                if vault.problem:
+                    return False
+                if value:
+                    s[f] = value
+                    self._ref_of.setdefault(value, ref)
+                    del self._unread_refs[(_secret_owner(s), f)]
+        self.save_sites(self.sites)
+        self.protect_backups()
+        return not vault.problem
 
     # ------------------------------------------------------------- backups
     def backup_sites(self) -> Optional[str]:
         """Keeps a timestamped copy of the sites and groups in ``backups/`` whenever they
         changed since the last copy (the newest MAX_BACKUPS are kept). Returns its path."""
         try:
-            sites = self.sites
+            sites = self._encode_secrets(self.sites)
             groups = self.settings.get("site_groups") or []
             key = _snapshot_key(sites, groups)
             if key == self._last_backup_key:
@@ -466,9 +649,10 @@ class ConfigManager:
             if newest and _snapshot_key(newest["sites"], newest["site_groups"]) == key:
                 self._last_backup_key = key
                 return None  # nothing changed
+            self._ensure_stored(sites)
             BACKUP_DIR.mkdir(parents=True, exist_ok=True)
             try:
-                os.chmod(BACKUP_DIR, 0o700)  # the copies contain passwords
+                os.chmod(BACKUP_DIR, 0o700)  # the copies may contain passwords
             except OSError:
                 pass
             now = time.time()
@@ -480,11 +664,16 @@ class ConfigManager:
                 n += 1
             _atomic_write_json(path, {"saved_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
                                       "sites": sites, "site_groups": groups}, private=True)
+            dropped: Set[str] = set()
             for old in sorted(BACKUP_DIR.glob("sites-*.json"), reverse=True)[MAX_BACKUPS:]:
+                data = _read_json(old)
                 try:
                     old.unlink()
                 except OSError:
-                    pass
+                    continue
+                if isinstance(data, dict):
+                    dropped |= _refs_in(data.get("sites"))
+            self._forget_unused(dropped)
             self._last_backup_key = key
             return str(path)
         except Exception as e:
@@ -504,14 +693,15 @@ class ConfigManager:
             _atomic_write_json(CONFIG_FILE, self.settings)
         except Exception as e:
             print(f"Error saving settings: {e}")
-        self.save_sites([s for s in sites if isinstance(s, dict)])
+        sites = [s for s in sites if isinstance(s, dict)]
+        self._decode_secrets(sites)
+        self.save_sites(sites)
 
     def import_sites(self, sites: List[Dict[str, Any]], groups: List[str]) -> Dict[str, int]:
         """Merges imported sites into the saved ones. A site with the same id, or else the
         same host, port and username, is updated; others are added. What belongs to this
         machine is kept: saved passwords the file leaves out, the local start folder and
         the open-at-startup choice. Returns counts of added / updated / unchanged sites."""
-        import uuid
         self.backup_sites()  # the state before the import can be restored
         current = self.sites
         by_id = {s.get("id"): s for s in current if s.get("id")}

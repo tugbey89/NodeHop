@@ -2,6 +2,7 @@ import os
 # Never touch the user's real ~/.config/nodehop (known_hosts gets test keys otherwise)
 import tempfile as _tempfile
 os.environ["NODEHOP_CONFIG_DIR"] = _tempfile.mkdtemp(prefix="nodehop_cfg_")
+os.environ["PYTHON_KEYRING_BACKEND"] = "keyring.backends.fail.Keyring"  # nor the real password vault
 
 import socket
 import threading
