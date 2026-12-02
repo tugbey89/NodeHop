@@ -3,7 +3,7 @@
 `nodehop.spec` builds a standalone NodeHop with PyInstaller (Python and all libraries included):
 
 ```bash
-pip install -r requirements.txt pyinstaller
+pip install -r requirements.txt pyinstaller    # macOS: also pillow
 python -m PyInstaller --noconfirm packaging/nodehop.spec
 dist/NodeHop/NodeHop --self-test
 ```

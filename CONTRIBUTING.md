@@ -16,7 +16,7 @@ Start NodeHop as described in the [README](README.md#-quick-start). A local test
 Run each test file on its own, without a display:
 
 ```bash
-for t in tests/test_*.py; do QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest "$t"; done
+for t in tests/test_*.py; do QT_QPA_PLATFORM=offscreen .venv/bin/python tests/run.py "$t"; done
 ```
 
 The tests use a temporary settings folder and never the real password vault. The same tests run

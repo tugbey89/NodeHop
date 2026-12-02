@@ -16,7 +16,8 @@ from nodehop.sftp_engine import SftpConnection, set_interactive_prompt_handler
 
 _HOST_KEY = paramiko.RSAKey.generate(2048)
 _USER_KEY = paramiko.RSAKey.generate(2048)
-_KEY_DIR = _tempfile.mkdtemp(prefix="nodehop_keys_")
+# Long form: paramiko takes the "~" of a short Windows name (RUNNER~1) for the home folder
+_KEY_DIR = os.path.realpath(_tempfile.mkdtemp(prefix="nodehop_keys_"))
 _KEY_FILE = os.path.join(_KEY_DIR, "id_test")
 _ENC_KEY_FILE = os.path.join(_KEY_DIR, "id_test_enc")
 _USER_KEY.write_private_key_file(_KEY_FILE)

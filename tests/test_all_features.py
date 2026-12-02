@@ -437,6 +437,7 @@ class TestNodeHopComprehensive(unittest.TestCase):
     # -------------------------------------------------------------------------
     # 10. SSH Terminal Passwordless Launcher with sshpass
     # -------------------------------------------------------------------------
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "sshpass and named pipes are for Linux and macOS")
     def test_open_ssh_terminal_with_sshpass(self):
         mock_conn = MagicMock()
         mock_conn.is_connected = True

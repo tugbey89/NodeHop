@@ -14,7 +14,7 @@ datas = [
 ]
 # Package metadata: keyring finds its vaults through it, and it holds the license texts
 BUILD_ONLY = {"pyinstaller", "pyinstaller-hooks-contrib", "pip", "setuptools", "wheel", "altgraph",
-              "macholib", "pefile"}
+              "macholib", "pefile", "pillow"}
 for dist in metadata.distributions():
     name = dist.metadata["Name"]
     if name and name.lower() not in BUILD_ONLY:
