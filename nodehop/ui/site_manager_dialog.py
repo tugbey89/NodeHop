@@ -20,6 +20,29 @@ from nodehop.ui import icons, theme
 from nodehop.ui.async_utils import call_later, run_async
 from nodehop.ui.widgets import PortEdit
 
+# Logon type combo order <-> stored auth_type values
+AUTH_TYPES = ["password", "key", "agent", "ask_password", "interactive"]
+AUTH_LABELS = [
+    "Password",
+    "SSH Key (Private Key)",
+    "SSH Agent (ssh-agent / Pageant)",
+    "Ask for password",
+    "Interactive (2FA / verification code)",
+]
+AUTH_TIP = (
+    "Password: saved with the site.\n"
+    "Ask for password: asked at the first login, kept in memory only (never saved).\n"
+    "SSH Key: a private key file (a matching <key>-cert.pub certificate is used too).\n"
+    "    Without a key file, the SSH agent and ~/.ssh/id_* keys are tried.\n"
+    "SSH Agent: only the keys loaded in ssh-agent / Pageant (ssh-add).\n"
+    "Interactive: every question of the server (password, one-time code, Duo …)\n"
+    "    is asked in a window at each login. For clusters with two-factor auth.\n\n"
+    "If a server accepts the key and then asks for a code, the code is asked too.")
+
+
+def _auth_index(auth_type: str) -> int:
+    return AUTH_TYPES.index(auth_type) if auth_type in AUTH_TYPES else 0
+
 
 def _test_connection_job(site_data: Dict[str, Any]):
     conn = SftpConnection()
@@ -352,7 +375,15 @@ class SiteManagerDialog(QDialog):
         self.btn_import_fz.setIcon(icons.icon("import"))
         self.btn_import_fz.setToolTip("Import saved sites and credentials from FileZilla")
         self.btn_import_fz.clicked.connect(self._import_from_filezilla)
-        left_layout.addWidget(self.btn_import_fz)
+        self.btn_import_sshcfg = QPushButton("Import ~/.ssh/config")
+        self.btn_import_sshcfg.setIcon(icons.icon("import"))
+        self.btn_import_sshcfg.setToolTip(
+            "Add a site for every Host entry of your ~/.ssh/config (aliases, ProxyJump, keys)")
+        self.btn_import_sshcfg.clicked.connect(self._import_from_ssh_config)
+        import_row = QHBoxLayout()
+        import_row.addWidget(self.btn_import_fz)
+        import_row.addWidget(self.btn_import_sshcfg)
+        left_layout.addLayout(import_row)
 
         io_row = QHBoxLayout()
         self.btn_export = QPushButton("Export…")
@@ -400,8 +431,14 @@ class SiteManagerDialog(QDialog):
         self.spin_port.setValue(22)
 
         self.edit_user = QLineEdit()
+        self.check_ssh_config = QCheckBox("Apply ~/.ssh/config for this host")
+        self.check_ssh_config.setToolTip(
+            "Like the ssh command: when the host matches a Host entry in ~/.ssh/config, its\n"
+            "HostName, User, Port, IdentityFile, CertificateFile, ProxyJump and ProxyCommand\n"
+            "are used for whatever this site leaves empty. Read again at every connect.")
         self.combo_auth = QComboBox()
-        self.combo_auth.addItems(["Password", "SSH Key (Private Key)"])
+        self.combo_auth.addItems(AUTH_LABELS)
+        self.combo_auth.setToolTip(AUTH_TIP)
         self.combo_auth.currentIndexChanged.connect(self._toggle_auth_fields)
 
         self.edit_pass = QLineEdit()
@@ -447,6 +484,7 @@ class SiteManagerDialog(QDialog):
         form_gen.addRow("Target Host / IP:", self.edit_host)
         form_gen.addRow("SSH Port:", self.spin_port)
         form_gen.addRow("Username:", self.edit_user)
+        form_gen.addRow("SSH config:", self.check_ssh_config)
         form_gen.addRow("Logon Type:", self.combo_auth)
         form_gen.addRow("Password:", self.edit_pass)
         self.lbl_pass = form_gen.labelForField(self.edit_pass)
@@ -482,7 +520,8 @@ class SiteManagerDialog(QDialog):
 
         self.edit_jump_user = QLineEdit()
         self.combo_jump_auth = QComboBox()
-        self.combo_jump_auth.addItems(["Password", "SSH Key (Private Key)"])
+        self.combo_jump_auth.addItems(AUTH_LABELS)
+        self.combo_jump_auth.setToolTip(self.combo_auth.toolTip())
         self.combo_jump_auth.currentIndexChanged.connect(self._toggle_jump_auth_fields)
 
         self.edit_jump_pass = QLineEdit()
@@ -512,6 +551,17 @@ class SiteManagerDialog(QDialog):
 
         form_jump.addWidget(self.grp_jump)
 
+        self.grp_proxy = QGroupBox("Proxy command (optional)")
+        proxy_layout = QVBoxLayout(self.grp_proxy)
+        self.edit_proxy_cmd = QLineEdit()
+        self.edit_proxy_cmd.setPlaceholderText("e.g.  ssh -W %h:%p gateway.example.edu")
+        self.edit_proxy_cmd.setToolTip(
+            "Run this command and talk SSH through its input/output, like OpenSSH's ProxyCommand.\n"
+            "%h = host, %p = port, %r = user, %% = %. With a jump host it opens the connection\n"
+            "to the jump host. The command cannot ask questions: use keys or the SSH agent in it.")
+        proxy_layout.addWidget(self.edit_proxy_cmd)
+        form_jump.addWidget(self.grp_proxy)
+
         # Info Box
         info_label = QLabel(
             "<b>How the jump host works</b><br>"
@@ -524,7 +574,7 @@ class SiteManagerDialog(QDialog):
         form_jump.addWidget(info_label)
         form_jump.addStretch()
 
-        self.tabs.addTab(tab_jump, "Jump host")
+        self.tabs.addTab(tab_jump, "Jump host / Proxy")
 
         right_layout.addWidget(self.tabs)
 
@@ -730,9 +780,11 @@ class SiteManagerDialog(QDialog):
         self.edit_host.setText(site.get("host", ""))
         self.spin_port.setValue(int(site.get("port", 22) or 22))
         self.edit_user.setText(site.get("username", ""))
+        self.check_ssh_config.setChecked(bool(site.get("use_ssh_config", False)))
+        self.edit_proxy_cmd.setText(site.get("proxy_command", ""))
 
         auth = site.get("auth_type", "password")
-        self.combo_auth.setCurrentIndex(1 if auth == "key" else 0)
+        self.combo_auth.setCurrentIndex(_auth_index(auth))
         self.edit_pass.setText(site.get("password", ""))
         self.edit_key.setText(site.get("key_path", "") if auth == "key" else "")
         self.edit_remote_dir.setText(site.get("remote_dir", ""))
@@ -746,7 +798,7 @@ class SiteManagerDialog(QDialog):
         self.edit_jump_user.setText(site.get("jump_user", ""))
 
         j_auth = site.get("jump_auth_type", "password")
-        self.combo_jump_auth.setCurrentIndex(1 if j_auth == "key" else 0)
+        self.combo_jump_auth.setCurrentIndex(_auth_index(j_auth))
         self.edit_jump_pass.setText(site.get("jump_password", ""))
         self.edit_jump_key.setText(site.get("jump_key_path", "") if j_auth == "key" else "")
 
@@ -943,6 +995,8 @@ class SiteManagerDialog(QDialog):
         self.edit_host.clear()
         self.spin_port.setValue(22)
         self.edit_user.clear()
+        self.check_ssh_config.setChecked(False)
+        self.edit_proxy_cmd.clear()
         self.combo_auth.setCurrentIndex(0)
         self.edit_pass.clear()
         self.edit_key.clear()
@@ -957,34 +1011,49 @@ class SiteManagerDialog(QDialog):
         self.edit_jump_pass.clear()
         self.edit_jump_key.clear()
 
+    INTERACTIVE_PASS_HINT = "Optional: answers the password question; codes are always asked"
+
+    PASS_HINTS = {
+        "key": "Optional passphrase for encrypted key",
+        "interactive": INTERACTIVE_PASS_HINT,
+        "ask_password": "Asked at login, not saved",
+        "agent": "Not needed: the agent holds the key",
+    }
+
+    @classmethod
+    def _apply_auth_fields(cls, auth: str, label, edit_pass, key_widgets, prefix: str = ""):
+        is_key = auth == "key"
+        uses_pass = auth not in ("ask_password", "agent")
+        edit_pass.setEnabled(uses_pass)
+        if not uses_pass:
+            edit_pass.clear()
+        if label is not None:
+            label.setText(f"{prefix}Key Passphrase:" if is_key else f"{prefix}Password:")
+        edit_pass.setPlaceholderText(cls.PASS_HINTS.get(auth, ""))
+        for w in key_widgets:
+            w.setEnabled(is_key)
+
     def _toggle_auth_fields(self):
-        is_key = (self.combo_auth.currentIndex() == 1)
-        self.edit_pass.setEnabled(True)
-        if self.lbl_pass is not None:
-            self.lbl_pass.setText("Key Passphrase:" if is_key else "Password:")
-        self.edit_pass.setPlaceholderText("Optional passphrase for encrypted key" if is_key else "")
-        self.edit_key.setEnabled(is_key)
-        self.btn_browse_key.setEnabled(is_key)
-        self.btn_clear_key.setEnabled(is_key)
+        self._apply_auth_fields(AUTH_TYPES[self.combo_auth.currentIndex()], self.lbl_pass,
+                                self.edit_pass,
+                                (self.edit_key, self.btn_browse_key, self.btn_clear_key))
 
     def _toggle_jump_fields(self):
         enabled = self.check_use_jump.isChecked()
         self.grp_jump.setEnabled(enabled)
 
     def _toggle_jump_auth_fields(self):
-        is_key = (self.combo_jump_auth.currentIndex() == 1)
-        self.edit_jump_pass.setEnabled(True)
-        if self.lbl_jump_pass is not None:
-            self.lbl_jump_pass.setText("Jump Key Passphrase:" if is_key else "Jump Password:")
-        self.edit_jump_pass.setPlaceholderText("Optional passphrase for encrypted jump key" if is_key else "")
-        self.edit_jump_key.setEnabled(is_key)
-        self.btn_jump_key_browse.setEnabled(is_key)
-        self.btn_jump_key_clear.setEnabled(is_key)
+        self._apply_auth_fields(AUTH_TYPES[self.combo_jump_auth.currentIndex()], self.lbl_jump_pass,
+                                self.edit_jump_pass,
+                                (self.edit_jump_key, self.btn_jump_key_browse, self.btn_jump_key_clear),
+                                prefix="Jump ")
 
     def _get_form_site_data(self) -> Dict[str, Any]:
         site_id = self.selected_site.get("id") if self.selected_site else str(uuid.uuid4())[:8]
-        is_key = (self.combo_auth.currentIndex() == 1)
-        is_jump_key = (self.combo_jump_auth.currentIndex() == 1)
+        auth = AUTH_TYPES[self.combo_auth.currentIndex()]
+        jump_auth = AUTH_TYPES[self.combo_jump_auth.currentIndex()]
+        is_key = auth == "key"
+        is_jump_key = jump_auth == "key"
         folder = self.combo_folder.currentText().strip()
         # Preserve non-form keys (such as "notes") stored on the site profile
         data = dict(self.selected_site) if isinstance(self.selected_site, dict) else {}
@@ -995,7 +1064,9 @@ class SiteManagerDialog(QDialog):
             "host": self.edit_host.text().strip(),
             "port": self.spin_port.value(),
             "username": self.edit_user.text().strip(),
-            "auth_type": "key" if is_key else "password",
+            "use_ssh_config": self.check_ssh_config.isChecked(),
+            "proxy_command": self.edit_proxy_cmd.text().strip(),
+            "auth_type": auth,
             "password": self.edit_pass.text(),
             "key_path": self.edit_key.text().strip() if is_key else "",
             "remote_dir": self.edit_remote_dir.text().strip(),
@@ -1005,7 +1076,7 @@ class SiteManagerDialog(QDialog):
             "jump_host": self.edit_jump_host.text().strip(),
             "jump_port": self.spin_jump_port.value(),
             "jump_user": self.edit_jump_user.text().strip(),
-            "jump_auth_type": "key" if is_jump_key else "password",
+            "jump_auth_type": jump_auth,
             "jump_password": self.edit_jump_pass.text(),
             "jump_key_path": self.edit_jump_key.text().strip() if is_jump_key else "",
         })
@@ -1324,6 +1395,35 @@ class SiteManagerDialog(QDialog):
             self, "Import finished",
             f"FileZilla import finished: {added} new site(s), {updated} existing site(s) updated."
         )
+
+    def _import_from_ssh_config(self):
+        from nodehop.config import parse_ssh_config_sites
+        from nodehop.sftp_engine import ssh_config_path
+        sites = parse_ssh_config_sites()
+        if not sites:
+            QMessageBox.information(
+                self, "Notice", f"No Host entries found in {ssh_config_path()}.")
+            return
+        added = 0
+        for site in sites:
+            if any(x.get("id") == site["id"] or
+                   (x.get("host") == site["host"] and x.get("username") == site["username"])
+                   for x in self.cfg.sites):
+                continue
+            self.cfg.sites.append(site)
+            added += 1
+        if added:
+            groups = self.cfg.settings.get("site_groups") or []
+            if "SSH config" not in groups:
+                groups.append("SSH config")
+                self.cfg.settings["site_groups"] = groups
+                self.cfg.save_settings()
+        self.cfg.save_sites(self.cfg.sites)
+        self._load_sites_list()
+        QMessageBox.information(
+            self, "Import finished",
+            f"~/.ssh/config import finished: {added} new site(s), "
+            f"{len(sites) - added} already present.")
 
     def _test_connection(self):
         if self._testing:

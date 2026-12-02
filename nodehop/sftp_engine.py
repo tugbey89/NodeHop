@@ -162,6 +162,370 @@ def load_private_key(key_path: str, password: Optional[str] = None) -> Optional[
             continue
     return None
 
+class InteractiveAuthCancelled(paramiko.SSHException):
+    """The user closed the keyboard-interactive (2FA / OTP) prompt."""
+
+
+# Shows keyboard-interactive prompts to the user. The GUI registers it at startup:
+#   handler(host, username, title, instructions, prompts) -> list of answers, or None if
+#   the user cancelled. ``prompts`` is a list of (text, echo) pairs as sent by the server.
+# It is called from a background (paramiko transport) thread and may block.
+InteractivePromptHandler = Callable[[str, str, str, str, List[Tuple[str, bool]]], Optional[List[str]]]
+_interactive_prompt_handler: Optional[InteractivePromptHandler] = None
+
+# Time allowed for an interactive login: the user may need to type a code or approve a push.
+INTERACTIVE_AUTH_TIMEOUT = 300
+
+
+def set_interactive_prompt_handler(handler: Optional[InteractivePromptHandler]) -> None:
+    global _interactive_prompt_handler
+    _interactive_prompt_handler = handler
+
+
+def _ask_user(host: str, user: str, title: str, instructions: str,
+              prompts: List[Tuple[str, bool]]) -> List[str]:
+    """Shows ``prompts`` to the user through the registered handler. Raises
+    InteractiveAuthCancelled if the user cancels."""
+    handler = _interactive_prompt_handler
+    if handler is None:
+        raise paramiko.AuthenticationException(
+            "The server asks interactive questions but no prompt window is available.")
+    answers = handler(host, user, title or "", instructions or "", prompts)
+    if answers is None:
+        raise InteractiveAuthCancelled("Login cancelled.")
+    answers = [str(a) for a in answers]
+    return (answers + [""] * len(prompts))[:len(prompts)]
+
+
+def _auth_keyboard_interactive(transport: paramiko.Transport, host: str, user: str,
+                               saved_password: str = "") -> None:
+    """Keyboard-interactive login (password + OTP / Duo etc.): every question the server
+    asks is shown to the user. A saved password answers the first password prompt once,
+    so with "password + code" logins only the code has to be typed.
+
+    Falls back to plain password auth (asked the same way) for servers that do not offer
+    keyboard-interactive. Raises paramiko.AuthenticationException on failure and
+    InteractiveAuthCancelled when the user cancels."""
+    pw_left = [saved_password]
+
+    def ask(title: str, instructions: str, prompts: List[Tuple[str, bool]]) -> List[str]:
+        prompts = [(str(t), bool(e)) for t, e in prompts]
+        if not prompts:
+            # Info-only round (banner text, "Duo push sent" ...): nothing to answer.
+            # Show nothing; the server continues on its own.
+            return []
+        if (pw_left[0] and len(prompts) == 1 and not prompts[0][1]
+                and "password" in prompts[0][0].lower()):
+            answer, pw_left[0] = pw_left[0], ""
+            return [answer]
+        return _ask_user(host, user, title, instructions, prompts)
+
+    old_timeout = transport.auth_timeout
+    transport.auth_timeout = INTERACTIVE_AUTH_TIMEOUT
+    try:
+        try:
+            transport.auth_interactive(user, ask)
+        except paramiko.BadAuthenticationType as e:
+            allowed = list(getattr(e, "allowed_types", []) or [])
+            if "password" not in allowed:
+                raise paramiko.AuthenticationException(
+                    "The server does not accept interactive or password login "
+                    f"(it allows: {', '.join(allowed) or 'nothing'}). Use the SSH key logon type.")
+            answers = ask("", "", [("Password: ", False)])
+            transport.auth_password(user, answers[0], fallback=False)
+    finally:
+        transport.auth_timeout = old_timeout
+    if not transport.is_authenticated():
+        raise paramiko.AuthenticationException("Authentication failed.")
+
+
+def _attach_certificate(key: paramiko.PKey, key_path: str) -> paramiko.PKey:
+    """Loads ``<key>-cert.pub`` next to the key when it exists (OpenSSH certificates, as
+    handed out by e.g. sshproxy or step-ca); the server then sees a certificate login."""
+    for cert in (key_path + "-cert.pub", os.path.splitext(key_path)[0] + "-cert.pub"):
+        if os.path.isfile(cert):
+            try:
+                key.load_certificate(cert)
+                break
+            except Exception:
+                continue
+    return key
+
+
+_DEFAULT_KEY_NAMES = ("id_ed25519", "id_ecdsa", "id_rsa")
+
+
+def _default_key_files() -> List[str]:
+    out = []
+    for d in (".ssh", "ssh"):
+        for name in _DEFAULT_KEY_NAMES:
+            path = str(Path.home() / d / name)
+            if os.path.isfile(path):
+                out.append(path)
+    return out
+
+
+class _KeySource:
+    """Yields the keys to offer for "key" / "agent" logins, opening the agent lazily."""
+
+    def __init__(self, auth: str, key_path: str, passphrase: str, cert_path: str = ""):
+        self.auth = auth
+        self.cert_path = os.path.expanduser(cert_path or "")
+        self.key_path = os.path.expanduser(key_path or "")
+        self.passphrase = passphrase or None
+        self.agent: Optional[paramiko.Agent] = None
+        self.problem = ""  # why no key could be offered
+
+    def _agent_keys(self):
+        try:
+            self.agent = paramiko.Agent()
+            return list(self.agent.get_keys())
+        except Exception:
+            return []
+
+    def __iter__(self):
+        if self.auth == "agent":
+            keys = self._agent_keys()
+            if not keys:
+                self.problem = ("No SSH agent is running or it holds no keys "
+                                "(start ssh-agent / Pageant and add your key with ssh-add).")
+            yield from keys
+            return
+        if self.key_path:
+            if not os.path.isfile(self.key_path):
+                self.problem = f"SSH key file not found: {self.key_path}"
+            else:
+                key = load_private_key(self.key_path, self.passphrase)
+                if key is not None:
+                    _attach_certificate(key, self.key_path)
+                    if self.cert_path and os.path.isfile(self.cert_path):
+                        try:
+                            key.load_certificate(self.cert_path)
+                        except Exception:
+                            pass
+                    yield key
+                    return  # an explicit key is the only one offered
+                self.problem = (f"Could not read the SSH key {self.key_path} "
+                                "(wrong passphrase or unsupported key type).")
+        # No usable key file: try the agent, then ~/.ssh/id_*
+        yield from self._agent_keys()
+        for path in _default_key_files():
+            if os.path.abspath(path) == os.path.abspath(self.key_path or "-"):
+                continue
+            key = load_private_key(path, self.passphrase)
+            if key is not None:
+                yield _attach_certificate(key, path)
+
+    def close(self):
+        if self.agent is not None:
+            try:
+                self.agent.close()
+            except Exception:
+                pass
+
+
+def _auth_publickeys(transport: paramiko.Transport, user: str, keys: _KeySource) -> List[str]:
+    """Offers the keys one by one. Returns [] when logged in, or the methods the server
+    still wants after a key was accepted ("publickey,keyboard-interactive" two-factor)."""
+    tried = 0
+    for key in keys:
+        tried += 1
+        try:
+            allowed = transport.auth_publickey(user, key)
+        except paramiko.BadAuthenticationType as e:
+            allowed_types = list(getattr(e, "allowed_types", []) or [])
+            raise paramiko.AuthenticationException(
+                "The server does not accept SSH keys "
+                f"(it allows: {', '.join(allowed_types) or 'nothing'}).")
+        except paramiko.AuthenticationException:
+            continue
+        if transport.is_authenticated():
+            return []
+        if allowed:
+            return list(allowed)  # partial success: a second step is required
+    if tried == 0:
+        raise paramiko.AuthenticationException(keys.problem or "No SSH key available.")
+    raise paramiko.AuthenticationException(
+        keys.problem or "The server did not accept the SSH key.")
+
+
+# ------------------------------------------------------------------ ~/.ssh/config
+def ssh_config_path() -> Path:
+    return Path.home() / ".ssh" / "config"
+
+
+def load_ssh_config(path: Optional[Path] = None) -> Optional[paramiko.SSHConfig]:
+    p = Path(path) if path else ssh_config_path()
+    if not p.is_file():
+        return None
+    try:
+        return paramiko.SSHConfig.from_path(str(p))
+    except Exception:
+        return None
+
+
+def ssh_config_hosts(cfg: Optional[paramiko.SSHConfig]) -> List[str]:
+    """Concrete host aliases (no wildcard / negated patterns) of an ssh config."""
+    if cfg is None:
+        return []
+    out = []
+    for name in sorted(cfg.get_hostnames()):
+        if name and not any(c in name for c in "*?!") and name not in out:
+            out.append(name)
+    return out
+
+
+def _ssh_lookup(cfg: Optional[paramiko.SSHConfig], host: str) -> Dict[str, Any]:
+    if cfg is None or not host:
+        return {}
+    try:
+        return dict(cfg.lookup(host))
+    except Exception:
+        return {}
+
+
+def _first_existing_file(paths) -> str:
+    if isinstance(paths, str):
+        paths = [paths]
+    for p in paths or []:
+        p = os.path.expanduser(str(p))
+        if os.path.isfile(p):
+            return p
+    return ""
+
+
+def _parse_jump_spec(spec: str) -> Tuple[str, str, int]:
+    """``[user@]host[:port]`` or ``ssh://[user@]host[:port]`` -> (user, host, port)."""
+    spec = spec.strip()
+    if spec.startswith("ssh://"):
+        spec = spec[len("ssh://"):]
+    user = ""
+    if "@" in spec:
+        user, spec = spec.rsplit("@", 1)
+    port = 0
+    if spec.startswith("["):  # [ipv6]:port
+        host, _, rest = spec[1:].partition("]")
+        if rest.startswith(":") and rest[1:].isdigit():
+            port = int(rest[1:])
+    elif spec.count(":") == 1:
+        host, _, p = spec.partition(":")
+        port = int(p) if p.isdigit() else 0
+    else:
+        host = spec
+    return user, host, port
+
+
+def resolve_with_ssh_config(config: Dict[str, Any],
+                            ssh_cfg: Optional[paramiko.SSHConfig] = None) -> Tuple[Dict[str, Any], List[str]]:
+    """Fills a site from ~/.ssh/config like OpenSSH would (only what the site leaves open):
+    HostName, User, Port, IdentityFile, CertificateFile, ProxyJump, ProxyCommand.
+    Returns (new config, names of the settings that were used)."""
+    cfg = dict(config)
+    if ssh_cfg is None:
+        ssh_cfg = load_ssh_config()
+    alias = (cfg.get("host") or "").strip()
+    found = _ssh_lookup(ssh_cfg, alias)
+    used: List[str] = []
+    if set(found) <= {"hostname"} and (found.get("hostname") or alias) == alias:
+        return cfg, used  # no Host entry applies (paramiko always echoes the hostname)
+    cfg["ssh_alias"] = alias
+
+    hostname = (found.get("hostname") or "").strip()
+    if hostname and hostname != alias:
+        cfg["host"] = hostname
+        used.append("HostName")
+    if not (cfg.get("username") or "").strip() and found.get("user"):
+        cfg["username"] = found["user"]
+        used.append("User")
+    if int(cfg.get("port") or 22) == 22 and str(found.get("port", "")).isdigit():
+        if int(found["port"]) != 22:
+            cfg["port"] = int(found["port"])
+            used.append("Port")
+    if cfg.get("auth_type") == "key":
+        if not (cfg.get("key_path") or "").strip():
+            key = _first_existing_file(found.get("identityfile"))
+            if key:
+                cfg["key_path"] = key
+                used.append("IdentityFile")
+        cert = _first_existing_file(found.get("certificatefile"))
+        if cert and not cfg.get("cert_path"):
+            cfg["cert_path"] = cert
+            used.append("CertificateFile")
+
+    has_route = bool(cfg.get("use_jump")) or bool((cfg.get("proxy_command") or "").strip())
+    proxy_jump = (found.get("proxyjump") or "").strip()
+    proxy_cmd = (found.get("proxycommand") or "").strip()
+    if not has_route and proxy_jump and proxy_jump.lower() != "none":
+        hops = [h for h in proxy_jump.split(",") if h.strip()]
+        if len(hops) == 1:
+            j_user, j_host, j_port = _parse_jump_spec(hops[0])
+            j_found = _ssh_lookup(ssh_cfg, j_host)
+            cfg.update({
+                "use_jump": True,
+                "jump_host": (j_found.get("hostname") or j_host).strip(),
+                "jump_port": j_port or int(j_found.get("port") or 22),
+                "jump_user": j_user or j_found.get("user") or cfg.get("username", ""),
+                "jump_auth_type": "key",
+                "jump_key_path": _first_existing_file(j_found.get("identityfile")),
+                "jump_password": "",
+            })
+        else:
+            # Several hops: let OpenSSH walk the chain and hand us the last stream.
+            *first, last = [h.strip() for h in hops]
+            cfg["proxy_command"] = (f"ssh -J {shlex.quote(','.join(first))} "
+                                    f"-W %h:%p {shlex.quote(last)}")
+        used.append("ProxyJump")
+    elif not has_route and proxy_cmd and proxy_cmd.lower() != "none":
+        cfg["proxy_command"] = proxy_cmd
+        used.append("ProxyCommand")
+    return cfg, used
+
+
+# ------------------------------------------------------------------ ProxyCommand
+def expand_proxy_command(cmd: str, host: str, port: int, user: str, alias: str = "") -> str:
+    """OpenSSH tokens: %h host, %p port, %r user, %n alias as typed, %% a literal %."""
+    tokens = {"h": host, "p": str(port), "r": user, "n": alias or host, "%": "%"}
+    out, i = [], 0
+    while i < len(cmd):
+        c = cmd[i]
+        if c == "%" and i + 1 < len(cmd) and cmd[i + 1] in tokens:
+            out.append(tokens[cmd[i + 1]])
+            i += 2
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+class ShellProxyCommand(paramiko.ProxyCommand):
+    """paramiko.ProxyCommand run through the shell like OpenSSH does (pipes, quoting and
+    ``~`` work), with no console window on Windows."""
+
+    def __init__(self, command_line: str):
+        if sys.platform == "win32":
+            argv = ["cmd.exe", "/d", "/c", command_line]
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        else:
+            argv = ["/bin/sh", "-c", command_line]
+            flags = 0
+        self.cmd = argv
+        self.process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE, bufsize=0, creationflags=flags)
+        self.timeout = None
+
+    def failure(self) -> str:
+        """Why the command stopped (exit code + the end of its stderr), or "" if it runs."""
+        code = self.process.poll()
+        if code is None:
+            return ""
+        try:
+            err = self.process.stderr.read().decode("utf-8", "replace").strip()
+        except Exception:
+            err = ""
+        err = err[-600:]
+        return f"exit code {code}" + (f": {err}" if err else "")
+
+
 class SftpConnection:
     """
     Manages active SFTP and SSH connections, supporting both direct
@@ -170,6 +534,9 @@ class SftpConnection:
     def __init__(self):
         self.ssh_client: Optional[paramiko.SSHClient] = None
         self.jump_client: Optional[paramiko.SSHClient] = None
+        self.jump_transport: Optional[paramiko.Transport] = None  # jump login without SSHClient
+        # "Ask for password" answers, kept in memory only, so reconnects do not ask again
+        self._asked_passwords: Dict[Tuple[str, int, str], str] = {}
         self.target_transport: Optional[paramiko.Transport] = None
         self.sftp: Optional[paramiko.SFTPClient] = None
         self.is_connected: bool = False
@@ -192,6 +559,12 @@ class SftpConnection:
     def _connect(self, config: Dict[str, Any]) -> Tuple[bool, str]:
         self.close()
         self.current_site_info = dict(config)
+        ssh_config_used: List[str] = []
+        if config.get("use_ssh_config"):
+            config, ssh_config_used = resolve_with_ssh_config(config)
+        # What was actually dialled (direct server-to-server copy needs the real address)
+        self.current_site_info["resolved"] = {
+            k: config.get(k) for k in ("host", "port", "username", "use_jump", "proxy_command")}
 
         target_host = config.get("host", "").strip()
         target_port = int(config.get("port", 22) or 22)
@@ -201,6 +574,8 @@ class SftpConnection:
         # If auth_type is password, ignore any SSH key configured!
         target_key = config.get("key_path", "") if target_auth == "key" else ""
         target_passphrase = config.get("key_passphrase", "")
+        target_cert = config.get("cert_path", "") if target_auth == "key" else ""
+        ssh_alias = config.get("ssh_alias", "")
 
         use_jump = config.get("use_jump", False)
         jump_host = config.get("jump_host", "").strip()
@@ -213,34 +588,53 @@ class SftpConnection:
         if not target_host or not target_user:
             return False, "Target host and username are required."
 
+        def target_login(t: paramiko.Transport):
+            self._login(t, target_host, target_port, target_user, target_auth, target_pass,
+                        target_key, target_passphrase or target_pass, target_cert)
+
+        # ProxyCommand opens the first connection (the jump host's, if there is one)
+        proxy_template = (config.get("proxy_command") or "").strip()
+        proxy: Optional[ShellProxyCommand] = None
+
+        def first_socket(host: str, port: int, user: str):
+            nonlocal proxy
+            if proxy_template:
+                proxy = ShellProxyCommand(expand_proxy_command(
+                    proxy_template, host, port, user, ssh_alias if host == target_host else host))
+                return proxy
+            return socket.create_connection((host, port), timeout=15)
+
         try:
             if use_jump:
                 if not jump_host or not jump_user:
                     return False, "Jump Host (Intermediate host) was enabled, but host or username is empty."
 
                 # Step 1: Connect to Jump Host
-                self.jump_client = paramiko.SSHClient()
-                _configure_ssh_client_host_keys(self.jump_client, jump_host, jump_port)
-                
-                jump_pkey = None
-                if jump_auth == "key" and jump_key and os.path.exists(jump_key):
-                    jump_pkey = load_private_key(jump_key, jump_pass)
-
-                self.jump_client.connect(
-                    hostname=jump_host,
-                    port=jump_port,
-                    username=jump_user,
-                    password=jump_pass if not jump_pkey else None,
-                    pkey=jump_pkey,
-                    timeout=15,
-                    banner_timeout=20,
-                    auth_timeout=30,
-                    look_for_keys=(jump_auth == "key"),
-                    allow_agent=(jump_auth == "key")
-                )
+                if jump_auth == "password":
+                    self.jump_client = paramiko.SSHClient()
+                    _configure_ssh_client_host_keys(self.jump_client, jump_host, jump_port)
+                    self.jump_client.connect(
+                        hostname=jump_host,
+                        port=jump_port,
+                        username=jump_user,
+                        password=jump_pass,
+                        sock=first_socket(jump_host, jump_port, jump_user) if proxy_template else None,
+                        timeout=15,
+                        banner_timeout=20,
+                        auth_timeout=30,
+                        look_for_keys=False,
+                        allow_agent=False
+                    )
+                else:
+                    self.jump_transport = self._open_transport(
+                        first_socket(jump_host, jump_port, jump_user),
+                        jump_host, jump_port,
+                        lambda t: self._login(t, jump_host, jump_port, jump_user, jump_auth,
+                                              jump_pass, jump_key, jump_pass))
 
                 # Step 2: Open channel through Jump Host to Target
-                jump_trans = self.jump_client.get_transport()
+                jump_trans = (self.jump_transport if self.jump_transport is not None
+                              else self.jump_client.get_transport())
                 if not jump_trans:
                     self.close()
                     return False, "Failed to start Jump host transport."
@@ -252,71 +646,46 @@ class SftpConnection:
                     self.close()
                     return False, f"Failed to open tunnel to {target_host}:{target_port} via Jump host."
 
-                # Step 3: Connect SSH Transport over the channel
-                self.target_transport = paramiko.Transport(channel)
-                _prefer_known_key_types(self.target_transport, target_host, target_port)
-                self.target_transport.start_client(timeout=15)
-                _verify_or_trust_host_key(
-                    target_host, target_port, self.target_transport.get_remote_server_key()
-                )
-
-                target_pkey = None
-                if target_auth == "key" and target_key and os.path.exists(target_key):
-                    target_pkey = load_private_key(target_key, target_passphrase or target_pass)
-
-                if not target_pkey and target_auth == "key":
-                    target_pkey = self._agent_auth(self.target_transport, target_user)
-                if target_pkey is True:
-                    pass  # authenticated with an SSH agent key
-                elif target_pkey:
-                    self.target_transport.auth_publickey(target_user, target_pkey)
-                elif target_pass:
-                    self.target_transport.auth_password(target_user, target_pass)
-                else:
-                    try:
-                        self.target_transport.auth_none(target_user)
-                    except Exception:
-                        self.close()
-                        return False, "Password or valid SSH key not provided."
-
-                if not self.target_transport.is_authenticated():
-                    self.close()
-                    return False, f"Authentication failed on {target_host}."
-
+                # Step 3: SSH to the target over the tunnel
+                self.target_transport = self._open_transport(channel, target_host, target_port, target_login)
                 self.sftp = paramiko.SFTPClient.from_transport(self.target_transport)
                 if self.sftp is None:
                     self.close()
                     return False, f"Failed to start SFTP subsystem on {target_host}."
 
-            else:
-                # Direct Connection
+            elif target_auth == "password":
+                # Direct connection, saved password
                 self.ssh_client = paramiko.SSHClient()
                 _configure_ssh_client_host_keys(self.ssh_client, target_host, target_port)
-
-                target_pkey = None
-                if target_auth == "key" and target_key and os.path.exists(target_key):
-                    target_pkey = load_private_key(target_key, target_passphrase or target_pass)
-
-                # Key auth without a loadable key file: let paramiko try the SSH agent and
-                # ~/.ssh/id_* (before, nothing was tried and the login always failed).
-                use_keys = target_auth == "key" and not target_pkey
                 self.ssh_client.connect(
                     hostname=target_host,
                     port=target_port,
                     username=target_user,
-                    password=target_pass if not target_pkey else None,
-                    pkey=target_pkey,
+                    password=target_pass,
+                    sock=first_socket(target_host, target_port, target_user) if proxy_template else None,
                     timeout=15,
                     banner_timeout=20,
                     auth_timeout=30,
-                    look_for_keys=use_keys,
-                    allow_agent=use_keys
+                    look_for_keys=False,
+                    allow_agent=False
                 )
                 self.sftp = self.ssh_client.open_sftp()
 
+            else:
+                # Direct connection with any other logon type. Built on a bare Transport:
+                # SSHClient.connect() would answer 2FA questions on stdin.
+                self.target_transport = self._open_transport(
+                    first_socket(target_host, target_port, target_user),
+                    target_host, target_port, target_login)
+                self.sftp = paramiko.SFTPClient.from_transport(self.target_transport)
+                if self.sftp is None:
+                    self.close()
+                    return False, f"Failed to start SFTP subsystem on {target_host}."
+
             self._set_sftp_timeout(self.sftp)
 
-            for trans in (self.get_transport(), self.jump_client.get_transport() if self.jump_client else None):
+            jump_t = self.jump_transport or (self.jump_client.get_transport() if self.jump_client else None)
+            for trans in (self.get_transport(), jump_t):
                 if trans is not None:
                     try:
                         trans.set_keepalive(self.keepalive_interval)
@@ -327,6 +696,10 @@ class SftpConnection:
             msg = f"Connected to {target_host}"
             if use_jump:
                 msg += f" (via Jump Host: {jump_host})"
+            if proxy_template:
+                msg += " (via proxy command)"
+            if ssh_config_used:
+                msg += f" [~/.ssh/config: {', '.join(ssh_config_used)}]"
             return True, msg
 
         except paramiko.BadHostKeyException as e:
@@ -340,11 +713,26 @@ class SftpConnection:
             self.close()
             return False, (f"Jump host could not open a tunnel to {target_host}:{target_port} "
                            f"({e}). Check the target address and that TCP forwarding is allowed.")
-        except paramiko.AuthenticationException:
+        except InteractiveAuthCancelled:
             self.close()
+            return False, self.LOGIN_CANCELLED
+        except paramiko.AuthenticationException as e:
+            self.close()
+            detail = str(e).strip()
+            if detail and detail.rstrip(".") not in ("Authentication failed", "Authentication timeout"):
+                return False, f"Authentication failed: {detail}"
+            if detail.startswith("Authentication timeout"):
+                return False, "Authentication timed out (no answer in time)."
+            if "interactive" in (target_auth, jump_auth):
+                return False, "Authentication failed: wrong password or verification code."
             return False, "Authentication failed: Invalid username, password, or SSH key."
         except (socket.timeout, TimeoutError):
             self.close()
+            if proxy is not None:
+                why = proxy.failure()
+                if why:
+                    return False, f"Proxy command failed ({why})."
+                return False, "No SSH answer through the proxy command (timed out). Check the command."
             return False, "Connection timed out. Please check network connection and host settings."
         except paramiko.ssh_exception.NoValidConnectionsError:
             self.close()
@@ -358,25 +746,95 @@ class SftpConnection:
             return False, "Connection refused. Is the SSH service running on that host/port?"
         except Exception as e:
             self.close()
+            if proxy is not None:
+                why = proxy.failure()
+                if why:
+                    return False, f"Proxy command failed ({why})."
             return False, f"Connection error: {str(e) or e.__class__.__name__}"
 
+    LOGIN_CANCELLED = "Login cancelled."
+
     @staticmethod
-    def _agent_auth(transport: paramiko.Transport, user: str):
-        """Tries the keys of a running SSH agent. Returns True when one was accepted."""
+    def _open_transport(sock, host: str, port: int,
+                        login: Callable[[paramiko.Transport], None]) -> paramiko.Transport:
+        """Starts SSH on ``sock`` (a socket or a jump-host channel), checks the host key and
+        runs ``login`` on the new transport. Closes it again on any failure."""
         try:
-            keys = paramiko.Agent().get_keys()
+            sock.settimeout(None)
         except Exception:
-            return None
-        for key in keys:
+            pass
+        trans = paramiko.Transport(sock)
+        try:
+            trans.banner_timeout = 20
+            _prefer_known_key_types(trans, host, port)
+            trans.start_client(timeout=15)
+            if not trans.is_active() or not getattr(trans, "initial_kex_done", True):
+                # paramiko returns from start_client() on timeout without raising
+                raise TimeoutError("SSH handshake timed out")
+            _verify_or_trust_host_key(host, port, trans.get_remote_server_key())
+            login(trans)
+            if not trans.is_authenticated():
+                raise paramiko.AuthenticationException("Authentication failed.")
+        except BaseException:
+            trans.close()
+            raise
+        return trans
+
+    def _login(self, t: paramiko.Transport, host: str, port: int, user: str, auth: str,
+               password: str, key_path: str, passphrase: str, cert_path: str = "") -> None:
+        """Authenticates ``t`` with the site's logon type."""
+        if auth == "interactive":
+            _auth_keyboard_interactive(t, host, user, password)
+            return
+
+        if auth == "ask_password":
+            # Asked once, then kept in memory (never saved) so reconnects do not ask again.
+            mem_key = (host, port, user)
+            pw = self._asked_passwords.get(mem_key)
+            if pw is None:
+                pw = _ask_user(host, user, "", "", [("Password: ", False)])[0]
+            old_timeout = t.auth_timeout
+            t.auth_timeout = INTERACTIVE_AUTH_TIMEOUT
             try:
-                transport.auth_publickey(user, key)
-                if transport.is_authenticated():
-                    return True
+                # fallback=True also answers a one-question keyboard-interactive login
+                t.auth_password(user, pw)
             except paramiko.AuthenticationException:
-                continue
-            except Exception:
-                break
-        return None
+                self._asked_passwords.pop(mem_key, None)
+                raise
+            finally:
+                t.auth_timeout = old_timeout
+            if t.is_authenticated():
+                self._asked_passwords[mem_key] = pw
+            return
+
+        if auth == "password":
+            if password:
+                t.auth_password(user, password)
+            else:
+                try:
+                    t.auth_none(user)
+                except paramiko.BadAuthenticationType:
+                    pass
+                if not t.is_authenticated():
+                    raise paramiko.AuthenticationException("Password not provided.")
+            return
+
+        # "key" or "agent". A server may accept the key and then still ask for a code
+        # (sshd "AuthenticationMethods publickey,keyboard-interactive"): ask it.
+        keys = _KeySource(auth, key_path if auth == "key" else "", passphrase if auth == "key" else "",
+                          cert_path if auth == "key" else "")
+        try:
+            remaining = _auth_publickeys(t, user, keys)
+        finally:
+            keys.close()
+        if t.is_authenticated():
+            return
+        if "keyboard-interactive" in remaining or "password" in remaining:
+            _auth_keyboard_interactive(t, host, user, "")
+            return
+        raise paramiko.AuthenticationException(
+            f"The SSH key was accepted, but the server also requires: {', '.join(remaining)} "
+            "(not supported).")
 
     def _detach(self) -> list:
         """Marks the connection closed and hands back everything that still has to be closed."""
@@ -387,7 +845,8 @@ class SftpConnection:
             target, self.target_transport = self.target_transport, None
             ssh, self.ssh_client = self.ssh_client, None
             jump, self.jump_client = self.jump_client, None
-        return [o for o in (*pool, sftp, target, ssh, jump) if o is not None]
+            jump_t, self.jump_transport = self.jump_transport, None
+        return [o for o in (*pool, sftp, target, ssh, jump, jump_t) if o is not None]
 
     @staticmethod
     def _close_objects(objs: list):

@@ -17,6 +17,15 @@
 * **Multi-Hop / SSH Jump Host (ProxyJump & Bastion):**
   - Reach internal lab and university clusters through a bastion or lab PC in a single click.
   - Transfers stream purely in memory — files never touch the intermediate computer's disk.
+  - **Proxy command** (OpenSSH `ProxyCommand`, with `%h` / `%p` / `%r`) for SOCKS proxies, `ssh -W` chains or custom tunnels, alone or to reach the jump host.
+* **Logon Types (per server and per jump host):**
+  - **Password**, **SSH Key** (with OpenSSH `<key>-cert.pub` certificates; falls back to the agent and `~/.ssh/id_*`), **SSH Agent** (ssh-agent / Pageant only), **Ask for password** (asked once, kept in memory, never saved).
+  - **Interactive (2FA / verification code)** for clusters with two-factor login: every question of the server (password, one-time code, Duo…) is asked in a window. A saved password answers the password question so only the code is typed.
+  - Servers that accept the SSH key and *then* ask for a code (`publickey,keyboard-interactive`) are handled with SSH Key / Agent too.
+  - Kerberos (GSSAPI) is not supported by the SSH library (Paramiko 4+); such clusters usually accept Interactive login, and the desktop SSH terminal uses your system `ssh` (and its Kerberos ticket).
+* **`~/.ssh/config` Support:**
+  - **Import ~/.ssh/config** in the Site Manager adds a site for every `Host` alias.
+  - Per site, **Apply ~/.ssh/config** reads `HostName`, `User`, `Port`, `IdentityFile`, `CertificateFile`, `ProxyJump` (multi-hop too) and `ProxyCommand` at every connect, like the `ssh` command.
 * **Multi-Server Connection Tabs (`Ctrl+Shift+T` / `Ctrl+W`):**
   - Open multiple clusters side by side, each in its own independent tab with separate local/remote panes, transfer queue, activity log, SSH terminal, SLURM monitor, and automatic reconnect watchdog.
 * **Server-to-Server Copy (Mount a Second Computer on the Left):**
@@ -24,7 +33,7 @@
   - Copies files **directly server-to-server** using SSH agent forwarding when possible, or relays cleanly in memory otherwise.
 * **Site Manager (`Ctrl+S`):**
   - Organize clusters into folder groups, configure per-site local and remote start directories, test connections before saving, and mark favorite clusters to auto-connect at startup (**File → Startup connections…**).
-  - **Export & Import** site lists across machines, restore from automatic timestamped backups, and **auto-import** existing profiles from FileZilla (`sitemanager.xml`).
+  - **Export & Import** site lists across machines, restore from automatic timestamped backups, and **auto-import** existing profiles from FileZilla (`sitemanager.xml`, including its Ask for password / Interactive / Key file logon types).
 
 ### File Browsing, Editing & Inspection
 * **Dual-Pane Browser with Breadcrumbs & Auto-Refresh:**

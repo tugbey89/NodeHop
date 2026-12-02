@@ -134,6 +134,17 @@ def parse_filezilla_sites() -> List[Dict[str, Any]]:
                 else:
                     password = pass_elem.text
 
+            # FileZilla logon types: 1 Normal, 2 Ask for password, 3 Interactive, 5 Key file
+            logon_type = (s.findtext("Logontype", "") or "").strip()
+            key_path = (s.findtext("Keyfile", "") or "").strip()
+            auth_type = {"2": "ask_password", "3": "interactive"}.get(logon_type, "password")
+            if logon_type == "5" and key_path:
+                auth_type = "key"
+            else:
+                key_path = ""
+            if auth_type == "ask_password":
+                password = ""  # FileZilla does not store it either
+
             # Stable id (built-in hash() is randomized per process)
             site_id = "fz_" + hashlib.sha1(f"{name}|{host}|{port}|{user}".encode("utf-8")).hexdigest()[:10]
             imported_sites.append({
@@ -142,9 +153,9 @@ def parse_filezilla_sites() -> List[Dict[str, Any]]:
                 "host": host,
                 "port": port,
                 "username": user,
-                "auth_type": "password",
+                "auth_type": auth_type,
                 "password": password,
-                "key_path": "",
+                "key_path": key_path,
                 "remote_dir": "",  # empty = start in the user's home directory
                 "local_dir": str(Path.home()),
                 "use_jump": False,
@@ -154,6 +165,42 @@ def parse_filezilla_sites() -> List[Dict[str, Any]]:
         print(f"Error parsing FileZilla sites: {e}")
 
     return imported_sites
+
+def parse_ssh_config_sites(path: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """One site per concrete Host alias of ~/.ssh/config. The site keeps the alias as its host
+    and has "use_ssh_config" on, so HostName, Port, IdentityFile, ProxyJump ... are read from
+    the file at every connect (later edits of the file are followed)."""
+    import getpass
+    from nodehop.sftp_engine import load_ssh_config, ssh_config_hosts
+    cfg = load_ssh_config(path)
+    sites = []
+    try:
+        local_user = getpass.getuser()
+    except Exception:
+        local_user = ""
+    for alias in ssh_config_hosts(cfg):
+        try:
+            found = cfg.lookup(alias)
+        except Exception:
+            continue
+        sites.append({
+            "id": "sshcfg_" + hashlib.sha1(alias.encode("utf-8")).hexdigest()[:10],
+            "name": alias,
+            "folder": "SSH config",
+            "host": alias,
+            "port": 22,  # the file's Port is applied at connect
+            "username": found.get("user") or local_user,
+            "auth_type": "key",  # IdentityFile, else the SSH agent and ~/.ssh/id_*
+            "password": "",
+            "key_path": "",
+            "remote_dir": "",
+            "local_dir": "",
+            "use_jump": False,
+            "use_ssh_config": True,
+            "notes": f"Imported from ~/.ssh/config (Host {alias})",
+        })
+    return sites
+
 
 def _atomic_write_json(path: Path, data: Any, private: bool = False):
     """Writes JSON atomically (temp file + rename) so a crash never leaves a truncated file."""

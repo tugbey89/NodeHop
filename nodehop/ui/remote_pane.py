@@ -711,7 +711,15 @@ class RemotePane(BrowserPane):
             else:
                 key_arg = f"-i {shlex.quote(jump_key_path)}" if jump_key_path else ""
                 proxy_cmd = f"ssh -W %h:%p -p {jump_port} {key_arg} -o StrictHostKeyChecking=accept-new -- {shlex.quote(jump_target)}"
+            user_proxy = (site.get("proxy_command") or "").strip()
+            if user_proxy:
+                # The site's own proxy command opens the jump host connection. "%%" keeps its
+                # %h/%p for the inner ssh instead of letting the outer one expand them.
+                inner = f"-o ProxyCommand={shlex.quote(user_proxy.replace('%', '%%'))}"
+                proxy_cmd = proxy_cmd.replace("ssh -W ", f"ssh {inner} -W ", 1)
             proxy_clause = f"-o ProxyCommand={shlex.quote(proxy_cmd)}"
+        elif (site.get("proxy_command") or "").strip():
+            proxy_clause = f"-o ProxyCommand={shlex.quote(site['proxy_command'].strip())}"
 
         ssh_parts = ["ssh", "-t", "-o", "StrictHostKeyChecking=accept-new"]
         if port != 22:
@@ -823,6 +831,8 @@ class RemotePane(BrowserPane):
             else:
                 jump_spec = f"{jump_target}:{jump_port}" if jump_port != 22 else jump_target
                 ssh_args.extend(["-J", jump_spec])
+        elif (site.get("proxy_command") or "").strip():
+            ssh_args.extend(["-o", f"ProxyCommand={site['proxy_command'].strip()}"])
 
         ssh_args.append("--")
         ssh_args.append(target)
@@ -922,7 +932,15 @@ class RemotePane(BrowserPane):
             else:
                 key_arg = f"-i {shlex.quote(jump_key_path)}" if jump_key_path else ""
                 proxy_cmd = f"ssh -W %h:%p -p {jump_port} {key_arg} -o StrictHostKeyChecking=accept-new -- {shlex.quote(jump_target)}"
+            user_proxy = (site.get("proxy_command") or "").strip()
+            if user_proxy:
+                # The site's own proxy command opens the jump host connection. "%%" keeps its
+                # %h/%p for the inner ssh instead of letting the outer one expand them.
+                inner = f"-o ProxyCommand={shlex.quote(user_proxy.replace('%', '%%'))}"
+                proxy_cmd = proxy_cmd.replace("ssh -W ", f"ssh {inner} -W ", 1)
             proxy_clause = f"-o ProxyCommand={shlex.quote(proxy_cmd)}"
+        elif (site.get("proxy_command") or "").strip():
+            proxy_clause = f"-o ProxyCommand={shlex.quote(site['proxy_command'].strip())}"
 
         ssh_parts = ["ssh", "-t", "-o", "StrictHostKeyChecking=accept-new"]
         if port != 22:

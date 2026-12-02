@@ -70,6 +70,8 @@ def _ssh_cmd(target) -> str:
     """``ssh`` invocation (run by the runner's /bin/sh) that logs in to ``target``.
     Expects the temporary known_hosts file in "$kh"."""
     info = _site(target)
+    # The address actually dialled (a ~/.ssh/config alias resolves to its HostName etc.)
+    info = dict(info, **{k: v for k, v in (info.get("resolved") or {}).items() if v})
     host = (info.get("host") or "").strip()
     user = (info.get("username") or "").strip()
     port = int(info.get("port") or 22)

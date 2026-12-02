@@ -15,7 +15,8 @@ from PyQt6.QtWidgets import (
 )
 
 from nodehop.config import ConfigManager
-from nodehop.ui import brand, icons, theme
+from nodehop.sftp_engine import SftpConnection
+from nodehop.ui import auth_prompt, brand, icons, theme
 from nodehop.ui.async_utils import run_async, wait_for_all
 from nodehop.ui.file_table import make_icon_button, retint_buttons
 from nodehop.ui.session import Session
@@ -110,6 +111,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.cfg = ConfigManager()
         self.sessions: List[Session] = []
+        auth_prompt.install()  # 2FA / verification-code questions from SSH servers
 
         self.setWindowTitle("NodeHop")
         self.resize(1320, 860)
@@ -1044,6 +1046,15 @@ class MainWindow(QMainWindow):
                 s.worker.retry_failed()
             else:
                 self.cfg.add_recent(site_config.get("name", host_label), site_config.get("host"))
+        elif message == SftpConnection.LOGIN_CANCELLED:
+            # The user closed the 2FA / code prompt: no error box, no further reconnects.
+            s.transfer_widget.log_message("WARNING", "Login cancelled.")
+            if auto:
+                s.worker.cancel_all()
+            s.site = None
+            s.user_disconnected = True
+            self._apply_disconnected_ui("Not connected", "Login cancelled", s=s)
+            self._update_tab(s)
         else:
             self._set_status("error", "Connection failed", message, s)
             s.remote_pane.set_connected_state(False)
@@ -1214,6 +1225,11 @@ class MainWindow(QMainWindow):
                     s.worker.retry_failed()
                 self._update_left_side_ui(s)
                 s.worker._wake.set()  # copies waiting for this side can start
+                return
+            if message == SftpConnection.LOGIN_CANCELLED:
+                s.transfer_widget.log_message("WARNING", f"Left side: login to {name} cancelled.")
+                s.host_site = None
+                self.use_this_computer(s, confirm=False)
                 return
             s.transfer_widget.log_message("ERROR", f"Left side: could not connect to {name}: {message}")
             if auto:
