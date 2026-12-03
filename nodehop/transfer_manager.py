@@ -6,6 +6,7 @@ import uuid
 import errno
 import socket
 import threading
+from collections import Counter
 from contextlib import contextmanager
 from typing import Dict, List, Optional, Tuple
 
@@ -60,6 +61,7 @@ class TransferTask:
             self.filename = posixpath.basename(src_path.rstrip("/")) or src_path
         self.total_size = max(0, int(size or 0))
         self.transferred_size = 0
+        self.on_status = None  # callable(task, old, new): the worker keeps its counts with it
         self.status = QUEUED
         self.speed = 0.0  # bytes/sec
         self.eta = 0.0  # seconds
@@ -72,6 +74,23 @@ class TransferTask:
         # Relays open two fresh channels per file, so only plain up/downloads get the wide lane
         self.is_small = self.total_size < SMALL_FILE_THRESHOLD and task_type not in RELAY_TYPES
         self.direct = False  # relay copy currently sent server to server (not through this computer)
+        # Lane the dispatcher started it in ("large", "mid" or "small"). Fixed at the start: the
+        # real size read later may move the file to another class, and the large lane must still
+        # be freed when it ends (it used to stay blocked, stopping the whole queue).
+        self.lane = ""
+        self.transient_failure = False  # failed on a network problem (retried after a reconnect)
+
+    @property
+    def status(self) -> str:
+        return self._status
+
+    @status.setter
+    def status(self, value: str):
+        old = getattr(self, "_status", None)
+        self._status = value
+        cb = self.on_status
+        if cb is not None and old != value:
+            cb(self, old, value)
 
     def update_size(self, size: int):
         """Update total_size and recompute lane classification once the real size is known."""
@@ -139,6 +158,8 @@ class TransferWorker(QObject):
         self._cap_warned = False
         self.tasks: Dict[str, TransferTask] = {}
         self._pending: List[TransferTask] = []
+        self._pending_ids: set = set()  # ids in _pending (cancelled ones stay until the dispatcher drops them)
+        self._counts: Counter = Counter()  # (status, is_op) -> number of tasks, kept by _status_changed
         self._active: Dict[str, TransferTask] = {}
         self.running_ops: set = set()  # ids of file operations still running (the list animates them)
         self._large_running = False
@@ -168,6 +189,7 @@ class TransferWorker(QObject):
         task.start_time = time.time()
         with self._lock:
             self.tasks[task.id] = task
+            self._track(task)
             self.running_ops.add(task.id)
             self.version += 1
         self.task_added.emit(task)
@@ -199,9 +221,7 @@ class TransferWorker(QObject):
             task.cancel_requested = True
             self.version += 1
             if task.status == QUEUED:
-                task.status = CANCELLED
-                if task in self._pending:
-                    self._pending.remove(task)
+                task.status = CANCELLED  # the dispatcher drops it from _pending (no O(n) removal here)
                 emit = True
             else:
                 emit = False
@@ -227,12 +247,15 @@ class TransferWorker(QObject):
             task.transferred_size = 0
             task.speed = task.eta = 0.0
             task.attempts = 0
-            self._pending.append(task)
+            task.transient_failure = False
+            if task.id not in self._pending_ids:  # a cancelled task may still be listed there
+                self._pending.append(task)
+                self._pending_ids.add(task.id)
             self.version += 1
         self.task_requeued.emit(task.id)
         self._wake.set()
 
-    def retry_failed(self):
+    def retry_failed(self, *_):
         with self._lock:
             ids = [t.id for t in self.tasks.values() if t.status == FAILED and not t.is_op]
         for tid in ids:
@@ -240,32 +263,52 @@ class TransferWorker(QObject):
         if ids:
             self.log_event.emit("INFO", f"Retrying {len(ids)} failed transfer(s).")
 
+    def retry_interrupted(self):
+        """After a reconnect: retries the transfers the lost connection broke, not those that
+        failed for another reason (no permission, file missing, disk full)."""
+        with self._lock:
+            ids = [t.id for t in self.tasks.values()
+                   if t.status == FAILED and not t.is_op and t.transient_failure]
+        for tid in ids:
+            self.retry_task(tid)
+        if ids:
+            self.log_event.emit("INFO", f"Retrying {len(ids)} interrupted transfer(s).")
+
     def clear_finished(self):
         with self._lock:
             for tid in [tid for tid, t in self.tasks.items() if t.status in FINISHED_STATES]:
-                del self.tasks[tid]
+                t = self.tasks.pop(tid)
+                t.on_status = None
+                self._counts[(t.status, t.is_op)] -= 1
             self.version += 1
         self.queue_cleared.emit()
 
     def active_count(self) -> int:
         """Queued or running transfers (file operations cannot be cancelled, so not counted)."""
         with self._lock:
-            return sum(1 for t in self.tasks.values() if t.status in (QUEUED, RUNNING) and not t.is_op)
+            return self._counts[(QUEUED, False)] + self._counts[(RUNNING, False)]
 
     def stats(self) -> Tuple[int, int, int, float]:
-        """Returns (running, queued, failed, total_speed_bytes_per_sec)."""
+        """Returns (running, queued, failed, total_speed_bytes_per_sec). Kept as counts, so the
+        list's refresh does not walk every task of a queue with 100 000 files."""
         with self._lock:
-            running = queued = failed = 0
-            speed = 0.0
-            for t in self.tasks.values():
-                if t.status == RUNNING:
-                    running += 1
-                    speed += t.speed
-                elif t.status == QUEUED:
-                    queued += 1
-                elif t.status == FAILED and not t.is_op:
-                    failed += 1  # "N failed" offers a retry, which operations do not have
+            c = self._counts
+            running = c[(RUNNING, False)] + c[(RUNNING, True)]
+            queued = c[(QUEUED, False)] + c[(QUEUED, True)]
+            failed = c[(FAILED, False)]  # "N failed" offers a retry, which operations do not have
+            speed = sum(t.speed for t in self._active.values())
             return running, queued, failed, speed
+
+    def _track(self, task: TransferTask):
+        """Counts ``task`` from now on (call with ``_lock`` held, once it is in ``tasks``)."""
+        task.on_status = self._status_changed
+        self._counts[(task.status, task.is_op)] += 1
+
+    def _status_changed(self, task: TransferTask, old: str, new: str):
+        with self._lock:
+            if self.tasks.get(task.id) is task:
+                self._counts[(old, task.is_op)] -= 1
+                self._counts[(new, task.is_op)] += 1
 
     def stop(self):
         self.is_running = False
@@ -284,7 +327,9 @@ class TransferWorker(QObject):
         task = TransferTask(task_type, src, dst, size=size)
         with self._lock:
             self.tasks[task.id] = task
+            self._track(task)
             self._pending.append(task)
+            self._pending_ids.add(task.id)
             self.version += 1
         self.task_added.emit(task)
         self._wake.set()
@@ -302,27 +347,31 @@ class TransferWorker(QObject):
                 i = 0
                 while i < len(self._pending) and not self._large_running and len(self._active) < limit:
                     nxt = self._pending[i]
-                    if nxt.cancel_requested:
+                    if nxt.cancel_requested or nxt.status != QUEUED:
                         self._pending.pop(i)
+                        self._pending_ids.discard(nxt.id)
                         continue
                     if not all(c is not None and c.is_connected for c in self._task_conns(nxt)):
                         break  # the left computer is (re)connecting: keep the queue order
                     if nxt.is_large:
                         if not self._active:
                             self._pending.pop(i)
+                            self._pending_ids.discard(nxt.id)
                             self._large_running = True
-                            self._start_task(nxt)
+                            self._start_task(nxt, "large")
                         break  # files queued after a large one wait for it
                     if not nxt.is_small and self._mid_active() >= self.max_concurrent:
                         i += 1  # mid-size lane full: small files further back may still go
                         continue
                     self._pending.pop(i)
-                    self._start_task(nxt)
+                    self._pending_ids.discard(nxt.id)
+                    self._start_task(nxt, "small" if nxt.is_small else "mid")
 
     def _mid_active(self) -> int:
-        return sum(1 for t in self._active.values() if not t.is_small and not t.is_large)
+        return sum(1 for t in self._active.values() if t.lane == "mid")
 
-    def _start_task(self, task: TransferTask):
+    def _start_task(self, task: TransferTask, lane: str = "mid"):
+        task.lane = lane
         task.status = RUNNING
         self._active[task.id] = task
         self.version += 1
@@ -332,7 +381,7 @@ class TransferWorker(QObject):
         task.end_time = time.time()
         with self._lock:
             self._active.pop(task.id, None)
-            if task.is_large:
+            if task.lane == "large":
                 self._large_running = False
             if not self._active and not self._pending:
                 self.channel_cap = MAX_CONCURRENT_SMALL  # free channels may differ next time
@@ -444,9 +493,10 @@ class TransferWorker(QObject):
             self.task_failed.emit(task.id, "Cancelled")
             self.log_event.emit("WARNING", f"Transfer cancelled: {task.filename}")
         except Exception as e:  # noqa: BLE001
-            task.status = FAILED
+            task.transient_failure = _is_transient(e)
             task.speed = 0.0
             task.error_msg = str(e) or e.__class__.__name__
+            task.status = FAILED
             self.task_failed.emit(task.id, task.error_msg)
             self.log_event.emit("ERROR", f"Transfer failed ({task.filename}): {task.error_msg}")
         finally:
@@ -509,6 +559,13 @@ class TransferWorker(QObject):
         existing_mode = None
         try:
             rst = sftp.stat(remote_path)
+        except IOError as e:
+            if getattr(e, "errno", None) != errno.ENOENT:
+                raise
+            # Every caller passes the destination folder: when it is gone, never create a file
+            # under the folder's name
+            raise IOError(errno.ENOENT, f"Remote folder not found: {remote_path}") from e
+        try:
             if stat.S_ISDIR(rst.st_mode):
                 remote_path = remote_path.rstrip("/") + "/" + os.path.basename(local_path)
                 rst = sftp.stat(remote_path)  # IOError: the file does not exist there yet
@@ -763,19 +820,53 @@ class TransferWorker(QObject):
 
     def _expand_directory_safe(self, task_type: str, src: str, dst: str):
         try:
-            count = self._expand_directory(task_type, src, dst, visited=set(), depth=0)
+            if task_type == "upload":
+                count = self._expand_directory(task_type, src, dst, visited=set(), depth=0)
+            else:
+                src_conn = self.conn if task_type == "download" else \
+                    self._task_conns(TransferTask(task_type, src, dst))[0]
+                if src_conn is None:
+                    raise ConnectionError("Not connected to both computers.")
+                lister, release = self._open_lister(src_conn)
+                try:
+                    count = self._expand_directory(task_type, src, dst, visited=set(), depth=0, lister=lister)
+                finally:
+                    release()
             label = _local_basename(src) if task_type == "upload" else (posixpath.basename(src.rstrip("/")) or src)
             self.log_event.emit("INFO", f"Queued folder '{label}' ({count} file(s)).")
         except Exception as e:  # noqa: BLE001
             self.log_event.emit("ERROR", f"Could not queue folder '{src}': {e}")
 
-    def _expand_directory(self, task_type: str, src: str, dst: str, visited: set, depth: int) -> int:
-        """Recursively traverses folders and queues individual file tasks. Returns number of files queued."""
+    @staticmethod
+    def _open_lister(conn):
+        """(list function, release function) for walking a remote folder tree. Lists on a
+        pooled SFTP session of its own, so a big tree never holds up browsing on the shared
+        one; each folder costs one request pair (the listing also returns the resolved path)."""
+        sftp = conn.acquire_sftp() if hasattr(conn, "acquire_sftp") else None
+        if sftp is None:
+            return (lambda path: conn.list_dir_resolved(path, show_hidden=True)), (lambda: None)
+        broken = [False]
+
+        def lister(path: str):
+            try:
+                return conn.list_with(sftp, path, True)
+            except IOError:
+                raise  # a missing or unreadable folder: the session itself is fine
+            except Exception:
+                broken[0] = True
+                raise
+
+        return lister, (lambda: conn.release_sftp(sftp, broken=broken[0]))
+
+    def _expand_directory(self, task_type: str, src: str, dst: str, visited: set, depth: int,
+                          lister=None) -> int:
+        """Recursively traverses folders and queues individual file tasks. Returns number of files queued.
+        ``lister(path) -> (resolved path, entries)`` lists remote folders (downloads and relays)."""
         if depth > 64 or not self.is_running:
             return 0
         count = 0
         if task_type in RELAY_TYPES:
-            return self._expand_relay_directory(task_type, src, dst, visited, depth)
+            return self._expand_relay_directory(task_type, src, dst, visited, depth, lister)
         if task_type == "upload":
             dir_name = _local_basename(src)
             target_remote_dir = dst.rstrip("/") + "/" + dir_name
@@ -796,11 +887,13 @@ class TransferWorker(QObject):
                     self._enqueue("upload", loc_file, curr_remote_dir, size=f_size)
                     count += 1
         else:  # download
+            if lister is None:
+                lister = lambda path: self.conn.list_dir_resolved(path, show_hidden=True)  # noqa: E731
             try:
-                with self.conn._lock:
-                    real = self.conn.sftp.normalize(src) if self.conn.sftp else src
-            except Exception:
-                real = src
+                real, items = lister(src)
+            except Exception as e:
+                self.log_event.emit("WARNING", f"Could not list remote folder '{src}': {e}")
+                return 0
             if real in visited:
                 self.log_event.emit("WARNING", f"Skipped symlink loop: {src}")
                 return 0
@@ -810,46 +903,40 @@ class TransferWorker(QObject):
             target_local_dir = os.path.join(dst, dir_name)
             os.makedirs(target_local_dir, exist_ok=True)
 
-            try:
-                items = self.conn.list_dir(src, show_hidden=True)
-            except Exception as e:
-                self.log_event.emit("WARNING", f"Could not list remote folder '{src}': {e}")
-                return 0
-
             for item in items:
                 if item["is_dir"]:
-                    count += self._expand_directory("download", item["path"], target_local_dir, visited, depth + 1)
+                    count += self._expand_directory("download", item["path"], target_local_dir, visited,
+                                                    depth + 1, lister)
                 else:
                     self._enqueue("download", item["path"], target_local_dir, size=item["size"])
                     count += 1
         return count
 
-    def _expand_relay_directory(self, task_type: str, src: str, dst: str, visited: set, depth: int) -> int:
+    def _expand_relay_directory(self, task_type: str, src: str, dst: str, visited: set, depth: int,
+                                lister=None) -> int:
         if depth > 64 or not self.is_running:
             return 0
         src_conn, dst_conn = self._task_conns(TransferTask(task_type, src, dst))
         if src_conn is None or dst_conn is None:
             raise ConnectionError("Not connected to both computers.")
+        if lister is None:
+            lister = lambda path: src_conn.list_dir_resolved(path, show_hidden=True)  # noqa: E731
         try:
-            with src_conn._lock:
-                real = src_conn.sftp.normalize(src) if src_conn.sftp else src
-        except Exception:
-            real = src
+            real, items = lister(src)
+        except Exception as e:
+            self.log_event.emit("WARNING", f"Could not list folder '{src}': {e}")
+            return 0
         if real in visited:
             self.log_event.emit("WARNING", f"Skipped symlink loop: {src}")
             return 0
         visited.add(real)
         target_dir = dst.rstrip("/") + "/" + posixpath.basename(src.rstrip("/"))
         self._remote_mkdir(target_dir, dst_conn)
-        try:
-            items = src_conn.list_dir(src, show_hidden=True)
-        except Exception as e:
-            self.log_event.emit("WARNING", f"Could not list folder '{src}': {e}")
-            return 0
         count = 0
         for item in items:
             if item["is_dir"]:
-                count += self._expand_relay_directory(task_type, item["path"], target_dir, visited, depth + 1)
+                count += self._expand_relay_directory(task_type, item["path"], target_dir, visited,
+                                                      depth + 1, lister)
             else:
                 self._enqueue(task_type, item["path"], target_dir, size=item["size"])
                 count += 1

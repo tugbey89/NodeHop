@@ -1092,7 +1092,7 @@ class MainWindow(QMainWindow):
             s.transfer_widget.log_message("SUCCESS", message)
             if auto:
                 s.transfer_widget.log_message("INFO", "Reconnected. Resuming interrupted transfers.")
-                s.worker.retry_failed()
+                s.worker.retry_interrupted()
             else:
                 self.cfg.add_recent(site_config.get("name", host_label), site_config.get("host"))
         elif message == SftpConnection.LOGIN_CANCELLED:
@@ -1272,7 +1272,7 @@ class MainWindow(QMainWindow):
                     hp.go_home()
                 s.transfer_widget.log_message("SUCCESS", f"Left side: {message}")
                 if auto:
-                    s.worker.retry_failed()
+                    s.worker.retry_interrupted()
                 self._update_left_side_ui(s)
                 s.worker._wake.set()  # copies waiting for this side can start
                 return

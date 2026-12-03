@@ -110,7 +110,9 @@ class Session:
         t = QTimer(parent)
         t.setSingleShot(True)
         t.setInterval(700)
-        t.timeout.connect(lambda: None if self.closed else pane.refresh())
+        # this computer's folder is re-read on a worker thread (remote panes list in the background anyway)
+        refresh = getattr(pane, "refresh_in_background", pane.refresh)
+        t.timeout.connect(lambda: None if self.closed else refresh())
         return t
 
     @property

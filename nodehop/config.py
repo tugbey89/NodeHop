@@ -311,17 +311,39 @@ def _read_json(path: Path) -> Any:
         return None
 
 
+# path -> ((mtime_ns, size, inode), refs): every save asks which references sites.json and the backups
+# use; parse a file again only when it changed (another NodeHop may write them too)
+_refs_cache: Dict[str, Any] = {}
+
+
+def _file_refs(path: Path, in_backup: bool) -> Set[str]:
+    try:
+        st = os.stat(path)
+    except OSError:
+        _refs_cache.pop(str(path), None)
+        return set()
+    stamp = (st.st_mtime_ns, st.st_size, st.st_ino)  # every save is a new file (atomic replace)
+    hit = _refs_cache.get(str(path))
+    if hit is not None and hit[0] == stamp:
+        return hit[1]
+    data = _read_json(path)
+    if in_backup:
+        refs = _refs_in(data.get("sites")) if isinstance(data, dict) else set()
+    else:
+        refs = _refs_in(data)
+    _refs_cache[str(path)] = (stamp, refs)
+    return refs
+
+
 def _backup_refs() -> Set[str]:
     refs: Set[str] = set()
     for p in BACKUP_DIR.glob("sites-*.json"):
-        data = _read_json(p)
-        if isinstance(data, dict):
-            refs |= _refs_in(data.get("sites"))
+        refs |= _file_refs(p, True)
     return refs
 
 
 def _refs_on_disk() -> Set[str]:
-    return _refs_in(_read_json(SITES_FILE)) | _backup_refs()
+    return _file_refs(SITES_FILE, False) | _backup_refs()
 
 
 def _secret_owner(site: Dict[str, Any]) -> str:
@@ -499,7 +521,7 @@ class ConfigManager:
         try:
             encoded = self._encode_secrets(sites)
             self._ensure_stored(encoded)
-            before = _refs_in(_read_json(SITES_FILE))
+            before = set(_file_refs(SITES_FILE, False))
             _atomic_write_json(SITES_FILE, encoded, private=True)
         except Exception as e:
             print(f"Error saving sites: {e}")

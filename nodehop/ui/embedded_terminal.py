@@ -230,7 +230,7 @@ class TerminalReaderThread(QThread):
                 elif self.channel.exit_status_ready():
                     break
                 else:
-                    time.sleep(0.01)
+                    self._wait_for_data(0.2)
             except Exception:
                 break
         tail = self._decoder.decode(b"", final=True)
@@ -242,6 +242,18 @@ class TerminalReaderThread(QThread):
 
     def stop(self):
         self.is_running = False
+
+    def _wait_for_data(self, timeout: float):
+        """Sleeps until output arrives (or ``timeout``): an idle terminal used to wake up 100
+        times a second to poll for it."""
+        ch = self.channel
+        if getattr(type(ch), "wait_ready", None) is not None:  # local shells (not test doubles)
+            ch.wait_ready(timeout)
+            return
+        try:
+            select.select([ch], [], [], timeout)  # paramiko channels can be selected on
+        except (OSError, ValueError, TypeError):
+            time.sleep(0.01)
 
 
 class _ChannelWriter:
@@ -377,6 +389,7 @@ class EmbeddedTerminalWidget(QWidget):
     """
     TITLE = "SSH Terminal"
     CLOSED_TEXT = "SSH Session closed"
+    MAX_PENDING = 2 * 1024 * 1024  # output kept (characters) until the terminal page has loaded
 
     def __init__(self, sftp_connection, parent=None, side: str = "Remote"):
         super().__init__(parent)
@@ -695,6 +708,7 @@ class EmbeddedTerminalWidget(QWidget):
         if self._page_loaded:
             self._on_theme_changed()  # re-apply in case theme changed while index.html loaded
         pending, self._pending_output = self._pending_output, []
+        self._pending_size = 0
         for text in pending:
             self._write_output(text)
         self._fit_terminal()
@@ -706,6 +720,9 @@ class EmbeddedTerminalWidget(QWidget):
     def _write_output(self, text: str):
         if WEBENGINE_AVAILABLE and (self.web_view is None or not self._page_loaded):
             self._pending_output.append(text)  # shown once the terminal page has loaded
+            self._pending_size = getattr(self, "_pending_size", 0) + len(text)
+            while self._pending_size > self.MAX_PENDING and len(self._pending_output) > 1:
+                self._pending_size -= len(self._pending_output.pop(0))  # a page that never loads
             return
         if self.web_view:
             js = f"window.writeToTerm && window.writeToTerm({json.dumps(text)});"
@@ -849,6 +866,16 @@ class LocalPtyChannel:
             except (OSError, ValueError):
                 return False
 
+    def wait_ready(self, timeout: float):
+        fd = self.fd
+        if self.closed or fd < 0:
+            time.sleep(timeout)
+            return
+        try:
+            select.select([fd], [], [], timeout)
+        except (OSError, ValueError):
+            pass  # closed meanwhile
+
     def recv(self, n: int) -> bytes:
         with self._fd_lock:
             if self.closed or self.fd < 0:
@@ -952,6 +979,7 @@ class WinPtyChannel:
         self._cwd = os.path.normpath(cwd) if cwd and os.path.isdir(cwd) else os.path.expanduser("~")
         self._lock = threading.Lock()
         self._buf: deque = deque()
+        self._data_ev = threading.Event()  # set while _buf holds data (or the shell ended)
         self.closed = False
         self._eof = False
 
@@ -976,11 +1004,13 @@ class WinPtyChannel:
                 raw = text.encode("utf-8", errors="replace")
                 with self._lock:
                     self._buf.append(raw)
+                    self._data_ev.set()
             if self._pty.iseof() or not self._pty.isalive():
                 break
             if not chunk:
                 time.sleep(0.01)
         self._eof = True
+        self._data_ev.set()
 
     def _track_cwd(self, text: str):
         for m in self._OSC99_RE.finditer(text):
@@ -1009,6 +1039,9 @@ class WinPtyChannel:
         with self._lock:
             return bool(self._buf)
 
+    def wait_ready(self, timeout: float):
+        self._data_ev.wait(timeout)
+
     def recv(self, n: int) -> bytes:
         with self._lock:
             if not self._buf:
@@ -1017,6 +1050,8 @@ class WinPtyChannel:
             if len(chunk) > n:
                 self._buf.appendleft(chunk[n:])
                 return chunk[:n]
+            if not self._buf and not self._eof:
+                self._data_ev.clear()
             return chunk
 
     def exit_status_ready(self) -> bool:

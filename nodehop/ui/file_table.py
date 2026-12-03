@@ -419,9 +419,17 @@ class FileTable(QTableView):
                     row_builder=None, preserve_selection: bool = True):
         """``row_builder`` is accepted for compatibility; cells come from ``set_cell_fn``."""
         self.entries = list(entries)
+        self._signature = None
         self.parent_entry = parent_entry
         self._set_pinned_row_visible(parent_entry is not None)
         self._repopulate(preserve_selection=preserve_selection)
+
+    def entries_signature(self) -> frozenset:
+        """listing_signature() of the shown entries, worked out once per listing (auto-refresh
+        compares against it every few seconds)."""
+        if getattr(self, "_signature", None) is None:
+            self._signature = listing_signature(self.entries)
+        return self._signature
 
     def _sorted_entries(self) -> List[Dict[str, Any]]:
         col = self._sort_col
@@ -1263,7 +1271,7 @@ class BrowserPane(QFrame):
     def apply_listing_if_changed(self, entries: List[Dict[str, Any]], parent_path: Optional[str]) -> bool:
         if self._user_is_interacting():
             return False
-        if listing_signature(entries) == listing_signature(self.table.entries):
+        if listing_signature(entries) == self.table.entries_signature():
             return False
         self.populate(entries, parent_path)
         return True

@@ -574,6 +574,26 @@ class ShellProxyCommand(paramiko.ProxyCommand):
         self._eof = False
         self._closed_once = False
         self._own_code: Optional[int] = None  # exit code, if it ended before close() stopped it
+        # stderr is read all the time: a talkative command (ssh -v ...) would otherwise fill
+        # the pipe and hang. Only its end is kept, for the error message.
+        self._err_tail = bytearray()
+        self._err_lock = threading.Lock()
+        threading.Thread(target=self._drain_stderr, name="nodehop-proxy-stderr", daemon=True).start()
+
+    ERR_KEEP = 4096
+
+    def _drain_stderr(self):
+        try:
+            fd = self.process.stderr.fileno()
+            while True:
+                data = os.read(fd, 4096)
+                if not data:
+                    return
+                with self._err_lock:
+                    self._err_tail += data
+                    del self._err_tail[:-self.ERR_KEEP]
+        except (OSError, ValueError):
+            pass
 
     def recv(self, size):
         """Like a socket: what is there, and b"" once the command has ended. paramiko's own
@@ -610,14 +630,9 @@ class ShellProxyCommand(paramiko.ProxyCommand):
         code = self._own_code if self._closed_once else self.process.poll()
         if code is None:
             return ""
-        try:
-            if sys.platform != "win32":
-                # A process it left behind may keep the pipe open: take only what is there
-                os.set_blocking(self.process.stderr.fileno(), False)
-            err = (self.process.stderr.read() or b"").decode("utf-8", "replace").strip()
-        except Exception:
-            err = ""
-        err = err[-600:]
+        time.sleep(0.05)  # let the reader pick up the last lines it wrote
+        with self._err_lock:
+            err = bytes(self._err_tail).decode("utf-8", "replace").strip()[-600:]
         return f"exit code {code}" + (f": {err}" if err else "")
 
 
@@ -1151,61 +1166,67 @@ class SftpConnection:
             sftp = self.sftp  # close() may clear the attribute meanwhile
             if not self.is_connected or not sftp:
                 raise RuntimeError("Not connected to server.")
+            return self.list_with(sftp, remote_path, show_hidden)
 
-            normalized = sftp.normalize(remote_path)
-            items = sftp.listdir_attr(normalized)
+    @classmethod
+    def list_with(cls, sftp: paramiko.SFTPClient, remote_path: str,
+                  show_hidden: bool = False) -> Tuple[str, List[Dict[str, Any]]]:
+        """list_dir_resolved() on a given SFTP session (e.g. a pooled one of a background job,
+        so walking a big folder tree does not hold up browsing on the shared session)."""
+        normalized = sftp.normalize(remote_path)
+        items = sftp.listdir_attr(normalized)
 
-            prefix = normalized.rstrip("/") + "/" if normalized != "/" else "/"
-            visible_items = []
-            symlink_paths = []
-            for item in items:
-                name = item.filename
-                if not show_hidden and name.startswith(".") and name not in [".", ".."]:
-                    continue
-                full_path = prefix + name
-                is_link = stat.S_ISLNK(item.st_mode)
-                if is_link:
-                    symlink_paths.append(full_path)
-                visible_items.append((item, name, full_path, is_link))
+        prefix = normalized.rstrip("/") + "/" if normalized != "/" else "/"
+        visible_items = []
+        symlink_paths = []
+        for item in items:
+            name = item.filename
+            if not show_hidden and name.startswith(".") and name not in [".", ".."]:
+                continue
+            full_path = prefix + name
+            is_link = stat.S_ISLNK(item.st_mode)
+            if is_link:
+                symlink_paths.append(full_path)
+            visible_items.append((item, name, full_path, is_link))
 
-            # Follow symlinks in pipelined batches so directories with many links stay fast.
-            link_stats = self._batch_stat_symlinks(sftp, symlink_paths)
+        # Follow symlinks in pipelined batches so directories with many links stay fast.
+        link_stats = cls._batch_stat_symlinks(sftp, symlink_paths)
 
-            folders = []
-            files = []
+        folders = []
+        files = []
 
-            for item, name, full_path, is_link in visible_items:
-                mode = item.st_mode
-                is_dir = stat.S_ISDIR(mode)
-                size = item.st_size
+        for item, name, full_path, is_link in visible_items:
+            mode = item.st_mode
+            is_dir = stat.S_ISDIR(mode)
+            size = item.st_size
 
-                if is_link:
-                    target_st = link_stats.get(full_path)
-                    if target_st is not None:
-                        is_dir = stat.S_ISDIR(target_st.st_mode)
-                        if not is_dir:
-                            size = target_st.st_size
+            if is_link:
+                target_st = link_stats.get(full_path)
+                if target_st is not None:
+                    is_dir = stat.S_ISDIR(target_st.st_mode)
+                    if not is_dir:
+                        size = target_st.st_size
 
-                entry = {
-                    "name": name,
-                    "path": full_path,
-                    "is_dir": is_dir,
-                    "is_link": is_link,
-                    "size": size if not is_dir else 0,
-                    "mtime": item.st_mtime,
-                    "mode": mode,
-                    "permissions": format_permissions(mode)
-                }
+            entry = {
+                "name": name,
+                "path": full_path,
+                "is_dir": is_dir,
+                "is_link": is_link,
+                "size": size if not is_dir else 0,
+                "mtime": item.st_mtime,
+                "mode": mode,
+                "permissions": format_permissions(mode)
+            }
 
-                if is_dir:
-                    folders.append(entry)
-                else:
-                    files.append(entry)
+            if is_dir:
+                folders.append(entry)
+            else:
+                files.append(entry)
 
-            # Sort alphabetically (folders first)
-            folders.sort(key=lambda x: x["name"].lower())
-            files.sort(key=lambda x: x["name"].lower())
-            return normalized, folders + files
+        # Sort alphabetically (folders first)
+        folders.sort(key=lambda x: x["name"].lower())
+        files.sort(key=lambda x: x["name"].lower())
+        return normalized, folders + files
 
     def mkdir(self, remote_path: str):
         """Creates remote directory."""
@@ -1335,27 +1356,56 @@ class SftpConnection:
 
         Uses SFTP ``rename`` first (atomic and works on SFTP-only servers). Falls back to
         ``mv`` over SSH when ``rename`` fails (e.g. across mount points / filesystems).
-        Refuses to overwrite an existing ``dst`` unless ``overwrite=True``.
+        Refuses to overwrite an existing ``dst`` unless ``overwrite=True``. An overwritten
+        ``dst`` is only deleted once the move worked: if it fails, ``dst`` is left as it was.
         """
         existing = self.lstat(dst)
-        if existing is not None:
-            if not overwrite:
-                raise FileExistsError(f"'{posixpath.basename(dst)}' already exists in destination.")
-            if stat.S_ISDIR(existing.st_mode) and not stat.S_ISLNK(existing.st_mode):
-                self.remove_tree(dst)
+        if existing is None:
+            self._move_to_free_path(src, dst)
+            return
+        if not overwrite:
+            raise FileExistsError(f"'{posixpath.basename(dst)}' already exists in destination.")
+        existing_dir = stat.S_ISDIR(existing.st_mode) and not stat.S_ISLNK(existing.st_mode)
+        if not existing_dir:
+            # File (or link) over file: posix-rename swaps it in atomically
+            try:
+                with self._lock:
+                    if not self.is_connected or not self.sftp:
+                        raise RuntimeError("Not connected to server.")
+                    self.sftp.posix_rename(src, dst)
+                return
+            except Exception:
+                pass  # no posix-rename, a folder onto a file, another filesystem...
+        # Park the old one next to it (same folder, so a plain rename) until the move worked
+        backup = f"{dst}.nodehop-old-{os.urandom(4).hex()}"
+        self.rename(dst, backup)
+        try:
+            self._move_to_free_path(src, dst)
+        except BaseException:
+            try:
+                self.rename(backup, dst)
+            except Exception:
+                pass
+            raise
+        try:
+            if existing_dir:
+                self.remove_tree(backup)
             else:
-                self.remove_file(dst)
+                self.remove_file(backup)
+        except Exception as e:
+            raise RuntimeError(f"Moved, but the replaced item could not be deleted; it is kept "
+                               f"as {posixpath.basename(backup)} ({e})") from e
+
+    def _move_to_free_path(self, src: str, dst: str):
+        """Moves ``src`` to ``dst``, which does not exist: SFTP rename, else ``mv`` on the server."""
         try:
             self.rename(src, dst)
             return
         except Exception as rename_err:
             # Cross-filesystem moves (EXDEV) cannot be done via SFTP rename; try shell mv.
             q_src, q_dst = shlex.quote(src), shlex.quote(dst)
-            if overwrite:
-                cmd = f"mv -- {q_src} {q_dst}"
-            else:
-                cmd = (f"if [ -e {q_dst} ] || [ -L {q_dst} ]; then "
-                       f"echo 'already exists' >&2; exit 1; fi; mv -- {q_src} {q_dst}")
+            cmd = (f"if [ -e {q_dst} ] || [ -L {q_dst} ]; then "
+                   f"echo 'already exists' >&2; exit 1; fi; mv -- {q_src} {q_dst}")
             try:
                 code, out, err = self.exec_command(cmd, timeout=3600)
             except Exception:
