@@ -27,6 +27,17 @@ try:
 except ImportError:
     pass
 
+# Windows: the SSH Terminal (xterm.js in QtWebEngine) is drawn by the CPU, not through
+# Direct3D. With Direct3D, showing the terminal loaded the graphics card's 3D driver into
+# NodeHop, which made GPU overlays (e.g. NVIDIA's "Alt+Z" one) pop up as if a game had
+# started. A terminal needs no 3D. NODEHOP_GPU_TERMINAL=1 brings the Direct3D path back.
+if sys.platform == "win32" and os.environ.get("NODEHOP_GPU_TERMINAL") != "1":
+    try:
+        from PyQt6.QtQuick import QQuickWindow, QSGRendererInterface
+        QQuickWindow.setGraphicsApi(QSGRendererInterface.GraphicsApi.Software)
+    except ImportError:
+        pass
+
 from PyQt6.QtCore import QSize, Qt, QTimer
 from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import QApplication, QMessageBox
