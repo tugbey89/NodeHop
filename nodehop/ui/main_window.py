@@ -163,18 +163,26 @@ class MainWindow(QMainWindow):
         self._schedule_first_run_tutorial()
 
     def _prepare_gl_surface(self):
-        """Open the window with an OpenGL surface from the start. The SSH Terminal's xterm.js
-        view (QtWebEngine) is created on first use; adding the first such view to a window
-        already on screen made Qt destroy and recreate the whole window (it vanished and came
-        back). A hidden 1x1 OpenGL widget costs one small GL context, not a Chromium start."""
+        """Open the window with the GPU surface the SSH Terminal will need. The terminal's
+        xterm.js view (QtWebEngine) is created on first use; adding the first such view to a
+        window already on screen made Qt destroy and recreate the whole window (it vanished
+        and came back). A hidden 1x1 widget of the same kind settles the surface up front.
+
+        QtWebEngine draws through a QQuickWidget, which uses Direct3D on Windows, Metal on
+        macOS and OpenGL on Linux. An OpenGL anchor only matched Linux, so on Windows the
+        window was still recreated; a QQuickWidget anchor matches on every system. Loading
+        it starts no Chromium."""
         from nodehop.ui.embedded_terminal import WEBENGINE_AVAILABLE
         if not WEBENGINE_AVAILABLE:
             return
         try:
-            from PyQt6.QtOpenGLWidgets import QOpenGLWidget
+            from PyQt6.QtQuickWidgets import QQuickWidget as AnchorWidget
         except ImportError:
-            return
-        self._gl_anchor = QOpenGLWidget(self)
+            try:
+                from PyQt6.QtOpenGLWidgets import QOpenGLWidget as AnchorWidget
+            except ImportError:
+                return
+        self._gl_anchor = AnchorWidget(self)
         self._gl_anchor.setFixedSize(1, 1)
         self._gl_anchor.hide()
 
