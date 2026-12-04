@@ -313,6 +313,11 @@ class FileTable(QTableView):
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self._auto_cols = list(range(1, len(columns)))
         self._auto_hold = 0
+        # When the pane is narrow the file name comes first: other columns are hidden in
+        # this order (middle ones such as Permissions / Type, then Modified, then Size)
+        last = len(columns) - 1
+        self._drop_order = [c for c in range(2, last)] + ([last] if last > 1 else []) + ([1] if last >= 1 else [])
+        self._col_want: Optional[Dict[int, int]] = None  # measured column widths, None = measure again
         for c in self._auto_cols:
             hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
         # Auto-sized columns measure a sample of rows (plus the visible ones), not all of them
@@ -413,6 +418,52 @@ class FileTable(QTableView):
             hdr = self.horizontalHeader()
             for c in self._auto_cols:
                 hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
+            self.fit_columns()
+
+    def _column_wants(self) -> Dict[int, int]:
+        """Width each column needs for its contents (a sample of rows, like ResizeToContents).
+        Hidden columns are measured too, so they come back once there is room again."""
+        if self._col_want is None:
+            hdr = self.horizontalHeader()
+            self._col_want = {c: max(hdr.sectionSizeHint(c), self.sizeHintForColumn(c))
+                              for c in range(self.columnCount())}
+        return self._col_want
+
+    def fit_columns(self):
+        """Hide the less important columns when the name would otherwise be cut short."""
+        if self._auto_hold or not self._drop_order or not self.isVisible():
+            return
+        avail = self.viewport().width()
+        if avail <= 0:
+            return
+        want = self._column_wants()
+        fm = self.fontMetrics()
+        # The name column asks for its full width, but no more than about 30 characters
+        name_cap = fm.averageCharWidth() * 30 + self.iconSize().width() + 16
+        name_need = min(want.get(0, 0), name_cap)
+        shown = [c for c in range(1, self.columnCount())]
+        for c in self._drop_order:
+            if name_need + sum(want.get(s, 0) for s in shown) <= avail:
+                break
+            shown.remove(c)
+        for c in range(1, self.columnCount()):
+            hide = c not in shown
+            if self.isColumnHidden(c) != hide:
+                self.setColumnHidden(c, hide)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.fit_columns()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.fit_columns()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (event.Type.FontChange, event.Type.StyleChange):
+            self._col_want = None
+            self.fit_columns()
 
     # ----------------------------------------------------------- population
     def set_entries(self, entries: List[Dict[str, Any]], parent_entry: Optional[Dict[str, Any]],
@@ -468,6 +519,7 @@ class FileTable(QTableView):
             self._set_drop_target_row(-1)
             self._clear_hidden_rows()
             self._model.set_rows(rows)
+            self._col_want = None
             if selected_names or current_name is not None:
                 # One range per run of consecutive selected rows: selecting row by row is
                 # quadratic in Qt (a refresh with 20 000 selected files took 12 s)
@@ -499,6 +551,7 @@ class FileTable(QTableView):
     def retint_rows(self, icon_fn=None, muted: Optional[QColor] = None):
         """Re-apply theme-dependent icons and the muted text color (repaint only)."""
         self.hold_auto_resize()
+        self._col_want = None
         try:
             self._model.restyle(muted if muted is not None else QColor(theme.current()["text_muted"]))
         finally:
