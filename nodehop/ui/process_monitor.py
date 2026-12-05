@@ -447,10 +447,12 @@ class ProcessMonitorWidget(QWidget):
         self.table.setColumnCount(len(self.COLS))
         self.table.setHorizontalHeaderLabels(self.COLS)
         hdr = self.table.horizontalHeader()
+        hdr.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)  # titles line up with the texts below
         for c in range(len(self.COLS)):
             hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(self.C_CMD, QHeaderView.ResizeMode.Stretch)
         self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(28)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -598,8 +600,6 @@ class ProcessMonitorWidget(QWidget):
                         it.setData(Qt.ItemDataRole.UserRole, r["pid"])
                     if c == self.C_CMD:
                         it.setToolTip(r["args"])
-                    if c in (self.C_PID, self.C_CPU, self.C_MEM, self.C_TIME):
-                        it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                     if c == self.C_CPU and _num(r["cpu"]) >= 50:
                         it.setForeground(busy)
                     self.table.setItem(i, c, it)

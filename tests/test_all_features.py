@@ -1273,6 +1273,34 @@ class TestBugFixRegressions(unittest.TestCase):
         self.assertEqual((mon.table.rowCount(), on_disk()), (0, []))
         self.assertFalse(mon.btn_clear_finished.isEnabled())
 
+    def test_slurm_columns_packed_or_spread(self):
+        from nodehop.ui import slurm_monitor as sm
+        conn = MagicMock(is_connected=True, current_site_info={"host": "hpc", "port": 22, "username": "u"})
+        a, b = SlurmJobMonitorWidget(conn), SlurmJobMonitorWidget(conn)
+        a.resize(1800, 300)
+        a.show()
+        a._parse_and_display_jobs("1|short|gpu|u|RUNNING|1:00|1|n1|/w")
+        app.processEvents()
+        hdr = a.table.horizontalHeader()
+        try:
+            sm.set_column_mode("packed")
+            packed = [hdr.sectionSize(c) for c in range(7)]
+            self.assertLessEqual(hdr.sectionSize(1), a.NAME_MAX_WIDTH)
+            sm.set_column_mode("spread")  # every job list follows, and the choice is saved
+            self.assertTrue(b.btn_spread.isChecked())
+            self.assertEqual(sm.ConfigManager.shared().settings["slurm_columns"], "spread")
+            spread = [hdr.sectionSize(c) for c in range(7)]
+            self.assertTrue(all(s > p for s, p in zip(spread, packed)))
+            hdr.resizeSection(2, 300)  # dragged by hand: kept on the next refresh
+            a._parse_and_display_jobs("1|short|gpu|u|RUNNING|1:01|1|n1|/w")
+            self.assertEqual(hdr.sectionSize(2), 300)
+            a.btn_spread.click()  # choosing a layout again undoes it
+            self.assertEqual(sm.column_mode(), "packed")
+            self.assertEqual([hdr.sectionSize(c) for c in range(7)], packed)
+        finally:
+            sm.set_column_mode("packed")
+            a.close()
+
     def test_slurm_cleared_jobs_stay_cleared_with_two_windows(self):
         from nodehop.ui import slurm_monitor as sm
         monitor, answers, on_disk = self._slurm_env()

@@ -16,10 +16,10 @@ from PyQt6.QtWidgets import (
     QMessageBox, QAbstractItemView, QDialog, QTextEdit, QMenu, QStackedWidget,
     QSystemTrayIcon
 )
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QKeySequence, QShortcut
 
-from nodehop.config import CONFIG_DIR, _atomic_write_json
+from nodehop.config import CONFIG_DIR, ConfigManager, _atomic_write_json
 from nodehop.ui import icons, theme
 from nodehop.ui.async_utils import run_async
 from nodehop.ui.shrinking_bar import ShrinkingBar
@@ -35,6 +35,33 @@ UNFINISHED_STATES = {"PENDING", "RUNNING", "REQUEUED", "RESIZING", "SUSPENDED", 
                      "COMPLETING", "STAGE_OUT", "SIGNALING", "REQUEUE_HOLD", "REQUEUE_FED", "STOPPED"}
 FINISHED_ROLE = Qt.ItemDataRole.UserRole + 1
 MAX_FINISHED_PER_SERVER = 500
+
+
+# How the job list uses a wide window: columns packed to the left (the free room after the
+# last one) or spread over the whole width. One choice for every job list, remembered.
+COLUMN_MODES = ("packed", "spread")
+
+
+class _ColumnModeNotifier(QObject):
+    changed = pyqtSignal(str)
+
+
+column_mode_notifier = _ColumnModeNotifier()
+
+
+def column_mode() -> str:
+    cfg = ConfigManager._shared  # never create one here (tests, early start)
+    mode = cfg.settings.get("slurm_columns") if cfg is not None else None
+    return mode if mode in COLUMN_MODES else "packed"
+
+
+def set_column_mode(mode: str):
+    if mode not in COLUMN_MODES:
+        return
+    cfg = ConfigManager.shared()
+    cfg.settings["slurm_columns"] = mode
+    cfg.save_settings()
+    column_mode_notifier.changed.emit(mode)
 
 
 def _load_json_dict(path) -> Dict[str, Any]:
@@ -157,6 +184,15 @@ class SlurmJobMonitorWidget(QWidget):
         self.chk_auto.toggled.connect(self._toggle_auto_refresh)
         ctrl_bar.addWidget(self.chk_auto)
 
+        self.btn_spread = QPushButton()
+        lbl(self.btn_spread, "↔ Spread", "↔ Spread", "↔")
+        self.btn_spread.setCheckable(True)
+        self.btn_spread.setChecked(column_mode() == "spread")
+        self.btn_spread.setToolTip("Spread the columns over the whole width\n"
+                                   "(off: columns packed to the left)")
+        self.btn_spread.toggled.connect(lambda on: set_column_mode("spread" if on else "packed"))
+        ctrl_bar.addWidget(self.btn_spread)
+
         self.btn_refresh = QPushButton()
         self.btn_refresh.setToolTip("Refresh the job list now")
         lbl(self.btn_refresh, "🔄 Refresh", "🔄 Refresh", "🔄")
@@ -202,14 +238,26 @@ class SlurmJobMonitorWidget(QWidget):
         self.table.setColumnCount(len(self.COLS))
         self.table.setHorizontalHeaderLabels(self.COLS)
         hdr = self.table.horizontalHeader()
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        for col in [0, 2, 3, 4, 5, 6, 7]:
-            hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)  # titles line up with the texts below
+        # Columns fit their texts (Name up to a limit, then cut off with …); the free room of a
+        # wide window goes after the last column, or is shared by all ("Spread")
+        hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        hdr.setStretchLastSection(True)
+        self._laying_out = False
+        self._manual_columns = False  # the user dragged a column: keep their widths
+        hdr.sectionResized.connect(self._on_section_resized)
+        hdr.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        hdr.customContextMenuRequested.connect(self._show_header_menu)
+        column_mode_notifier.changed.connect(self._on_column_mode_changed)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setShowGrid(False)
         self.table.setAlternatingRowColors(True)
+        self.table.setWordWrap(False)
+        vh = self.table.verticalHeader()
+        vh.setVisible(False)  # no row-number column, like the other lists
+        vh.setDefaultSectionSize(28)
         self.table.itemDoubleClicked.connect(lambda item: self._show_selected_details())
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._show_context_menu)
@@ -725,6 +773,7 @@ class SlurmJobMonitorWidget(QWidget):
                     self.table.selectRow(row)
         finally:
             self.table.setUpdatesEnabled(True)
+        self._layout_columns()
 
         self._update_clear_button()
         if status:
@@ -732,6 +781,66 @@ class SlurmJobMonitorWidget(QWidget):
             if finished:
                 text += f" · {len(finished)} finished"
             self.header.set_status(text)
+
+    NAME_MAX_WIDTH = 360
+
+    def _layout_columns(self):
+        """Size the columns to their texts; in "spread" mode share the free room among them.
+        The last column always takes what is left (Qt's stretch-last-section)."""
+        if self._manual_columns:
+            return
+        hdr = self.table.horizontalHeader()
+        n = self.table.columnCount()
+        want = []
+        for c in range(n):
+            w = max(self.table.sizeHintForColumn(c), hdr.sectionSizeHint(c)) + 16
+            if c == 1:
+                w = min(max(w, 80), self.NAME_MAX_WIDTH)
+            want.append(w)
+        if column_mode() == "spread":
+            extra = self.table.viewport().width() - sum(want)
+            if extra > 0:
+                want = [w + extra // n for w in want]
+        self._laying_out = True
+        try:
+            for c in range(n - 1):
+                if hdr.sectionSize(c) != want[c]:
+                    hdr.resizeSection(c, want[c])
+        finally:
+            self._laying_out = False
+
+    def _on_section_resized(self, index: int, _old: int, _new: int):
+        # Qt itself resizes the last column (it stretches); any other change not made by
+        # _layout_columns() is the user's
+        if not self._laying_out and index != self.table.columnCount() - 1:
+            self._manual_columns = True
+
+    def _on_column_mode_changed(self, mode: str):
+        self.btn_spread.blockSignals(True)
+        self.btn_spread.setChecked(mode == "spread")
+        self.btn_spread.blockSignals(False)
+        self._manual_columns = False  # choosing a layout undoes hand-made widths
+        self._layout_columns()
+
+    def _show_header_menu(self, pos):
+        menu = QMenu(self)
+        mode = column_mode()
+        for key, text in (("packed", "Columns Packed to the Left"), ("spread", "Columns Spread over the Width")):
+            act = menu.addAction(text, lambda k=key: self._choose_column_mode(k))
+            act.setCheckable(True)
+            act.setChecked(mode == key and not self._manual_columns)
+        menu.exec(self.table.horizontalHeader().mapToGlobal(pos))
+
+    def _choose_column_mode(self, mode: str):
+        if mode == column_mode():
+            self._on_column_mode_changed(mode)  # same layout again: back from hand-made widths
+        else:
+            set_column_mode(mode)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if column_mode() == "spread":
+            QTimer.singleShot(0, self._layout_columns)  # once the table has its new width
 
     def _show_context_menu(self, pos):
         item = self.table.itemAt(pos)
