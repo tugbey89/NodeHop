@@ -13,6 +13,7 @@ from PyQt6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox
 from nodehop.ui import icons, theme
 from nodehop.ui.async_utils import run_async
 from nodehop.ui.file_editor_dialog import FileEditorDialog
+from nodehop.ui.head_tail_dialog import open_head_tail
 from nodehop.ui.quick_look_dialog import ImagePreviewDialog, DataTableDialog
 from nodehop.ui.live_log_dialog import LiveLogDialog
 from nodehop.ui.file_table import (
@@ -535,10 +536,16 @@ class RemotePane(BrowserPane):
             # Shows itself once parsed; opens the text editor instead if it is not a table.
             from nodehop.ui.async_utils import _alive
             dlg = DataTableDialog(path, is_remote=True, sftp_conn=self.conn, parent=self.window(),
-                                  on_not_tabular=lambda p: self.open_file_editor(p) if _alive(self) else None)
+                                  on_not_tabular=lambda p: self.open_text_quick_look(p) if _alive(self) else None)
             dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         else:
-            self.open_file_editor(path)
+            self.open_text_quick_look(path)
+
+    def open_text_quick_look(self, file_path: str, mode: str = "auto"):
+        """Read-only look at a text file: whole, or its head / tail (any size); Edit opens F4."""
+        if self.conn.is_connected:
+            open_head_tail(file_path, is_remote=True, sftp_conn=self.conn, parent=self.window(), mode=mode,
+                           on_edit=self.open_file_editor)
 
     def open_live_log(self, remote_path: str):
         dlg = LiveLogDialog(remote_path, self.conn, parent=self.window())

@@ -43,6 +43,9 @@ class CodeEditor(QPlainTextEdit):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.line_number_area = LineNumberArea(self)
+        # Number of the first line shown (a tail starts deep in the file); None: not known
+        # (yet), the gutter stays empty
+        self.first_line_number: Optional[int] = 1
         self.setObjectName("codeEditor")
         self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
 
@@ -60,11 +63,9 @@ class CodeEditor(QPlainTextEdit):
         self.highlight_current_line()
 
     def line_number_area_width(self) -> int:
-        digits = 1
-        max_num = max(1, self.blockCount())
-        while max_num >= 10:
-            max_num //= 10
-            digits += 1
+        first = self.first_line_number or 1
+        last = first + self.blockCount() - 1
+        digits = max(len(str(first)), len(str(last)))  # (a "-" counts as a digit)
         space = 20 + self.fontMetrics().horizontalAdvance('9') * digits
         return space
 
@@ -120,7 +121,7 @@ class CodeEditor(QPlainTextEdit):
 
         while block.isValid() and top <= event.rect().bottom():
             if block.isVisible() and bottom >= event.rect().top():
-                number_str = str(block_number + 1)
+                number_str = "" if self.first_line_number is None else str(block_number + self.first_line_number)
                 painter.setPen(number_color)
                 painter.drawText(
                     0, top, self.line_number_area.width() - 8,
@@ -143,6 +144,7 @@ class CodeEditor(QPlainTextEdit):
 
 
 MAX_EDIT_SIZE = 20 * 1024 * 1024  # refuse to open files bigger than this in the editor
+TOO_LARGE = "File is too large to edit"  # start of the error (offers Head / Tail instead)
 ENCODINGS = ("utf-8", "cp1254")
 
 
@@ -221,7 +223,7 @@ def _remote_read(conn, path: str) -> bytes:
 def _read_from(sftp, path: str) -> bytes:
     size = sftp.stat(path).st_size or 0
     if size > MAX_EDIT_SIZE:
-        raise RuntimeError(f"File is too large to edit ({format_size(size)}). Download it instead.")
+        raise RuntimeError(f"{TOO_LARGE} ({format_size(size)}).")
     with sftp.open(path, "rb") as f:
         try:
             f.prefetch(min(size, MAX_EDIT_SIZE) if size > 0 else MAX_EDIT_SIZE, max_concurrent_requests=32)
@@ -229,7 +231,7 @@ def _read_from(sftp, path: str) -> bytes:
             f.prefetch(min(size, MAX_EDIT_SIZE) if size > 0 else MAX_EDIT_SIZE)
         raw = f.read(MAX_EDIT_SIZE + 1)
     if len(raw) > MAX_EDIT_SIZE:
-        raise RuntimeError(f"File is too large to edit (>{format_size(MAX_EDIT_SIZE)}). Download it instead.")
+        raise RuntimeError(f"{TOO_LARGE} (>{format_size(MAX_EDIT_SIZE)}).")
     return raw
 
 
@@ -536,11 +538,11 @@ class FileEditorDialog(QDialog):
             try:
                 size = os.path.getsize(self.file_path)
                 if size > MAX_EDIT_SIZE:
-                    raise RuntimeError(f"File is too large to edit ({format_size(size)}).")
+                    raise RuntimeError(f"{TOO_LARGE} ({format_size(size)}).")
                 with open(self.file_path, "rb") as f:
                     raw = f.read(MAX_EDIT_SIZE + 1)
                 if len(raw) > MAX_EDIT_SIZE:
-                    raise RuntimeError(f"File is too large to edit (>{format_size(MAX_EDIT_SIZE)}).")
+                    raise RuntimeError(f"{TOO_LARGE} (>{format_size(MAX_EDIT_SIZE)}).")
                 self._on_raw_loaded(raw)
             except Exception as e:  # noqa: BLE001
                 self._on_load_failed(str(e))
@@ -576,7 +578,22 @@ class FileEditorDialog(QDialog):
         self.editor.setEnabled(True)
         self.lbl_status.setText("Load failed")
         self._status_color("danger")
+        if error_msg.startswith(TOO_LARGE):
+            # asked once the window is up (a local file fails inside __init__, before show())
+            QTimer.singleShot(0, lambda: self._offer_head_tail(error_msg))
+            return
         QMessageBox.critical(self, "Load error", f"Could not open the file:\n{error_msg}")
+
+    def _offer_head_tail(self, error_msg: str):
+        """Too large to edit: show its first / last lines instead (read-only)."""
+        reply = QMessageBox.question(
+            self, "File too large",
+            f"{error_msg}\n\nOpen it in Quick Look instead (read-only: its first or last lines)?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes)
+        if reply == QMessageBox.StandardButton.Yes:
+            from nodehop.ui.head_tail_dialog import open_head_tail
+            open_head_tail(self.file_path, self.is_remote, sftp_conn=self.conn, parent=self.parent())
+        self.close()  # nothing to edit either way
 
     def _set_content(self, text: str):
         self.editor.blockSignals(True)

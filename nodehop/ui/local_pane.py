@@ -13,6 +13,7 @@ from PyQt6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox
 from nodehop.ui import theme
 from nodehop.ui.async_utils import call_later, run_async
 from nodehop.ui.file_editor_dialog import FileEditorDialog
+from nodehop.ui.head_tail_dialog import open_head_tail
 from nodehop.ui.quick_look_dialog import ImagePreviewDialog, DataTableDialog
 from nodehop.ui.file_table import (
     MIME_GNOME_COPIED, MIME_LOCAL, MIME_REMOTE, MIME_REMOTE_ORIGIN, BrowserPane, decode_entries, listing_signature,
@@ -645,10 +646,15 @@ class LocalPane(BrowserPane):
             # Shows itself once parsed; opens the text editor instead if it is not a table.
             from nodehop.ui.async_utils import _alive
             dlg = DataTableDialog(path, is_remote=False, parent=self.window(),
-                                  on_not_tabular=lambda p: self.open_file_editor(p) if _alive(self) else None)
+                                  on_not_tabular=lambda p: self.open_text_quick_look(p) if _alive(self) else None)
             dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         else:
-            self.open_file_editor(path)
+            self.open_text_quick_look(path)
+
+    def open_text_quick_look(self, file_path: str, mode: str = "auto"):
+        """Read-only look at a text file: whole, or its head / tail (any size); Edit opens F4."""
+        open_head_tail(file_path, is_remote=False, parent=self.window(), mode=mode,
+                       on_edit=self.open_file_editor)
 
     def _on_editor_saved(self, _path: str, _is_remote: bool):
         self.refresh()
