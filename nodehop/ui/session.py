@@ -4,7 +4,7 @@ One connection tab: a complete, independent workspace.
 Each tab has its own local browser ("This computer", or another computer reached over
 SSH shown in its place, e.g. a PC at home), SSH/SFTP connection, remote
 browser, transfer queue and bottom panel (transfers, activity log, SSH terminal,
-SLURM jobs), so two clusters can be worked on side by side without mixing
+SLURM jobs, processes), so two clusters can be worked on side by side without mixing
 folders, queues or logs. The main window only keeps the list of tabs.
 """
 from typing import Any, Dict, Optional, Tuple
@@ -57,6 +57,8 @@ class Session:
             self.transfer_widget.terminal_box.set_local_pane(self.local_pane)  # shell on this computer
         if self.transfer_widget.slurm_box is not None:
             self.transfer_widget.slurm_box.set_left_connection(self.host_conn)  # left computer's jobs
+        if self.transfer_widget.process_box is not None:
+            self.transfer_widget.process_box.set_left_connection(self.host_conn)  # left computer's processes
 
         # Workspace: [local | remote] above the bottom panel; this widget is the tab page
         self.h_splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -155,6 +157,10 @@ class Session:
             self.transfer_widget.terminal_box.close_all()  # left-side and local shells
         if self.transfer_widget.slurm_box is not None:
             self.transfer_widget.slurm_box.set_left_available(False)
+        if self.transfer_widget.process_box is not None:
+            self.transfer_widget.process_box.set_left_available(False)
+            for mon in self.transfer_widget.process_box.monitors():
+                mon.set_connected_state(False)  # this computer's list too
         self.worker.stop()
         self.conn.close_async()  # never block the window on a slow or dead link
         self.host_gen += 1

@@ -12,6 +12,7 @@ from PyQt6.QtWidgets import (
 from nodehop.transfer_manager import CANCELLED, COMPLETED, FAILED, QUEUED, RUNNING
 from nodehop.ui import icons, theme
 from nodehop.ui.embedded_terminal import EmbeddedTerminalWidget, TerminalSwitcher
+from nodehop.ui.process_monitor import ProcessSwitcher
 from nodehop.ui.slurm_monitor import SlurmJobMonitorWidget, SlurmSwitcher
 from nodehop.utils.formatters import format_eta, format_size, format_speed
 
@@ -214,6 +215,7 @@ class TransferWidget(QFrame):
         self.terminal_box: Optional[TerminalSwitcher] = None  # tab page: server / left-side terminals
         self.slurm_widget: Optional[SlurmJobMonitorWidget] = None  # the server's jobs
         self.slurm_box: Optional[SlurmSwitcher] = None  # tab page: server / left-side jobs
+        self.process_box: Optional[ProcessSwitcher] = None  # tab page: processes (left / right)
         self.model = TransferModel(transfer_worker, self)
         self._init_ui()
         self._connect_signals()
@@ -240,6 +242,8 @@ class TransferWidget(QFrame):
     def set_connected_state(self, is_connected: bool):
         if self.slurm_widget:
             self.slurm_widget.set_connected_state(is_connected)
+        if self.process_box is not None:
+            self.process_box.set_right_connected(is_connected)
         if not is_connected and self.terminal_widget:
             self.terminal_widget.close_shell()
         elif is_connected and self.terminal_widget:
@@ -318,6 +322,10 @@ class TransferWidget(QFrame):
             self.slurm_box = SlurmSwitcher(self.conn, self)
             self.slurm_widget = self.slurm_box.right
             self.tabs.addTab(self.slurm_box, "SLURM Jobs")
+
+            # Running processes / scripts (this or the other computer, and the server)
+            self.process_box = ProcessSwitcher(self.conn, self)
+            self.tabs.addTab(self.process_box, "Processes")
         else:
             self.terminal_widget = None
             self.slurm_widget = None
@@ -345,6 +353,8 @@ class TransferWidget(QFrame):
             self.tabs.setTabIcon(2, icons.icon("cpu", pal["text_muted"], 16))
         if self.slurm_widget is not None:
             self.tabs.setTabIcon(3, icons.icon("server", pal["text_muted"], 16))
+        if self.process_box is not None:
+            self.tabs.setTabIcon(self.tabs.indexOf(self.process_box), icons.icon("zap", pal["text_muted"], 16))
         self.model.refresh_all()
 
     def _connect_signals(self):

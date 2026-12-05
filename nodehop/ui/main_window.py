@@ -265,6 +265,14 @@ class MainWindow(QMainWindow):
                     lambda t, m, lvl, s=s, d=side: self._on_slurm_notification(t, m, lvl, s, side=d))
                 mon.job_started_notification.connect(
                     lambda t, m, lvl, s=s, d=side: self._on_slurm_notification(t, m, lvl, s, side=d))
+        if tw.process_box is not None:
+            # Processes of the server (right), the left side's computer and this computer
+            for side in ("right", "left", "local"):
+                mon = tw.process_box.monitor(side)
+                mon.open_folder_requested.connect(lambda p, s=s, d=side: self._open_process_folder(p, s, d))
+                mon.open_terminal_requested.connect(lambda p, s=s, d=side: self._open_process_terminal(p, s, d))
+                mon.process_ended.connect(
+                    lambda t, m, lvl, s=s, d=side: self._on_process_notification(t, m, lvl, s, d))
         self.sessions.append(s)
         idx = self.session_tabs.addTab(s.workspace, s.tab_title())
         self._update_tab(s)
@@ -295,6 +303,14 @@ class MainWindow(QMainWindow):
             jobs.set_names(right=site.get("name") or site.get("host") or "Server",
                            left=left.get("name") or left.get("host"))
             jobs.set_left_available(s.uses_host and bool(left) and s.host_conn.is_connected and not s.host_connecting)
+        procs = s.transfer_widget.process_box
+        if procs is not None:
+            # Processes: the left switch shows the other computer while it is connected there,
+            # else this computer
+            site, left = s.site or {}, s.host_site or {}
+            procs.set_names(right=site.get("name") or site.get("host") or "Server",
+                            left=left.get("name") or left.get("host"))
+            procs.set_left_available(s.uses_host and bool(left) and s.host_conn.is_connected and not s.host_connecting)
         idx = self.session_tabs.indexOf(s.workspace)
         if idx < 0:
             return
@@ -749,6 +765,72 @@ class MainWindow(QMainWindow):
         if not conn.is_connected:
             return
         pane.open_ssh_terminal_here(path)
+
+    def _open_process_folder(self, path: str, s: Session, side: str):
+        """Processes -> "Go to Folder": show the process's working folder in its side's pane."""
+        if side == "local":
+            if s.uses_host:
+                self._show_status_message(
+                    "That folder is on this computer: switch the left side back to this computer to see it.", s)
+                return
+            s.local_pane.navigate_to(path)
+        else:
+            conn, pane = self._job_side(s, side)
+            if not conn.is_connected:
+                return
+            pane.navigate_to(path)
+        s.transfer_widget.log_message("INFO", f"Opened process folder: {path}")
+
+    def _open_process_terminal(self, path: str, s: Session, side: str):
+        """Processes -> built-in terminal (of that process's computer) in its working folder."""
+        box = s.transfer_widget.terminal_box
+        if box is None:
+            return
+        if side == "local":
+            term = box.local
+            if term is None or box.left_term is not term:
+                self._show_status_message(
+                    "That folder is on this computer: switch the left side back to this computer first.", s)
+                return
+        elif side == "left":
+            term = box.left
+            if term is None or box.left_term is not term or not s.host_conn.is_connected:
+                return
+        else:
+            term = box.right
+            if not s.conn.is_connected:
+                return
+        term.open_in_folder(path)
+        box.stack.setCurrentWidget(term)
+        box.set_names()
+        s.transfer_widget.tabs.setCurrentWidget(box)
+        s.transfer_widget.log_message("INFO", f"Terminal: {path}")
+
+    def _on_process_notification(self, title: str, message: str, level: str, s: Session, side: str):
+        """A watched script ended: shown inside the window (and in that tab's Activity log)."""
+        if s.closed:
+            return
+        if side == "local":
+            where = "This computer"
+        else:
+            site = (s.host_site if side == "left" else s.site) or {}
+            where = site.get("name") or site.get("host") or ("Left" if side == "left" else "Server")
+        title = f"{where}: {title}"
+        s.transfer_widget.log_message("INFO", f"{title} — {message.replace(chr(10), ' | ')}")
+        s_ref = weakref.ref(s)
+
+        def show_processes(s_ref=s_ref):
+            sess = s_ref()
+            if sess is None or sess.closed or sess not in self.sessions:
+                return
+            self.session_tabs.setCurrentWidget(sess.workspace)
+            tw = sess.transfer_widget
+            if tw.process_box is not None:
+                tw.process_box.show_side("right" if side == "right" else "left")
+                tw.tabs.setCurrentWidget(tw.process_box)
+
+        self.toasts.show(title, message, level=level, action_text="Show processes", action=show_processes,
+                         timeout_ms=12000)
 
     def _on_slurm_notification(self, title: str, message: str, level: str, s: Session, sticky: bool = False,
                                side: str = "right"):
