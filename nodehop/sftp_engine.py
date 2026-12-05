@@ -573,12 +573,16 @@ class ShellProxyCommand(paramiko.ProxyCommand):
         self.timeout = None
         self._eof = False
         self._closed_once = False
+        self._close_lock = threading.Lock()  # paramiko's thread and ours can both close it
+        self._close_done = threading.Event()
         self._own_code: Optional[int] = None  # exit code, if it ended before close() stopped it
         # stderr is read all the time: a talkative command (ssh -v ...) would otherwise fill
         # the pipe and hang. Only its end is kept, for the error message.
         self._err_tail = bytearray()
         self._err_lock = threading.Lock()
-        threading.Thread(target=self._drain_stderr, name="nodehop-proxy-stderr", daemon=True).start()
+        self._err_reader = threading.Thread(target=self._drain_stderr, name="nodehop-proxy-stderr",
+                                            daemon=True)
+        self._err_reader.start()
 
     ERR_KEEP = 4096
 
@@ -609,9 +613,16 @@ class ShellProxyCommand(paramiko.ProxyCommand):
         return data
 
     def close(self):
-        if self._closed_once:
-            return
-        self._closed_once = True
+        with self._close_lock:
+            if self._closed_once:
+                return
+            self._closed_once = True
+        try:
+            self._close_now()
+        finally:
+            self._close_done.set()
+
+    def _close_now(self):
         if self._eof:
             try:
                 self.process.wait(1)  # its output is closed, so it is just ending
@@ -627,10 +638,21 @@ class ShellProxyCommand(paramiko.ProxyCommand):
 
     def failure(self) -> str:
         """Why the command stopped (exit code + the end of its stderr), or "" if it ran."""
-        code = self._own_code if self._closed_once else self.process.poll()
+        if self._closed_once:
+            self._close_done.wait(2)  # another thread may be closing it right now
+            code = self._own_code
+        else:
+            code = self.process.poll()
+            if code is None and self._eof:
+                # Its output closed a moment before the process is seen as ended, so the
+                # SSH error can come first: wait for the exit code, not report "no banner".
+                try:
+                    code = self.process.wait(1)
+                except subprocess.TimeoutExpired:
+                    pass
         if code is None:
             return ""
-        time.sleep(0.05)  # let the reader pick up the last lines it wrote
+        self._err_reader.join(0.5)  # it has ended: the reader picks up its last lines
         with self._err_lock:
             err = bytes(self._err_tail).decode("utf-8", "replace").strip()[-600:]
         return f"exit code {code}" + (f": {err}" if err else "")
