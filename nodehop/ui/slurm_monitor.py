@@ -14,9 +14,9 @@ from PyQt6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QTableWidget, QTableWidgetItem, QHeaderView, QCheckBox,
     QMessageBox, QAbstractItemView, QDialog, QTextEdit, QMenu, QStackedWidget,
-    QSystemTrayIcon
+    QSystemTrayIcon, QStyle, QStyleOptionButton
 )
-from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QObject, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QKeySequence, QShortcut
 
 from nodehop.config import CONFIG_DIR, ConfigManager, _atomic_write_json
@@ -38,8 +38,17 @@ MAX_FINISHED_PER_SERVER = 500
 
 
 # How the job list uses a wide window: columns packed to the left (the free room after the
-# last one) or spread over the whole width. One choice for every job list, remembered.
-COLUMN_MODES = ("packed", "spread")
+# last one), spread over the whole width (the free room shared out as equal gaps, flush at
+# both edges) or packed to the right (the free room before the first one).
+# One choice for every job list, remembered.
+COLUMN_MODES = ("packed", "spread", "right")
+COLUMN_MODE_LABELS = {  # (full, short, icon only) texts, tooltip, menu entry
+    "packed": (("⇤ Left", "⇤ Left", "⇤"), "Columns against the left edge", "Columns Aligned Left"),
+    "spread": (("↔ Spread", "↔ Spread", "↔"), "Columns spread over the whole width, with equal gaps",
+               "Columns Spread over the Width"),
+    "right": (("⇥ Right", "⇥ Right", "⇥"), "Columns against the right edge, spaced as on the left",
+              "Columns Aligned Right"),
+}
 
 
 class _ColumnModeNotifier(QObject):
@@ -85,6 +94,32 @@ def _state_level(state: str) -> str:
               "BOOT_FAIL", "DEADLINE", "PREEMPTED"):
         return "error"
     return "info"
+
+class _CycleButton(QPushButton):
+    """Steps through a few texts: always as wide as the widest of them, so it never moves
+    under the mouse while it is clicked again and again."""
+
+    def __init__(self, choices, parent=None):
+        super().__init__(parent)
+        self.choices = choices  # [(full, short, icon only), ...]
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        level = next((i for t in self.choices for i, x in enumerate(t) if x == self.text()), None)
+        if level is None:
+            return hint
+        fm = self.fontMetrics()
+        widest = max(fm.horizontalAdvance(t[level]) for t in self.choices)
+        hint.setWidth(hint.width() + widest - fm.horizontalAdvance(self.text()))
+        # The arrows come from a fallback font with taller lines: be as tall as the other
+        # buttons, whose height follows the normal font.
+        opt = QStyleOptionButton()
+        self.initStyleOption(opt)
+        plain = self.style().sizeFromContents(QStyle.ContentsType.CT_PushButton, opt,
+                                              QSize(hint.width(), fm.height()), self)
+        hint.setHeight(min(hint.height(), plain.height()))
+        return hint
+
 
 class JobDetailsDialog(QDialog):
     """Shows raw scontrol show job output for a selected SLURM job."""
@@ -184,14 +219,11 @@ class SlurmJobMonitorWidget(QWidget):
         self.chk_auto.toggled.connect(self._toggle_auto_refresh)
         ctrl_bar.addWidget(self.chk_auto)
 
-        self.btn_spread = QPushButton()
-        lbl(self.btn_spread, "↔ Spread", "↔ Spread", "↔")
-        self.btn_spread.setCheckable(True)
-        self.btn_spread.setChecked(column_mode() == "spread")
-        self.btn_spread.setToolTip("Spread the columns over the whole width\n"
-                                   "(off: columns packed to the left)")
-        self.btn_spread.toggled.connect(lambda on: set_column_mode("spread" if on else "packed"))
-        ctrl_bar.addWidget(self.btn_spread)
+        # Column layout: each click steps left -> spread -> right -> left
+        self.btn_layout = _CycleButton([COLUMN_MODE_LABELS[k][0] for k in COLUMN_MODES])
+        self.btn_layout.clicked.connect(self._cycle_column_mode)
+        ctrl_bar.addWidget(self.btn_layout)
+        self._sync_layout_button()
 
         self.btn_refresh = QPushButton()
         self.btn_refresh.setToolTip("Refresh the job list now")
@@ -231,16 +263,20 @@ class SlurmJobMonitorWidget(QWidget):
         ctrl_bar.addWidget(self.btn_clear_finished)
 
 
+        self.header.same_width(self.btn_layout, self.btn_refresh, self.btn_folder, self.btn_term,
+                               self.btn_desktop_term, self.btn_details, self.btn_clear_finished)
         layout.addLayout(ctrl_bar)
 
         # Jobs Table
         self.table = QTableWidget()
-        self.table.setColumnCount(len(self.COLS))
-        self.table.setHorizontalHeaderLabels(self.COLS)
+        # one more, empty column: shown before Job ID, it takes the free room when the columns
+        # are lined up to the right (logical index last, so every other index stays the same)
+        self.table.setColumnCount(len(self.COLS) + 1)
+        self.table.setHorizontalHeaderLabels(self.COLS + [""])
         hdr = self.table.horizontalHeader()
         hdr.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)  # titles line up with the texts below
         # Columns fit their texts (Name up to a limit, then cut off with …); the free room of a
-        # wide window goes after the last column, or is shared by all ("Spread")
+        # wide window goes after the last column, or before the first one ("Align Right")
         hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         hdr.setStretchLastSection(True)
         self._laying_out = False
@@ -248,6 +284,10 @@ class SlurmJobMonitorWidget(QWidget):
         hdr.sectionResized.connect(self._on_section_resized)
         hdr.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         hdr.customContextMenuRequested.connect(self._show_header_menu)
+        self.SPACER = len(self.COLS)
+        hdr.moveSection(self.SPACER, 0)
+        hdr.setSectionHidden(self.SPACER, True)
+        self.table.viewport().installEventFilter(self)  # its width also changes with scroll bars
         column_mode_notifier.changed.connect(self._on_column_mode_changed)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -785,47 +825,85 @@ class SlurmJobMonitorWidget(QWidget):
     NAME_MAX_WIDTH = 360
 
     def _layout_columns(self):
-        """Size the columns to their texts; in "spread" mode share the free room among them.
-        The last column always takes what is left (Qt's stretch-last-section)."""
-        if self._manual_columns:
-            return
+        """Size the columns to their texts (the same widths in every layout).
+        Left: the last column takes what is left (Qt's stretch-last-section). Spread: the free
+        room is shared out as equal gaps after each column but the last, which is aligned to the
+        right edge. Right: the empty column before Job ID takes the free room."""
         hdr = self.table.horizontalHeader()
-        n = self.table.columnCount()
-        want = []
-        for c in range(n):
-            w = max(self.table.sizeHintForColumn(c), hdr.sectionSizeHint(c)) + 16
-            if c == 1:
-                w = min(max(w, 80), self.NAME_MAX_WIDTH)
-            want.append(w)
-        if column_mode() == "spread":
-            extra = self.table.viewport().width() - sum(want)
-            if extra > 0:
-                want = [w + extra // n for w in want]
+        n = len(self.COLS)
+        mode = column_mode()
+        right = mode == "right"
+        self._align_last_column(mode)
         self._laying_out = True
         try:
-            for c in range(n - 1):
-                if hdr.sectionSize(c) != want[c]:
-                    hdr.resizeSection(c, want[c])
+            if not self._manual_columns:
+                want = []
+                for c in range(n):
+                    w = max(self.table.sizeHintForColumn(c), hdr.sectionSizeHint(c)) + 16
+                    if c == 1:
+                        w = min(max(w, 80), self.NAME_MAX_WIDTH)
+                    want.append(w)
+                if mode == "spread":
+                    extra = self.table.viewport().width() - sum(want)
+                    if extra > 0:
+                        want = [w + extra // (n - 1) for w in want[:-1]] + want[-1:]
+                for c in range(n if right else n - 1):  # (else the last one is stretched)
+                    if hdr.sectionSize(c) != want[c]:
+                        hdr.resizeSection(c, want[c])
+            hdr.setStretchLastSection(not right)
+            free = self.table.viewport().width() - sum(hdr.sectionSize(c) for c in range(n))
+            hdr.setSectionHidden(self.SPACER, not right or free <= 0)
+            if right and free > 0 and hdr.sectionSize(self.SPACER) != free:
+                hdr.resizeSection(self.SPACER, free)
         finally:
             self._laying_out = False
 
     def _on_section_resized(self, index: int, _old: int, _new: int):
-        # Qt itself resizes the last column (it stretches); any other change not made by
-        # _layout_columns() is the user's
-        if not self._laying_out and index != self.table.columnCount() - 1:
-            self._manual_columns = True
+        # Qt itself resizes the last column (it stretches) and _layout_columns() the empty
+        # one; any other change is the user's
+        if self._laying_out or index == self.SPACER:
+            return
+        if index == len(self.COLS) - 1 and column_mode() != "right":
+            return
+        self._manual_columns = True
+        if column_mode() == "right":
+            QTimer.singleShot(0, self._layout_columns)  # the free room before Job ID follows
+
+    def _align_last_column(self, mode: str):
+        """Spread: the last column hugs the right edge (as the first one hugs the left)."""
+        last = len(self.COLS) - 1
+        h = Qt.AlignmentFlag.AlignRight if mode == "spread" else Qt.AlignmentFlag.AlignLeft
+        align = h | Qt.AlignmentFlag.AlignVCenter
+        head = self.table.horizontalHeaderItem(last)
+        if head is not None and head.textAlignment() != align:
+            head.setTextAlignment(align)
+        for row in range(self.table.rowCount()):
+            it = self.table.item(row, last)
+            if it is not None:
+                it.setTextAlignment(align)
+
+    def _sync_layout_button(self):
+        mode = column_mode()
+        texts, tip, _menu = COLUMN_MODE_LABELS[mode]
+        nxt = COLUMN_MODES[(COLUMN_MODES.index(mode) + 1) % len(COLUMN_MODES)]
+        self.header.set_label(self.btn_layout, *texts)
+        self.btn_layout.setToolTip(f"{tip}\nClick: {COLUMN_MODE_LABELS[nxt][2].lower().replace('columns ', '')}"
+                                   "\n(right-click the column titles for all layouts)")
+
+    def _cycle_column_mode(self):
+        mode = column_mode()
+        set_column_mode(COLUMN_MODES[(COLUMN_MODES.index(mode) + 1) % len(COLUMN_MODES)])
 
     def _on_column_mode_changed(self, mode: str):
-        self.btn_spread.blockSignals(True)
-        self.btn_spread.setChecked(mode == "spread")
-        self.btn_spread.blockSignals(False)
+        self._sync_layout_button()
         self._manual_columns = False  # choosing a layout undoes hand-made widths
         self._layout_columns()
 
     def _show_header_menu(self, pos):
         menu = QMenu(self)
         mode = column_mode()
-        for key, text in (("packed", "Columns Packed to the Left"), ("spread", "Columns Spread over the Width")):
+        for key in COLUMN_MODES:
+            text = COLUMN_MODE_LABELS[key][2]
             act = menu.addAction(text, lambda k=key: self._choose_column_mode(k))
             act.setCheckable(True)
             act.setChecked(mode == key and not self._manual_columns)
@@ -837,10 +915,11 @@ class SlurmJobMonitorWidget(QWidget):
         else:
             set_column_mode(mode)
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        if column_mode() == "spread":
-            QTimer.singleShot(0, self._layout_columns)  # once the table has its new width
+    def eventFilter(self, obj, event):
+        if (obj is self.table.viewport() and event.type() == QEvent.Type.Resize
+                and column_mode() != "packed"):
+            QTimer.singleShot(0, self._layout_columns)  # the free room follows the width
+        return super().eventFilter(obj, event)
 
     def _show_context_menu(self, pos):
         item = self.table.itemAt(pos)

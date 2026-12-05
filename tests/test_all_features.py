@@ -21,7 +21,7 @@ try:
 except ImportError:
     pass
 
-from PyQt6.QtWidgets import QApplication, QPlainTextEdit, QTableWidget
+from PyQt6.QtWidgets import QApplication, QPlainTextEdit, QPushButton, QTableWidget
 from PyQt6.QtCore import Qt, QPoint
 
 app = QApplication.instance() or QApplication(sys.argv)
@@ -1273,7 +1273,7 @@ class TestBugFixRegressions(unittest.TestCase):
         self.assertEqual((mon.table.rowCount(), on_disk()), (0, []))
         self.assertFalse(mon.btn_clear_finished.isEnabled())
 
-    def test_slurm_columns_packed_or_spread(self):
+    def test_slurm_columns_left_spread_or_right(self):
         from nodehop.ui import slurm_monitor as sm
         conn = MagicMock(is_connected=True, current_site_info={"host": "hpc", "port": 22, "username": "u"})
         a, b = SlurmJobMonitorWidget(conn), SlurmJobMonitorWidget(conn)
@@ -1282,24 +1282,77 @@ class TestBugFixRegressions(unittest.TestCase):
         a._parse_and_display_jobs("1|short|gpu|u|RUNNING|1:00|1|n1|/w")
         app.processEvents()
         hdr = a.table.horizontalHeader()
+        right_edge = lambda: hdr.sectionViewportPosition(7) + hdr.sectionSize(7)
+        sizes = lambda: [hdr.sectionSize(c) for c in range(7)]
+        left_align = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        right_align = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         try:
             sm.set_column_mode("packed")
-            packed = [hdr.sectionSize(c) for c in range(7)]
+            packed = sizes()
+            self.assertEqual(hdr.sectionViewportPosition(0), 0)  # Job ID at the left edge
+            self.assertTrue(hdr.isSectionHidden(a.SPACER))
             self.assertLessEqual(hdr.sectionSize(1), a.NAME_MAX_WIDTH)
-            sm.set_column_mode("spread")  # every job list follows, and the choice is saved
-            self.assertTrue(b.btn_spread.isChecked())
+            self.assertEqual(a.btn_layout.text(), "⇤ Left")
+
+            a.btn_layout.click()  # one button steps left -> spread -> right; every list follows
+            self.assertEqual(a.btn_layout.text(), "↔ Spread")
+            self.assertTrue(b.btn_layout.text().startswith("↔"))  # (narrow: icon only)
             self.assertEqual(sm.ConfigManager.shared().settings["slurm_columns"], "spread")
-            spread = [hdr.sectionSize(c) for c in range(7)]
-            self.assertTrue(all(s > p for s, p in zip(spread, packed)))
+            gaps = [s - p for s, p in zip(sizes(), packed)]
+            self.assertTrue(all(g > 0 for g in gaps) and max(gaps) - min(gaps) <= 1)  # equal gaps
+            self.assertEqual(hdr.sectionViewportPosition(0), 0)  # flush at both edges
+            self.assertEqual(right_edge(), a.table.viewport().width())
+            self.assertEqual(a.table.item(0, 7).textAlignment(), right_align)
+
+            a.btn_layout.click()
+            self.assertEqual(a.btn_layout.text(), "⇥ Right")
+            self.assertEqual(sizes(), packed)  # the same columns, spaced the same, at the right edge
+            self.assertEqual(right_edge(), a.table.viewport().width())
+            self.assertGreater(hdr.sectionViewportPosition(0), 0)
+            self.assertEqual(a.table.item(0, 7).textAlignment(), left_align)
+            self.assertEqual(a.table.item(0, 0).text(), "1")  # the empty column changes no index
+            a.resize(1200, 300)
+            app.processEvents()
+            app.processEvents()
+            self.assertEqual(right_edge(), a.table.viewport().width())  # follows the width
+
             hdr.resizeSection(2, 300)  # dragged by hand: kept on the next refresh
             a._parse_and_display_jobs("1|short|gpu|u|RUNNING|1:01|1|n1|/w")
             self.assertEqual(hdr.sectionSize(2), 300)
-            a.btn_spread.click()  # choosing a layout again undoes it
-            self.assertEqual(sm.column_mode(), "packed")
-            self.assertEqual([hdr.sectionSize(c) for c in range(7)], packed)
+            a._choose_column_mode("right")  # header menu: the same layout again undoes it
+            self.assertEqual(sm.column_mode(), "right")
+            self.assertEqual(sizes(), packed)
+
+            a.btn_layout.click()  # and round again to the left
+            self.assertEqual(a.btn_layout.text(), "⇤ Left")
+            self.assertEqual(sizes(), packed)
+            self.assertEqual(hdr.sectionViewportPosition(0), 0)
         finally:
             sm.set_column_mode("packed")
             a.close()
+
+    def test_slurm_header_buttons_equally_wide(self):
+        conn = MagicMock(is_connected=True, current_site_info={"host": "hpc", "port": 22, "username": "u"})
+        mon = SlurmJobMonitorWidget(conn)
+        btns = [mon.btn_layout, mon.btn_refresh, mon.btn_folder, mon.btn_term,
+                mon.btn_desktop_term, mon.btn_details, mon.btn_clear_finished]
+        mon.show()
+        try:
+            for width, level in ((1900, 0), (1100, 1), (500, 2)):  # full, short, icons only
+                mon.resize(width, 300)
+                app.processEvents()
+                self.assertEqual(mon.header.level, level)
+                self.assertEqual(len({b.width() for b in btns}), 1, [b.width() for b in btns])
+                for _mode in range(3):  # equally tall, too, in every layout
+                    self.assertEqual(len({b.height() for b in btns}), 1, [b.height() for b in btns])
+                    mon.btn_layout.click()
+                    app.processEvents()
+                for text in ("⇤ Left", "↔ Spread", "⇥ Right"):  # the arrows' fallback font
+                    mon.btn_layout.setText(text)                 # does not make it taller
+                    self.assertEqual(mon.btn_layout.sizeHint().height(), QPushButton("Refresh").sizeHint().height())
+                self.assertLessEqual(mon.ctrl_bar.geometry().right(), mon.width())  # nothing cut off
+        finally:
+            mon.close()
 
     def test_slurm_cleared_jobs_stay_cleared_with_two_windows(self):
         from nodehop.ui import slurm_monitor as sm

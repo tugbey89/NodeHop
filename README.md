@@ -77,7 +77,7 @@
   - Real-time `squeue -u $USER` tracking, `scontrol` job inspection, right-click actions to jump directly to a job's working directory or open a terminal there, and persistent finished-job history.
   - Desktop and in-window notifications when jobs start or finish — including **away reports** for jobs that finished while disconnected — all saved in the header **Notification History** bell.
   - Also monitors SLURM jobs on a mounted left-side server when active.
-  - **↔ Spread** lays the columns out over the whole width instead of packing them to the left (also on a right-click on the column titles).
+  - Column layout for wide windows, one button that steps through **⇤ Left**, **↔ Spread** (equal gaps, flush at both edges) and **⇥ Right** (spaced as on the left, against the right edge); all three are also on a right-click on the column titles.
 * **Running Processes & Scripts:**
   - The **Processes** tab lists your own running processes on this computer, the mounted left-side server, and the remote server: by default only scripts (Python, Bash, R, Julia, Perl, Node…), with CPU, memory, running time and the full command.
   - Jump to a process's working folder, open a terminal there, or see its open files (handy for finding its log); get notified when a script that ran for over a minute ends.

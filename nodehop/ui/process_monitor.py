@@ -441,6 +441,7 @@ class ProcessMonitorWidget(QWidget):
         self.btn_details.setToolTip("Details of the selected process (folder, open files…)")
         self.btn_details.clicked.connect(self._show_details)
         bar.addWidget(self.btn_details)
+        self.header.same_width(self.btn_refresh, self.btn_folder, self.btn_term, self.btn_details)
         layout.addLayout(bar)
 
         self.table = QTableWidget()
