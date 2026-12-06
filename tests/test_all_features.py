@@ -1284,7 +1284,6 @@ class TestBugFixRegressions(unittest.TestCase):
         hdr = a.table.horizontalHeader()
         right_edge = lambda: hdr.sectionViewportPosition(7) + hdr.sectionSize(7)
         sizes = lambda: [hdr.sectionSize(c) for c in range(7)]
-        left_align = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         right_align = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         try:
             sm.set_column_mode("packed")
@@ -1293,6 +1292,9 @@ class TestBugFixRegressions(unittest.TestCase):
             self.assertTrue(hdr.isSectionHidden(a.SPACER))
             self.assertLessEqual(hdr.sectionSize(1), a.NAME_MAX_WIDTH)
             self.assertEqual(a.btn_layout.text(), "⇤ Left")
+            for c in range(8):  # texts against the right edge of every column, in every layout
+                self.assertEqual(a.table.item(0, c).textAlignment(), right_align)
+            self.assertEqual(hdr.defaultAlignment(), right_align)
 
             a.btn_layout.click()  # one button steps left -> spread -> right; every list follows
             self.assertEqual(a.btn_layout.text(), "↔ Spread")
@@ -1309,7 +1311,7 @@ class TestBugFixRegressions(unittest.TestCase):
             self.assertEqual(sizes(), packed)  # the same columns, spaced the same, at the right edge
             self.assertEqual(right_edge(), a.table.viewport().width())
             self.assertGreater(hdr.sectionViewportPosition(0), 0)
-            self.assertEqual(a.table.item(0, 7).textAlignment(), left_align)
+            self.assertEqual(a.table.item(0, 7).textAlignment(), right_align)
             self.assertEqual(a.table.item(0, 0).text(), "1")  # the empty column changes no index
             a.resize(1200, 300)
             app.processEvents()

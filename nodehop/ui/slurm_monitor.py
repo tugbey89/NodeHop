@@ -274,7 +274,7 @@ class SlurmJobMonitorWidget(QWidget):
         self.table.setColumnCount(len(self.COLS) + 1)
         self.table.setHorizontalHeaderLabels(self.COLS + [""])
         hdr = self.table.horizontalHeader()
-        hdr.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)  # titles line up with the texts below
+        hdr.setDefaultAlignment(self.ALIGN)  # titles line up with the texts below
         # Columns fit their texts (Name up to a limit, then cut off with …); the free room of a
         # wide window goes after the last column, or before the first one ("Align Right")
         hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
@@ -809,6 +809,8 @@ class SlurmJobMonitorWidget(QWidget):
                         it.setToolTip(it.toolTip() or "Finished job: kept until you remove it (Delete key)")
                 else:
                     self.table.setItem(row, 7, QTableWidgetItem(job.get("reason", "")))
+                for c in range(len(self.COLS)):
+                    self.table.item(row, c).setTextAlignment(self.ALIGN)
                 if job["id"] == cur_id:
                     self.table.selectRow(row)
         finally:
@@ -823,6 +825,7 @@ class SlurmJobMonitorWidget(QWidget):
             self.header.set_status(text)
 
     NAME_MAX_WIDTH = 360
+    ALIGN = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter  # every column, every layout
 
     def _layout_columns(self):
         """Size the columns to their texts (the same widths in every layout).
@@ -833,7 +836,6 @@ class SlurmJobMonitorWidget(QWidget):
         n = len(self.COLS)
         mode = column_mode()
         right = mode == "right"
-        self._align_last_column(mode)
         self._laying_out = True
         try:
             if not self._manual_columns:
@@ -868,19 +870,6 @@ class SlurmJobMonitorWidget(QWidget):
         self._manual_columns = True
         if column_mode() == "right":
             QTimer.singleShot(0, self._layout_columns)  # the free room before Job ID follows
-
-    def _align_last_column(self, mode: str):
-        """Spread: the last column hugs the right edge (as the first one hugs the left)."""
-        last = len(self.COLS) - 1
-        h = Qt.AlignmentFlag.AlignRight if mode == "spread" else Qt.AlignmentFlag.AlignLeft
-        align = h | Qt.AlignmentFlag.AlignVCenter
-        head = self.table.horizontalHeaderItem(last)
-        if head is not None and head.textAlignment() != align:
-            head.setTextAlignment(align)
-        for row in range(self.table.rowCount()):
-            it = self.table.item(row, last)
-            if it is not None:
-                it.setTextAlignment(align)
 
     def _sync_layout_button(self):
         mode = column_mode()
