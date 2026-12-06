@@ -20,6 +20,7 @@ class ShrinkingBar(QObject):
         self.status = status
         self.level = 0
         self._labels = {}  # widget -> (full, short, icon-only) text
+        self._same_width = []  # buttons kept as wide as the widest of them
         self._fitting = False
         if status is not None:
             # never pushes the buttons together: it gets what is left
@@ -39,6 +40,21 @@ class ShrinkingBar(QObject):
         self._labels[widget] = (full, short, tiny)
         widget.setText(self._labels[widget][self.level])
         self.fit()
+
+    def same_width(self, *widgets):
+        """Keep these buttons equally sized (the widest one's width and the tallest one's
+        height, with whatever texts the row has room for)."""
+        self._same_width = list(widgets)
+        self.fit()
+
+    def _equalize(self):
+        group = [w for w in self._same_width if w.isVisibleTo(self.owner)]
+        for w in group:
+            w.setMinimumSize(0, 0)  # measure each with its own text
+        widest = max((w.sizeHint().width() for w in group), default=0)
+        tallest = max((w.sizeHint().height() for w in group), default=0)
+        for w in group:
+            w.setMinimumSize(widest, tallest)
 
     def set_status(self, text: str, tooltip: str = None):
         if self.status is None:
@@ -80,6 +96,7 @@ class ShrinkingBar(QObject):
                 for w, texts in self._labels.items():
                     w.setText(texts[level])
                 self.level = level
+                self._equalize()
                 return self._width()
 
             show_status = False

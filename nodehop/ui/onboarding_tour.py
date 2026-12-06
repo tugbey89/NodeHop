@@ -279,7 +279,7 @@ def _build_steps() -> List[TourStep]:
             desc=(
                 "Inspect and edit files on the cluster without manual downloading:\n"
                 "• F4 / Ctrl+E: In-place editor with syntax highlighting (Python, Bash/SLURM, C/C++, Fortran, JSON, YAML, Markdown) & Ctrl+S direct save.\n"
-                "• Space: Instant Quick Look for images (zoom/fit) and CSV/TSV tables (sort & search).\n"
+                "• Space: Instant Quick Look for images (zoom/fit), CSV/TSV tables (sort & search) and text files of any size (whole, head or tail).\n"
                 "• Right-click: Stream remote logs live (tail -f) or compress/extract .tar.gz & .zip in place."
             ),
             action=(

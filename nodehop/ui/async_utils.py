@@ -40,26 +40,39 @@ class _DaemonPool:
         self._workers = 0
         self._idle = 0
         self._pending = 0  # queued + running
+        self._unclaimed = 0  # queued jobs no worker has taken yet
+        self._starting = 0  # workers started that are not waiting for a job yet
 
     def start(self, job: Callable[[], None]):
         with self._lock:
             self._pending += 1
+            self._unclaimed += 1
             self._q.put(job)
-            if self._idle == 0 and self._workers < self._max_threads:
+            # One free worker per queued job: with two jobs and one idle worker, the second
+            # job used to wait until the first ended (a delete or compress may take hours)
+            if self._unclaimed > self._idle + self._starting and self._workers < self._max_threads:
                 self._workers += 1
+                self._starting += 1
                 t = threading.Thread(target=self._run_worker, name=f"nodehop-async-{self._workers}", daemon=True)
                 t.start()
 
     def _run_worker(self):
+        first = True
         while True:
             try:
                 with self._lock:
                     self._idle += 1
+                    if first:
+                        self._starting -= 1
+                        first = False
+                job = None
                 try:
                     job = self._q.get(timeout=30.0)
                 finally:
                     with self._lock:
                         self._idle -= 1
+                        if job is not None:
+                            self._unclaimed -= 1
             except queue.Empty:
                 with self._lock:
                     if self._q.empty():

@@ -11,11 +11,12 @@ from PyQt6.QtCore import QFile, QFileSystemWatcher, QMimeData, QTimer, Qt, QUrl,
 from PyQt6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox
 
 from nodehop.ui import theme
-from nodehop.ui.async_utils import run_async
+from nodehop.ui.async_utils import call_later, run_async
 from nodehop.ui.file_editor_dialog import FileEditorDialog
+from nodehop.ui.head_tail_dialog import open_head_tail
 from nodehop.ui.quick_look_dialog import ImagePreviewDialog, DataTableDialog
 from nodehop.ui.file_table import (
-    MIME_GNOME_COPIED, MIME_LOCAL, MIME_REMOTE, MIME_REMOTE_ORIGIN, BrowserPane, decode_entries,
+    MIME_GNOME_COPIED, MIME_LOCAL, MIME_REMOTE, MIME_REMOTE_ORIGIN, BrowserPane, decode_entries, listing_signature,
     make_icon_button, paths_to_urls, urls_to_paths
 )
 from nodehop.utils.formatters import get_open_file_manager_dirs
@@ -136,6 +137,42 @@ def _plan_local_move(paths: List[str], dest_dir: str):
     return valid_jobs, conflicts, errors
 
 
+def _replace_local(src: str, target: str):
+    """Moves ``src`` over the existing ``target``. ``target`` is only deleted once the move
+    worked: if it fails (no permission, disk full, ...), ``target`` is left as it was."""
+    target_is_dir = os.path.isdir(target) and not os.path.islink(target)
+    src_is_dir = os.path.isdir(src) and not os.path.islink(src)
+    if not target_is_dir and not src_is_dir:
+        try:
+            os.replace(src, target)  # atomic on the same filesystem
+            return
+        except OSError:
+            pass  # another filesystem (EXDEV) or a locked file: the slower way below
+    backup = f"{target}.nodehop-old-{os.urandom(4).hex()}"
+    os.rename(target, backup)  # same folder: a plain rename
+    try:
+        shutil.move(src, target)
+    except BaseException as e:
+        if not os.path.lexists(target):
+            try:
+                os.rename(backup, target)
+            except OSError:
+                pass
+            raise
+        # A copy to another filesystem failed half-way (the source may be partly removed
+        # already): delete nothing, keep both
+        raise OSError(f"{e} (the item that was to be replaced is kept as "
+                      f"{os.path.basename(backup)})") from e
+    try:
+        if target_is_dir:
+            shutil.rmtree(backup)
+        else:
+            os.unlink(backup)
+    except OSError as e:
+        raise OSError(f"moved, but the replaced item could not be deleted; it is kept as "
+                      f"{os.path.basename(backup)} ({e})") from e
+
+
 def _move_local_items(paths: List[str], dest_dir: str, overwrite: bool = False):
     """Move files/folders into ``dest_dir``; returns (errors, moved_names).
     Refuses to overwrite existing targets unless ``overwrite=True``."""
@@ -149,11 +186,9 @@ def _move_local_items(paths: List[str], dest_dir: str, overwrite: bool = False):
                     continue
                 if os.path.normcase(os.path.realpath(src_clean)) == os.path.normcase(os.path.realpath(target)):
                     continue
-                if os.path.isdir(target) and not os.path.islink(target):
-                    shutil.rmtree(target)
-                else:
-                    os.unlink(target)
-            shutil.move(src_clean, target)
+                _replace_local(src_clean, target)
+            else:
+                shutil.move(src_clean, target)
             moved.append(name)
         except (OSError, shutil.Error) as e:
             errors.append(f"{name}: {e}")
@@ -310,6 +345,31 @@ class LocalPane(BrowserPane):
     def refresh(self):
         if self.current_path:
             self.navigate_to(self.current_path, quiet=True)
+
+    def refresh_in_background(self):
+        """Re-read the folder on a worker thread and redraw it if it changed. Used after
+        transfers end (often, while downloads run): a big folder or a network mount must not
+        freeze the window each time."""
+        path = self.current_path
+        if not path or getattr(self, "_bg_refresh_busy", False):
+            return
+        self._bg_refresh_busy = True
+
+        def done(entries):
+            self._bg_refresh_busy = False
+            if path != self.current_path:
+                return  # navigated meanwhile (that listed the new folder already)
+            if self._user_is_interacting():
+                call_later(self, 500, self.refresh_in_background)  # not under the user's mouse
+                return
+            if listing_signature(entries) != self.table.entries_signature():
+                parent = os.path.dirname(path)
+                self.populate(entries, parent if parent != path else None)
+
+        def failed(_msg):
+            self._bg_refresh_busy = False
+
+        run_async(_scan_local_dir, path, self.show_hidden, on_result=done, on_error=failed, owner=self)
 
     # ----------------------------------------------------------- auto-refresh
     def _watch(self, path: str):
@@ -586,10 +646,15 @@ class LocalPane(BrowserPane):
             # Shows itself once parsed; opens the text editor instead if it is not a table.
             from nodehop.ui.async_utils import _alive
             dlg = DataTableDialog(path, is_remote=False, parent=self.window(),
-                                  on_not_tabular=lambda p: self.open_file_editor(p) if _alive(self) else None)
+                                  on_not_tabular=lambda p: self.open_text_quick_look(p) if _alive(self) else None)
             dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         else:
-            self.open_file_editor(path)
+            self.open_text_quick_look(path)
+
+    def open_text_quick_look(self, file_path: str, mode: str = "auto"):
+        """Read-only look at a text file: whole, or its head / tail (any size); Edit opens F4."""
+        open_head_tail(file_path, is_remote=False, parent=self.window(), mode=mode,
+                       on_edit=self.open_file_editor)
 
     def _on_editor_saved(self, _path: str, _is_remote: bool):
         self.refresh()

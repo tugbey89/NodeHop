@@ -85,11 +85,15 @@ class DirectoryDiffDialog(QDialog):
         self.table.setHorizontalHeaderLabels([
             "Sync", "File Name", "Direction / Action", "Local Size & Time", "Remote Size & Time", "Status"
         ])
+        self.table.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         for col in [0, 2, 3, 4, 5]:
             self.table.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.verticalHeader().setVisible(False)  # no row-number column, like the other lists
+        self.table.setShowGrid(False)
+        self.table.setAlternatingRowColors(True)
         self.table.itemChanged.connect(self._on_item_changed)
         layout.addWidget(self.table)
 
