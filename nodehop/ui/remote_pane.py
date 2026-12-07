@@ -199,6 +199,11 @@ class RemotePane(BrowserPane):
     def home_path(self) -> Optional[str]:
         return self._remote_home
 
+    def count_dir_entries(self, path: str) -> tuple:
+        items = self.conn.list_dir(path, show_hidden=self.show_hidden)
+        n_dirs = sum(1 for e in items if e.get("is_dir"))
+        return n_dirs, len(items) - n_dirs
+
     def go_up(self):
         if not self.conn.is_connected or self.current_path in ("/", ""):
             return

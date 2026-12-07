@@ -51,6 +51,28 @@ def _scan_local_dir(path: str, show_hidden: bool) -> List[Dict[str, Any]]:
     return entries
 
 
+def _count_local_dir(path: str, show_hidden: bool) -> tuple:
+    """(folders, files) directly inside ``path``, hidden ones left out as in the listing."""
+    n_dirs = n_files = 0
+    with os.scandir(path) as it:
+        for de in it:
+            if not show_hidden and de.name.startswith("."):
+                continue
+            try:
+                if not show_hidden and sys.platform == "win32":
+                    st = de.stat(follow_symlinks=True)
+                    if getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_HIDDEN", 0):
+                        continue
+                is_dir = de.is_dir(follow_symlinks=True)
+            except OSError:
+                is_dir = False
+            if is_dir:
+                n_dirs += 1
+            else:
+                n_files += 1
+    return n_dirs, n_files
+
+
 def unique_copy_name(name: str, taken) -> str:
     """'report.pdf' -> 'report (copy).pdf', then 'report (copy 2).pdf', ... until not in ``taken``."""
     if name not in taken:
@@ -408,6 +430,9 @@ class LocalPane(BrowserPane):
             self._auto_in_flight = False  # folder vanished or unreadable: next manual action
 
         run_async(_scan_local_dir, path, self.show_hidden, on_result=done, on_error=failed, owner=self)
+
+    def count_dir_entries(self, path: str) -> tuple:
+        return _count_local_dir(path, self.show_hidden)
 
     def go_up(self):
         parent = os.path.dirname(self.current_path)

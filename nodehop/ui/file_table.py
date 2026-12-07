@@ -21,7 +21,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import QMimeDatabase
 
 from nodehop.ui import icons, theme
-from nodehop.ui.async_utils import call_later
+from nodehop.ui.async_utils import call_later, run_async
 from nodehop.ui.path_bar import PathBar
 from nodehop.utils.formatters import format_size, format_time
 
@@ -871,6 +871,18 @@ class BrowserPane(QFrame):
         self.current_path = ""
         self._populated_path: Optional[str] = None
         self._reveal_name: Optional[str] = None  # select + scroll to this entry after the next refresh
+        # Scroll position of each folder above the current one: coming back out of a subfolder
+        # shows the list where it was left (folders that are not above the current one are forgotten)
+        self._scroll_memory: Dict[str, int] = {}
+        # What a selected folder holds, counted in the background: path -> (folders, files) or None
+        self._dir_counts: Dict[str, Optional[tuple]] = {}
+        self._dir_count_gen = 0
+        self._dir_count_busy = False
+        self._dir_count_wanted: Optional[str] = None
+        self._dir_count_timer = QTimer(self)
+        self._dir_count_timer.setSingleShot(True)
+        self._dir_count_timer.setInterval(120)  # arrowing through folders asks only for the last one
+        self._dir_count_timer.timeout.connect(self._start_dir_count)
         # Auto-refresh: each pane checks its folder and redraws only when the listing changed
         self.auto_refresh = False
         self._auto_timer = QTimer(self)
@@ -1214,6 +1226,8 @@ class BrowserPane(QFrame):
             text = f"{len(sel)} selected"
             if sel_size:
                 text += f" · {format_size(sel_size)}"
+            if len(sel) == 1 and sel[0]["is_dir"] and sel[0]["name"] != "..":
+                text += self._dir_count_text(sel[0]["path"])
         else:
             n_dirs = sum(1 for e in entries if e["is_dir"])
             n_files = len(entries) - n_dirs
@@ -1228,6 +1242,73 @@ class BrowserPane(QFrame):
             text += f"  (filter: {vis_count}/{len(entries)} visible)"
 
         self.footer_label.setText(text)
+
+    # ----------------------------------------------------------- what a selected folder holds
+    def count_dir_entries(self, path: str) -> tuple:
+        """(folders, files) directly inside ``path``; runs on a worker thread (per pane)."""
+        raise NotImplementedError
+
+    def _dir_count_text(self, path: str) -> str:
+        if path not in self._dir_counts:
+            self._dir_count_wanted = path
+            self._dir_count_timer.start()
+            return ""
+        counts = self._dir_counts[path]
+        if counts is None:
+            return " · contents unreadable"
+        n_dirs, n_files = counts
+        return (f" · inside: {n_dirs} folder{'' if n_dirs == 1 else 's'}, "
+                f"{n_files} file{'' if n_files == 1 else 's'}")
+
+    def _start_dir_count(self):
+        path = self._dir_count_wanted
+        if not path or path in self._dir_counts or self._dir_count_busy:
+            return
+        self._dir_count_busy = True
+        gen = self._dir_count_gen
+
+        def finish(counts):
+            self._dir_count_busy = False
+            if gen == self._dir_count_gen:
+                self._dir_counts[path] = counts
+            self._update_footer()  # shows it if still selected, or asks for the folder selected now
+
+        run_async(self.count_dir_entries, path, on_result=finish, on_error=lambda _msg: finish(None), owner=self)
+
+    def _forget_dir_counts(self):
+        self._dir_count_gen += 1
+        self._dir_counts.clear()
+
+    # ----------------------------------------------------------- remembered scroll positions
+    def _path_key(self, path: str) -> str:
+        if self.POSIX_PATHS:
+            return path.rstrip("/") or "/"
+        return os.path.normcase(os.path.normpath(path))
+
+    def _child_on_way_to(self, folder: str, path: str) -> Optional[str]:
+        """Name of the entry of ``folder`` that ``path`` is in (or is); None if it is not inside."""
+        f, p = self._path_key(folder), self._path_key(path)
+        sep = "/" if self.POSIX_PATHS else os.sep
+        prefix = f if f.endswith(sep) else f + sep
+        if p == f or not p.startswith(prefix):
+            return None
+        return p[len(prefix):].split(sep, 1)[0] or None
+
+    def _remember_scroll(self, left_path: Optional[str], scroll: int, new_path: str):
+        if left_path:
+            self._scroll_memory[self._path_key(left_path)] = scroll
+        new_key = self._path_key(new_path)
+        self._scroll_memory = {k: v for k, v in self._scroll_memory.items()
+                               if k == new_key or self._child_on_way_to(k, new_key) is not None}
+
+    def _select_name(self, name: str) -> bool:
+        for row in range(self.table.rowCount()):
+            e = self.table.entry_at_row(row)
+            if e and e.get("name") == name:
+                self.table.clearSelection()
+                self.table.selectRow(row)
+                return True
+        return False
 
     def cell_data(self, entry: Dict[str, Any], col: int, role):
         """What the table shows for ``entry`` in column ``col`` (asked only for painted rows)."""
@@ -1278,17 +1359,39 @@ class BrowserPane(QFrame):
             parent_entry = {"name": "..", "path": parent_path, "is_dir": True, "size": 0, "mtime": 0}
         same_folder = self._populated_path == self.current_path
         old_scroll = self.table.verticalScrollBar().value()
+        came_from = None
+        remembered = None
+        if not same_folder:
+            if self._populated_path:
+                # back out of a subfolder: select the folder we were in
+                came_from = self._child_on_way_to(self.current_path, self._populated_path)
+                if came_from and not self.POSIX_PATHS:  # (the key is lower-case on Windows)
+                    came_from = next((e["name"] for e in entries
+                                      if os.path.normcase(e["name"]) == came_from), came_from)
+            self._remember_scroll(self._populated_path, old_scroll, self.current_path)
+            remembered = self._scroll_memory.get(self._path_key(self.current_path))
+        self._forget_dir_counts()  # a re-listing may mean folders changed
         self.table.set_entries(entries, parent_entry, preserve_selection=same_folder)
         if self.filter_edit.text().strip():
             self._apply_filter(self.filter_edit.text())
         self.table.updateGeometries()  # size the scroll range for the new rows before scrolling
         reveal, self._reveal_name = self._reveal_name, None
+        bar = self.table.verticalScrollBar()
         if reveal and self.reveal_entry(reveal):
             # Row heights are laid out lazily; scroll again once the view has settled
             call_later(self, 0, lambda name=reveal: self.reveal_entry(name))
         elif same_folder:
             # A refresh of the same folder keeps the scroll position instead of jumping to the top
-            self.table.verticalScrollBar().setValue(old_scroll)
+            bar.setValue(old_scroll)
+        elif remembered is not None:
+            # Back in a folder we went down from: the list stays where it was left
+            if came_from:
+                self._select_name(came_from)
+            bar.setValue(remembered)
+            call_later(self, 0, lambda v=remembered, path=self.current_path:
+                       path == self.current_path and bar.setValue(v))
+        elif came_from and self.reveal_entry(came_from):
+            call_later(self, 0, lambda name=came_from: self.reveal_entry(name))
         else:
             self.table.scrollToTop()
         self._populated_path = self.current_path

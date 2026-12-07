@@ -287,6 +287,11 @@ class TestNodeHopComprehensive(unittest.TestCase):
         self.assertEqual(monitor.table.item(0, 1).text(), "amber_sim")
         self.assertEqual(monitor.table.item(0, 4).text(), "RUNNING")
         self.assertEqual(monitor.table.item(1, 4).text(), "PENDING")
+        # The empty column before Job ID ("Align Right") belongs to the row: double-click and
+        # right-click work there too
+        spacer = monitor.table.item(1, monitor.SPACER)
+        self.assertIsNotNone(spacer)
+        self.assertTrue(spacer.flags() & Qt.ItemFlag.ItemIsSelectable)
 
         # Test job completion detection
         notifs = []
@@ -1332,6 +1337,69 @@ class TestBugFixRegressions(unittest.TestCase):
         finally:
             sm.set_column_mode("packed")
             a.close()
+
+    def test_slurm_column_titles_sort_the_jobs(self):
+        conn = MagicMock(is_connected=True, current_site_info={"host": "hpc", "port": 22, "username": "u"})
+        mon = SlurmJobMonitorWidget(conn)
+        mon._finished["5"] = {"id": "5", "name": "old", "partition": "cpu", "user": "u",
+                              "state": "COMPLETED", "time": "9:00:00", "nodes": "1", "finished_at": 1}
+        mon._parse_and_display_jobs("\n".join([
+            "10|beta|gpu|u|RUNNING|1-02:00:00|4|n1|/w",
+            "9|Alpha|cpu|u|PENDING|0:00|12|(Priority)|/w",
+            "100|gamma|gpu|u|RUNNING|59:59|2|n2|/w",
+        ]))
+        hdr = mon.table.horizontalHeader()
+        ids = lambda: [mon.table.item(r, 0).text() for r in range(mon.table.rowCount())]
+        self.assertEqual(ids(), ["10", "9", "100", "5"])  # squeue's order, finished below
+        self.assertFalse(hdr.isSortIndicatorShown())
+
+        mon._on_header_clicked(0)  # Job ID by value, not as text
+        self.assertEqual(ids(), ["9", "10", "100", "5"])
+        self.assertTrue(hdr.isSortIndicatorShown())
+        self.assertEqual(hdr.sortIndicatorSection(), 0)
+        self.assertEqual(hdr.sortIndicatorOrder(), Qt.SortOrder.AscendingOrder)
+        mon._on_header_clicked(0)
+        self.assertEqual(ids(), ["100", "10", "9", "5"])  # active jobs stay above finished ones
+        self.assertEqual(hdr.sortIndicatorOrder(), Qt.SortOrder.DescendingOrder)
+        mon._on_header_clicked(0)  # third click: squeue's order again
+        self.assertEqual(ids(), ["10", "9", "100", "5"])
+        self.assertFalse(hdr.isSortIndicatorShown())
+
+        mon._on_header_clicked(5)  # elapsed time, D-HH:MM:SS read as a duration
+        self.assertEqual(ids(), ["9", "100", "10", "5"])
+        mon._on_header_clicked(6)  # nodes as numbers
+        self.assertEqual(ids(), ["100", "10", "9", "5"])
+        mon._on_header_clicked(1)  # names ignore case
+        self.assertEqual(ids(), ["9", "10", "100", "5"])
+        mon.table.selectRow(1)
+        mon._parse_and_display_jobs("10|beta|gpu|u|RUNNING|1-02:00:01|4|n1|/w\n"
+                                    "100|gamma|gpu|u|RUNNING|1:00:00|2|n2|/w\n"
+                                    "9|Alpha|cpu|u|RUNNING|0:01|12|n3|/w")
+        self.assertEqual(ids(), ["9", "10", "100", "5"])  # the sort holds over refreshes
+        self.assertEqual(mon.table.currentRow(), 1)  # and so does the selected job
+
+    def test_slurm_narrow_list_keeps_every_title_whole(self):
+        conn = MagicMock(is_connected=True, current_site_info={"host": "hpc", "port": 22, "username": "u"})
+        mon = SlurmJobMonitorWidget(conn)
+        mon.resize(800, 300)
+        mon.show()
+        try:
+            mon._parse_and_display_jobs("\n".join(
+                f"58241{i}|fp13_0{i}_a_rather_long_job_name|defq|u|RUNNING|1-14:55:52|1|a0{i}|/w"
+                for i in range(12)))
+            mon._on_header_clicked(7)  # the arrow needs room in the last title too
+            app.processEvents()
+            hdr = mon.table.horizontalHeader()
+            self.assertGreaterEqual(hdr.sectionSize(7), hdr.sectionSizeHint(7))
+            self.assertEqual(hdr.sectionViewportPosition(7) + hdr.sectionSize(7), mon.table.viewport().width())
+
+            mon.resize(560, 300)  # narrower still: names are cut short, then the list scrolls
+            app.processEvents()
+            app.processEvents()
+            self.assertEqual(hdr.sectionSize(1), mon.NAME_MIN_WIDTH)
+            self.assertGreaterEqual(hdr.sectionSize(7), hdr.sectionSizeHint(7))
+        finally:
+            mon.close()
 
     def test_slurm_header_buttons_equally_wide(self):
         conn = MagicMock(is_connected=True, current_site_info={"host": "hpc", "port": 22, "username": "u"})

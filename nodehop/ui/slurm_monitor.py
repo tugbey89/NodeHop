@@ -95,6 +95,26 @@ def _state_level(state: str) -> str:
         return "error"
     return "info"
 
+
+def _natural_key(text: str):
+    """Numbers inside a text sort by value: job 9 before job 10, "a2" before "a10"."""
+    return [(0, int(t), "") if t.isdigit() else (1, 0, t)
+            for t in re.split(r"(\d+)", (text or "").casefold()) if t]
+
+
+def _slurm_seconds(text: str) -> int:
+    """squeue's elapsed time ("MM:SS", "HH:MM:SS" or "D-HH:MM:SS") in seconds; -1 if none."""
+    text = (text or "").strip()
+    days, _, rest = text.rpartition("-")
+    try:
+        secs = 0
+        for part in rest.split(":"):
+            secs = secs * 60 + int(part)
+        return secs + (int(days) * 86400 if days else 0)
+    except ValueError:
+        return -1
+
+
 class _CycleButton(QPushButton):
     """Steps through a few texts: always as wide as the widest of them, so it never moves
     under the mouse while it is clicked again and again."""
@@ -186,6 +206,8 @@ class SlurmJobMonitorWidget(QWidget):
         self._conn_gen = 0
         self._last_active_sig = None
         self._last_active_saved_at = 0.0
+        # Clicked column title: (column, Qt.SortOrder), or None for squeue's own order
+        self._sort: Optional[tuple] = None
 
         self._init_ui()
 
@@ -284,6 +306,10 @@ class SlurmJobMonitorWidget(QWidget):
         hdr.sectionResized.connect(self._on_section_resized)
         hdr.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         hdr.customContextMenuRequested.connect(self._show_header_menu)
+        # Clicking a column title sorts by it: ascending, descending, then back to squeue's order
+        hdr.setSectionsClickable(True)
+        hdr.setSortIndicatorShown(False)
+        hdr.sectionClicked.connect(self._on_header_clicked)
         self.SPACER = len(self.COLS)
         hdr.moveSection(self.SPACER, 0)
         hdr.setSectionHidden(self.SPACER, True)
@@ -766,6 +792,11 @@ class SlurmJobMonitorWidget(QWidget):
         active += [j for jid, j in self._unconfirmed.items() if jid not in active_ids and jid not in self._finished]
         active_ids = {j["id"] for j in active}
         finished = [j for jid, j in reversed(list(self._finished.items())) if jid not in active_ids]
+        if self._sort is not None:  # active jobs stay above the finished ones
+            col, order = self._sort
+            desc = order == Qt.SortOrder.DescendingOrder
+            active.sort(key=lambda j: self._sort_key(j, col, False), reverse=desc)
+            finished.sort(key=lambda j: self._sort_key(j, col, True), reverse=desc)
         rows = [(j, False) for j in active] + [(j, True) for j in finished]
         muted = QColor(theme.current()["text_muted"])
         cur = self.table.currentRow()
@@ -811,6 +842,11 @@ class SlurmJobMonitorWidget(QWidget):
                     self.table.setItem(row, 7, QTableWidgetItem(job.get("reason", "")))
                 for c in range(len(self.COLS)):
                     self.table.item(row, c).setTextAlignment(self.ALIGN)
+                # the empty column before Job ID ("Align Right") is part of the row too:
+                # double-click and right-click work there like on the texts
+                spacer = QTableWidgetItem("")
+                spacer.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                self.table.setItem(row, self.SPACER, spacer)
                 if job["id"] == cur_id:
                     self.table.selectRow(row)
         finally:
@@ -824,41 +860,101 @@ class SlurmJobMonitorWidget(QWidget):
                 text += f" · {len(finished)} finished"
             self.header.set_status(text)
 
+    @staticmethod
+    def _sort_key(job: Dict[str, Any], col: int, is_finished: bool):
+        if col == 5:
+            return _slurm_seconds(job.get("time", ""))
+        if col == 6:
+            nodes = (job.get("nodes") or "").strip()
+            return int(nodes) if nodes.isdigit() else -1
+        if col == 7 and is_finished:  # shown as "Finished <when>"
+            return [(0, int(job.get("finished_at") or 0), "")]
+        field = ("id", "name", "partition", "user", "state", "time", "nodes", "reason")[col]
+        return _natural_key(str(job.get(field, "")))
+
+    def _on_header_clicked(self, col: int):
+        if col == self.SPACER or col >= len(self.COLS):
+            self._sync_sort_indicator()
+            return
+        asc, desc = Qt.SortOrder.AscendingOrder, Qt.SortOrder.DescendingOrder
+        if self._sort is None or self._sort[0] != col:
+            self._sort = (col, asc)
+        elif self._sort[1] == asc:
+            self._sort = (col, desc)
+        else:
+            self._sort = None  # third click: back to squeue's order
+        self._sync_sort_indicator()
+        self._render(status=False)
+
+    def _sync_sort_indicator(self):
+        # (Qt flips the arrow itself on a click; this sets it to what the list really shows)
+        hdr = self.table.horizontalHeader()
+        if self._sort is None:
+            hdr.setSortIndicatorShown(False)
+        else:
+            hdr.setSortIndicator(*self._sort)
+            hdr.setSortIndicatorShown(True)
+
     NAME_MAX_WIDTH = 360
+    NAME_MIN_WIDTH = 80
     ALIGN = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter  # every column, every layout
 
     def _layout_columns(self):
         """Size the columns to their texts (the same widths in every layout).
         Left: the last column takes what is left (Qt's stretch-last-section). Spread: the free
         room is shared out as equal gaps after each column but the last, which is aligned to the
-        right edge. Right: the empty column before Job ID takes the free room."""
+        right edge. Right: the empty column before Job ID takes the free room.
+        A narrow list cuts the names short first; every title stays whole (else it scrolls)."""
         hdr = self.table.horizontalHeader()
         n = len(self.COLS)
         mode = column_mode()
         right = mode == "right"
+        view_w = self.table.viewport().width()
         self._laying_out = True
         try:
+            want = self._wanted_widths()
+            over = sum(want) - view_w
+            if over > 0:  # long names give way first (cut off with …)
+                want[1] = max(self.NAME_MIN_WIDTH, want[1] - over)
+            if mode == "spread" and over < 0:
+                want = [w + (-over) // (n - 1) for w in want[:-1]] + want[-1:]
             if not self._manual_columns:
-                want = []
-                for c in range(n):
-                    w = max(self.table.sizeHintForColumn(c), hdr.sectionSizeHint(c)) + 16
-                    if c == 1:
-                        w = min(max(w, 80), self.NAME_MAX_WIDTH)
-                    want.append(w)
-                if mode == "spread":
-                    extra = self.table.viewport().width() - sum(want)
-                    if extra > 0:
-                        want = [w + extra // (n - 1) for w in want[:-1]] + want[-1:]
-                for c in range(n if right else n - 1):  # (else the last one is stretched)
+                for c in range(n - 1):
                     if hdr.sectionSize(c) != want[c]:
                         hdr.resizeSection(c, want[c])
-            hdr.setStretchLastSection(not right)
-            free = self.table.viewport().width() - sum(hdr.sectionSize(c) for c in range(n))
+            # the last column fills the room left, but never gets narrower than its title
+            room = view_w - sum(hdr.sectionSize(c) for c in range(n - 1))
+            stretch = not right and room >= want[-1]
+            hdr.setStretchLastSection(stretch)
+            if not stretch:
+                last = want[-1] if not self._manual_columns else max(hdr.sectionSize(n - 1), want[-1])
+                if hdr.sectionSize(n - 1) != last:
+                    hdr.resizeSection(n - 1, last)
+            free = view_w - sum(hdr.sectionSize(c) for c in range(n))
             hdr.setSectionHidden(self.SPACER, not right or free <= 0)
             if right and free > 0 and hdr.sectionSize(self.SPACER) != free:
                 hdr.resizeSection(self.SPACER, free)
         finally:
             self._laying_out = False
+
+    def _wanted_widths(self) -> List[int]:
+        hdr = self.table.horizontalHeader()
+        n = len(self.COLS)
+        titles = [hdr.sectionSizeHint(c) for c in range(n)]
+        if hdr.isSortIndicatorShown():
+            # Qt makes room for the sort arrow in every title; only the sorted column shows it
+            hdr.setSortIndicatorShown(False)
+            bare = [hdr.sectionSizeHint(c) for c in range(n)]
+            hdr.setSortIndicatorShown(True)
+            arrow = hdr.sortIndicatorSection()
+            titles = [t if c == arrow else b for c, (t, b) in enumerate(zip(titles, bare))]
+        want = []
+        for c in range(n):
+            w = max(self.table.sizeHintForColumn(c), titles[c]) + 16
+            if c == 1:
+                w = min(max(w, self.NAME_MIN_WIDTH), self.NAME_MAX_WIDTH)
+            want.append(w)
+        return want
 
     def _on_section_resized(self, index: int, _old: int, _new: int):
         # Qt itself resizes the last column (it stretches) and _layout_columns() the empty
@@ -905,16 +1001,15 @@ class SlurmJobMonitorWidget(QWidget):
             set_column_mode(mode)
 
     def eventFilter(self, obj, event):
-        if (obj is self.table.viewport() and event.type() == QEvent.Type.Resize
-                and column_mode() != "packed"):
+        if obj is self.table.viewport() and event.type() == QEvent.Type.Resize:
             QTimer.singleShot(0, self._layout_columns)  # the free room follows the width
         return super().eventFilter(obj, event)
 
     def _show_context_menu(self, pos):
-        item = self.table.itemAt(pos)
-        if item is None:
+        row = self.table.indexAt(pos).row()
+        if row < 0:
             return
-        self.table.selectRow(item.row())
+        self.table.selectRow(row)
         menu = QMenu(self)
         menu.addAction("📂 Go to Job Folder", self._open_selected_job_folder)
         menu.addAction("💻 Open in SSH Terminal",
@@ -922,7 +1017,8 @@ class SlurmJobMonitorWidget(QWidget):
         menu.addAction("🖥️ Open in Desktop Terminal",
                        lambda: self._with_selected_workdir(self.open_desktop_terminal_requested.emit))
         menu.addAction("ℹ Details", self._show_selected_details)
-        if item.row() >= 0 and self.table.item(item.row(), 0).data(FINISHED_ROLE):
+        id_item = self.table.item(row, 0)
+        if id_item is not None and id_item.data(FINISHED_ROLE):
             menu.addSeparator()
             menu.addAction("🗑 Remove from list", self._remove_selected_finished)
         if self._finished:

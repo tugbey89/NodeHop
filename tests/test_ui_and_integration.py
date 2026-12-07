@@ -148,6 +148,50 @@ class TestUIAndIntegration(unittest.TestCase):
 
         pane.close()
 
+    def test_back_from_subfolder_keeps_scroll_and_selected_folder_shows_counts(self):
+        from PyQt6.QtTest import QTest
+        top = os.path.join(self.temp_dir, "many")
+        for i in range(120):
+            os.makedirs(os.path.join(top, f"d{i:03d}"))
+        sub = os.path.join(top, "d090")
+        for name in ("x1", "x2"):
+            os.makedirs(os.path.join(sub, name))
+        for name in ("a.txt", "b.txt", "c.txt", ".hidden"):
+            open(os.path.join(sub, name), "w").close()
+
+        pane = LocalPane(top)
+        pane.resize(500, 360)
+        pane.show()
+        QApplication.processEvents()
+        try:
+            bar = pane.table.verticalScrollBar()
+            bar.setValue(bar.maximum() * 3 // 4)
+            left_at = bar.value()
+            self.assertGreater(left_at, 0)
+
+            # A selected folder tells what it holds, without going in (hidden files left out)
+            row = next(r for r in range(pane.table.rowCount()) if pane.table.entry_at_row(r)["name"] == "d090")
+            pane.table.selectRow(row)
+            for _ in range(50):
+                QTest.qWait(20)
+                if "inside" in pane.footer_label.text():
+                    break
+            self.assertIn("inside: 2 folders, 3 files", pane.footer_label.text())
+
+            pane.navigate_to(sub)
+            self.assertEqual(bar.value(), 0)
+            pane.go_up()
+            QApplication.processEvents()
+            self.assertEqual(bar.value(), left_at)  # where the list was left
+            self.assertEqual([e["name"] for e in pane.table.selected_entries()], ["d090"])
+
+            # Higher up and back down: no longer remembered
+            pane.go_up()
+            pane.navigate_to(top)
+            self.assertEqual(bar.value(), 0)
+        finally:
+            pane.close()
+
     def test_theme_switch_with_large_folder_is_fast(self):
         """A theme change used to rebuild every row while columns re-measured all rows (minutes)."""
         import time
