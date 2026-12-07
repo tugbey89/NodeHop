@@ -896,40 +896,65 @@ class SlurmJobMonitorWidget(QWidget):
             hdr.setSortIndicatorShown(True)
 
     NAME_MAX_WIDTH = 360
+    NAME_MIN_WIDTH = 80
     ALIGN = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter  # every column, every layout
 
     def _layout_columns(self):
         """Size the columns to their texts (the same widths in every layout).
         Left: the last column takes what is left (Qt's stretch-last-section). Spread: the free
         room is shared out as equal gaps after each column but the last, which is aligned to the
-        right edge. Right: the empty column before Job ID takes the free room."""
+        right edge. Right: the empty column before Job ID takes the free room.
+        A narrow list cuts the names short first; every title stays whole (else it scrolls)."""
         hdr = self.table.horizontalHeader()
         n = len(self.COLS)
         mode = column_mode()
         right = mode == "right"
+        view_w = self.table.viewport().width()
         self._laying_out = True
         try:
+            want = self._wanted_widths()
+            over = sum(want) - view_w
+            if over > 0:  # long names give way first (cut off with …)
+                want[1] = max(self.NAME_MIN_WIDTH, want[1] - over)
+            if mode == "spread" and over < 0:
+                want = [w + (-over) // (n - 1) for w in want[:-1]] + want[-1:]
             if not self._manual_columns:
-                want = []
-                for c in range(n):
-                    w = max(self.table.sizeHintForColumn(c), hdr.sectionSizeHint(c)) + 16
-                    if c == 1:
-                        w = min(max(w, 80), self.NAME_MAX_WIDTH)
-                    want.append(w)
-                if mode == "spread":
-                    extra = self.table.viewport().width() - sum(want)
-                    if extra > 0:
-                        want = [w + extra // (n - 1) for w in want[:-1]] + want[-1:]
-                for c in range(n if right else n - 1):  # (else the last one is stretched)
+                for c in range(n - 1):
                     if hdr.sectionSize(c) != want[c]:
                         hdr.resizeSection(c, want[c])
-            hdr.setStretchLastSection(not right)
-            free = self.table.viewport().width() - sum(hdr.sectionSize(c) for c in range(n))
+            # the last column fills the room left, but never gets narrower than its title
+            room = view_w - sum(hdr.sectionSize(c) for c in range(n - 1))
+            stretch = not right and room >= want[-1]
+            hdr.setStretchLastSection(stretch)
+            if not stretch:
+                last = want[-1] if not self._manual_columns else max(hdr.sectionSize(n - 1), want[-1])
+                if hdr.sectionSize(n - 1) != last:
+                    hdr.resizeSection(n - 1, last)
+            free = view_w - sum(hdr.sectionSize(c) for c in range(n))
             hdr.setSectionHidden(self.SPACER, not right or free <= 0)
             if right and free > 0 and hdr.sectionSize(self.SPACER) != free:
                 hdr.resizeSection(self.SPACER, free)
         finally:
             self._laying_out = False
+
+    def _wanted_widths(self) -> List[int]:
+        hdr = self.table.horizontalHeader()
+        n = len(self.COLS)
+        titles = [hdr.sectionSizeHint(c) for c in range(n)]
+        if hdr.isSortIndicatorShown():
+            # Qt makes room for the sort arrow in every title; only the sorted column shows it
+            hdr.setSortIndicatorShown(False)
+            bare = [hdr.sectionSizeHint(c) for c in range(n)]
+            hdr.setSortIndicatorShown(True)
+            arrow = hdr.sortIndicatorSection()
+            titles = [t if c == arrow else b for c, (t, b) in enumerate(zip(titles, bare))]
+        want = []
+        for c in range(n):
+            w = max(self.table.sizeHintForColumn(c), titles[c]) + 16
+            if c == 1:
+                w = min(max(w, self.NAME_MIN_WIDTH), self.NAME_MAX_WIDTH)
+            want.append(w)
+        return want
 
     def _on_section_resized(self, index: int, _old: int, _new: int):
         # Qt itself resizes the last column (it stretches) and _layout_columns() the empty
@@ -976,8 +1001,7 @@ class SlurmJobMonitorWidget(QWidget):
             set_column_mode(mode)
 
     def eventFilter(self, obj, event):
-        if (obj is self.table.viewport() and event.type() == QEvent.Type.Resize
-                and column_mode() != "packed"):
+        if obj is self.table.viewport() and event.type() == QEvent.Type.Resize:
             QTimer.singleShot(0, self._layout_columns)  # the free room follows the width
         return super().eventFilter(obj, event)
 

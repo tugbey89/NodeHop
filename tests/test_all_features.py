@@ -1378,6 +1378,29 @@ class TestBugFixRegressions(unittest.TestCase):
         self.assertEqual(ids(), ["9", "10", "100", "5"])  # the sort holds over refreshes
         self.assertEqual(mon.table.currentRow(), 1)  # and so does the selected job
 
+    def test_slurm_narrow_list_keeps_every_title_whole(self):
+        conn = MagicMock(is_connected=True, current_site_info={"host": "hpc", "port": 22, "username": "u"})
+        mon = SlurmJobMonitorWidget(conn)
+        mon.resize(800, 300)
+        mon.show()
+        try:
+            mon._parse_and_display_jobs("\n".join(
+                f"58241{i}|fp13_0{i}_a_rather_long_job_name|defq|u|RUNNING|1-14:55:52|1|a0{i}|/w"
+                for i in range(12)))
+            mon._on_header_clicked(7)  # the arrow needs room in the last title too
+            app.processEvents()
+            hdr = mon.table.horizontalHeader()
+            self.assertGreaterEqual(hdr.sectionSize(7), hdr.sectionSizeHint(7))
+            self.assertEqual(hdr.sectionViewportPosition(7) + hdr.sectionSize(7), mon.table.viewport().width())
+
+            mon.resize(560, 300)  # narrower still: names are cut short, then the list scrolls
+            app.processEvents()
+            app.processEvents()
+            self.assertEqual(hdr.sectionSize(1), mon.NAME_MIN_WIDTH)
+            self.assertGreaterEqual(hdr.sectionSize(7), hdr.sectionSizeHint(7))
+        finally:
+            mon.close()
+
     def test_slurm_header_buttons_equally_wide(self):
         conn = MagicMock(is_connected=True, current_site_info={"host": "hpc", "port": 22, "username": "u"})
         mon = SlurmJobMonitorWidget(conn)
