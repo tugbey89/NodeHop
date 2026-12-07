@@ -287,6 +287,11 @@ class TestNodeHopComprehensive(unittest.TestCase):
         self.assertEqual(monitor.table.item(0, 1).text(), "amber_sim")
         self.assertEqual(monitor.table.item(0, 4).text(), "RUNNING")
         self.assertEqual(monitor.table.item(1, 4).text(), "PENDING")
+        # The empty column before Job ID ("Align Right") belongs to the row: double-click and
+        # right-click work there too
+        spacer = monitor.table.item(1, monitor.SPACER)
+        self.assertIsNotNone(spacer)
+        self.assertTrue(spacer.flags() & Qt.ItemFlag.ItemIsSelectable)
 
         # Test job completion detection
         notifs = []

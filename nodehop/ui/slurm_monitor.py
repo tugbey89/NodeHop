@@ -811,6 +811,11 @@ class SlurmJobMonitorWidget(QWidget):
                     self.table.setItem(row, 7, QTableWidgetItem(job.get("reason", "")))
                 for c in range(len(self.COLS)):
                     self.table.item(row, c).setTextAlignment(self.ALIGN)
+                # the empty column before Job ID ("Align Right") is part of the row too:
+                # double-click and right-click work there like on the texts
+                spacer = QTableWidgetItem("")
+                spacer.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                self.table.setItem(row, self.SPACER, spacer)
                 if job["id"] == cur_id:
                     self.table.selectRow(row)
         finally:
@@ -911,10 +916,10 @@ class SlurmJobMonitorWidget(QWidget):
         return super().eventFilter(obj, event)
 
     def _show_context_menu(self, pos):
-        item = self.table.itemAt(pos)
-        if item is None:
+        row = self.table.indexAt(pos).row()
+        if row < 0:
             return
-        self.table.selectRow(item.row())
+        self.table.selectRow(row)
         menu = QMenu(self)
         menu.addAction("📂 Go to Job Folder", self._open_selected_job_folder)
         menu.addAction("💻 Open in SSH Terminal",
@@ -922,7 +927,8 @@ class SlurmJobMonitorWidget(QWidget):
         menu.addAction("🖥️ Open in Desktop Terminal",
                        lambda: self._with_selected_workdir(self.open_desktop_terminal_requested.emit))
         menu.addAction("ℹ Details", self._show_selected_details)
-        if item.row() >= 0 and self.table.item(item.row(), 0).data(FINISHED_ROLE):
+        id_item = self.table.item(row, 0)
+        if id_item is not None and id_item.data(FINISHED_ROLE):
             menu.addSeparator()
             menu.addAction("🗑 Remove from list", self._remove_selected_finished)
         if self._finished:
