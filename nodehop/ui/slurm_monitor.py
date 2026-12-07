@@ -95,6 +95,26 @@ def _state_level(state: str) -> str:
         return "error"
     return "info"
 
+
+def _natural_key(text: str):
+    """Numbers inside a text sort by value: job 9 before job 10, "a2" before "a10"."""
+    return [(0, int(t), "") if t.isdigit() else (1, 0, t)
+            for t in re.split(r"(\d+)", (text or "").casefold()) if t]
+
+
+def _slurm_seconds(text: str) -> int:
+    """squeue's elapsed time ("MM:SS", "HH:MM:SS" or "D-HH:MM:SS") in seconds; -1 if none."""
+    text = (text or "").strip()
+    days, _, rest = text.rpartition("-")
+    try:
+        secs = 0
+        for part in rest.split(":"):
+            secs = secs * 60 + int(part)
+        return secs + (int(days) * 86400 if days else 0)
+    except ValueError:
+        return -1
+
+
 class _CycleButton(QPushButton):
     """Steps through a few texts: always as wide as the widest of them, so it never moves
     under the mouse while it is clicked again and again."""
@@ -186,6 +206,8 @@ class SlurmJobMonitorWidget(QWidget):
         self._conn_gen = 0
         self._last_active_sig = None
         self._last_active_saved_at = 0.0
+        # Clicked column title: (column, Qt.SortOrder), or None for squeue's own order
+        self._sort: Optional[tuple] = None
 
         self._init_ui()
 
@@ -284,6 +306,10 @@ class SlurmJobMonitorWidget(QWidget):
         hdr.sectionResized.connect(self._on_section_resized)
         hdr.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         hdr.customContextMenuRequested.connect(self._show_header_menu)
+        # Clicking a column title sorts by it: ascending, descending, then back to squeue's order
+        hdr.setSectionsClickable(True)
+        hdr.setSortIndicatorShown(False)
+        hdr.sectionClicked.connect(self._on_header_clicked)
         self.SPACER = len(self.COLS)
         hdr.moveSection(self.SPACER, 0)
         hdr.setSectionHidden(self.SPACER, True)
@@ -766,6 +792,11 @@ class SlurmJobMonitorWidget(QWidget):
         active += [j for jid, j in self._unconfirmed.items() if jid not in active_ids and jid not in self._finished]
         active_ids = {j["id"] for j in active}
         finished = [j for jid, j in reversed(list(self._finished.items())) if jid not in active_ids]
+        if self._sort is not None:  # active jobs stay above the finished ones
+            col, order = self._sort
+            desc = order == Qt.SortOrder.DescendingOrder
+            active.sort(key=lambda j: self._sort_key(j, col, False), reverse=desc)
+            finished.sort(key=lambda j: self._sort_key(j, col, True), reverse=desc)
         rows = [(j, False) for j in active] + [(j, True) for j in finished]
         muted = QColor(theme.current()["text_muted"])
         cur = self.table.currentRow()
@@ -828,6 +859,41 @@ class SlurmJobMonitorWidget(QWidget):
             if finished:
                 text += f" · {len(finished)} finished"
             self.header.set_status(text)
+
+    @staticmethod
+    def _sort_key(job: Dict[str, Any], col: int, is_finished: bool):
+        if col == 5:
+            return _slurm_seconds(job.get("time", ""))
+        if col == 6:
+            nodes = (job.get("nodes") or "").strip()
+            return int(nodes) if nodes.isdigit() else -1
+        if col == 7 and is_finished:  # shown as "Finished <when>"
+            return [(0, int(job.get("finished_at") or 0), "")]
+        field = ("id", "name", "partition", "user", "state", "time", "nodes", "reason")[col]
+        return _natural_key(str(job.get(field, "")))
+
+    def _on_header_clicked(self, col: int):
+        if col == self.SPACER or col >= len(self.COLS):
+            self._sync_sort_indicator()
+            return
+        asc, desc = Qt.SortOrder.AscendingOrder, Qt.SortOrder.DescendingOrder
+        if self._sort is None or self._sort[0] != col:
+            self._sort = (col, asc)
+        elif self._sort[1] == asc:
+            self._sort = (col, desc)
+        else:
+            self._sort = None  # third click: back to squeue's order
+        self._sync_sort_indicator()
+        self._render(status=False)
+
+    def _sync_sort_indicator(self):
+        # (Qt flips the arrow itself on a click; this sets it to what the list really shows)
+        hdr = self.table.horizontalHeader()
+        if self._sort is None:
+            hdr.setSortIndicatorShown(False)
+        else:
+            hdr.setSortIndicator(*self._sort)
+            hdr.setSortIndicatorShown(True)
 
     NAME_MAX_WIDTH = 360
     ALIGN = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter  # every column, every layout

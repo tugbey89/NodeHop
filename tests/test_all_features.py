@@ -1338,6 +1338,46 @@ class TestBugFixRegressions(unittest.TestCase):
             sm.set_column_mode("packed")
             a.close()
 
+    def test_slurm_column_titles_sort_the_jobs(self):
+        conn = MagicMock(is_connected=True, current_site_info={"host": "hpc", "port": 22, "username": "u"})
+        mon = SlurmJobMonitorWidget(conn)
+        mon._finished["5"] = {"id": "5", "name": "old", "partition": "cpu", "user": "u",
+                              "state": "COMPLETED", "time": "9:00:00", "nodes": "1", "finished_at": 1}
+        mon._parse_and_display_jobs("\n".join([
+            "10|beta|gpu|u|RUNNING|1-02:00:00|4|n1|/w",
+            "9|Alpha|cpu|u|PENDING|0:00|12|(Priority)|/w",
+            "100|gamma|gpu|u|RUNNING|59:59|2|n2|/w",
+        ]))
+        hdr = mon.table.horizontalHeader()
+        ids = lambda: [mon.table.item(r, 0).text() for r in range(mon.table.rowCount())]
+        self.assertEqual(ids(), ["10", "9", "100", "5"])  # squeue's order, finished below
+        self.assertFalse(hdr.isSortIndicatorShown())
+
+        mon._on_header_clicked(0)  # Job ID by value, not as text
+        self.assertEqual(ids(), ["9", "10", "100", "5"])
+        self.assertTrue(hdr.isSortIndicatorShown())
+        self.assertEqual(hdr.sortIndicatorSection(), 0)
+        self.assertEqual(hdr.sortIndicatorOrder(), Qt.SortOrder.AscendingOrder)
+        mon._on_header_clicked(0)
+        self.assertEqual(ids(), ["100", "10", "9", "5"])  # active jobs stay above finished ones
+        self.assertEqual(hdr.sortIndicatorOrder(), Qt.SortOrder.DescendingOrder)
+        mon._on_header_clicked(0)  # third click: squeue's order again
+        self.assertEqual(ids(), ["10", "9", "100", "5"])
+        self.assertFalse(hdr.isSortIndicatorShown())
+
+        mon._on_header_clicked(5)  # elapsed time, D-HH:MM:SS read as a duration
+        self.assertEqual(ids(), ["9", "100", "10", "5"])
+        mon._on_header_clicked(6)  # nodes as numbers
+        self.assertEqual(ids(), ["100", "10", "9", "5"])
+        mon._on_header_clicked(1)  # names ignore case
+        self.assertEqual(ids(), ["9", "10", "100", "5"])
+        mon.table.selectRow(1)
+        mon._parse_and_display_jobs("10|beta|gpu|u|RUNNING|1-02:00:01|4|n1|/w\n"
+                                    "100|gamma|gpu|u|RUNNING|1:00:00|2|n2|/w\n"
+                                    "9|Alpha|cpu|u|RUNNING|0:01|12|n3|/w")
+        self.assertEqual(ids(), ["9", "10", "100", "5"])  # the sort holds over refreshes
+        self.assertEqual(mon.table.currentRow(), 1)  # and so does the selected job
+
     def test_slurm_header_buttons_equally_wide(self):
         conn = MagicMock(is_connected=True, current_site_info={"host": "hpc", "port": 22, "username": "u"})
         mon = SlurmJobMonitorWidget(conn)
