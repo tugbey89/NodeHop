@@ -4,7 +4,7 @@ name: Packages
 on:
   workflow_dispatch:
   push:
-    branches: [dev]
+    branches: [master]
     paths: ["packaging/**", ".github/workflows/packages.yml", "requirements.txt", "main.py", "nodehop/self_test.py"]
   release:
     types: [published]
