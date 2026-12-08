@@ -147,6 +147,17 @@ class TestDialog(unittest.TestCase):
         self.assertEqual(dlg.view.blockCount(), 50)  # no empty line after the last one
         dlg.close()
 
+    def test_windows_line_ends(self):
+        path = os.path.join(self.tmp, "win.log")
+        with open(path, "w", newline="\r\n") as f:
+            f.writelines(f"step {i}\n" for i in range(1, 51))
+        dlg = ht.HeadTailDialog(path, is_remote=False, mode="all")
+        self._wait_loaded(dlg)
+        self.assertEqual(dlg.view.blockCount(), 50)  # no empty line after the last one
+        self.assertTrue(dlg.view.toPlainText().endswith("step 50"))
+        self.assertIn("50 lines", dlg.lbl_status.text())
+        dlg.close()
+
     def test_tail_is_numbered_with_the_file_line_numbers(self):
         dlg = ht.HeadTailDialog(self.path, is_remote=False, mode="tail")
         self.assertTrue(wait_until(lambda: "lines in all" in dlg.lbl_status.text()))

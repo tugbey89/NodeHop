@@ -35,6 +35,31 @@ def wait_until(cond, timeout=5.0):
         time.sleep(0.01)
     return cond()
 
+
+def header_level_widths(widget):
+    """Widths at which a ShrinkingBar header (``widget.header``) shows its full, short and
+    icon-only texts. Worked out from the font in use: fonts differ between systems."""
+    bar = widget.header
+    widget.resize(8000, widget.height())
+    app.processEvents()
+    status_w = bar.status.sizeHint().width() + bar.bar.spacing() if bar.status is not None else 0
+    needs = []
+    for level in (0, 1):
+        for w, texts in bar._labels.items():
+            w.setText(texts[level])
+        bar.level = level
+        bar._equalize()
+        needs.append(bar._width() + status_w)
+    bar.fit()
+    return needs[0] + 10, needs[1], max(250, needs[1] - status_w - 40)
+
+
+def slurm_fit_width(mon):
+    """Window width at which the SLURM job list just fits with names at their shortest."""
+    want = mon._wanted_widths()
+    need = sum(want) - want[1] + mon.NAME_MIN_WIDTH
+    return need + (mon.width() - mon.table.viewport().width()) + 1
+
 from nodehop.config import ConfigManager
 from nodehop.sftp_engine import SftpConnection
 from nodehop.transfer_manager import TransferWorker, TransferTask, QUEUED, RUNNING, COMPLETED
@@ -1284,6 +1309,7 @@ class TestBugFixRegressions(unittest.TestCase):
         a, b = SlurmJobMonitorWidget(conn), SlurmJobMonitorWidget(conn)
         a.resize(1800, 300)
         a.show()
+        a.resize(max(1800, header_level_widths(a)[0]), 300)  # wide enough for the full texts
         a._parse_and_display_jobs("1|short|gpu|u|RUNNING|1:00|1|n1|/w")
         app.processEvents()
         hdr = a.table.horizontalHeader()
@@ -1389,11 +1415,14 @@ class TestBugFixRegressions(unittest.TestCase):
                 for i in range(12)))
             mon._on_header_clicked(7)  # the arrow needs room in the last title too
             app.processEvents()
+            mon.resize(max(800, slurm_fit_width(mon)), 300)  # (wider fonts need more room)
+            app.processEvents()
+            app.processEvents()
             hdr = mon.table.horizontalHeader()
             self.assertGreaterEqual(hdr.sectionSize(7), hdr.sectionSizeHint(7))
             self.assertEqual(hdr.sectionViewportPosition(7) + hdr.sectionSize(7), mon.table.viewport().width())
 
-            mon.resize(560, 300)  # narrower still: names are cut short, then the list scrolls
+            mon.resize(min(560, slurm_fit_width(mon) - 240), 300)  # narrower still: names are cut short, then the list scrolls
             app.processEvents()
             app.processEvents()
             self.assertEqual(hdr.sectionSize(1), mon.NAME_MIN_WIDTH)
@@ -1408,7 +1437,7 @@ class TestBugFixRegressions(unittest.TestCase):
                 mon.btn_desktop_term, mon.btn_details, mon.btn_clear_finished]
         mon.show()
         try:
-            for width, level in ((1900, 0), (1100, 1), (500, 2)):  # full, short, icons only
+            for width, level in zip(header_level_widths(mon), (0, 1, 2)):  # full, short, icons only
                 mon.resize(width, 300)
                 app.processEvents()
                 self.assertEqual(mon.header.level, level)

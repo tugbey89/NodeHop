@@ -133,10 +133,13 @@ class _CycleButton(QPushButton):
         hint.setWidth(hint.width() + widest - fm.horizontalAdvance(self.text()))
         # The arrows come from a fallback font with taller lines: be as tall as the other
         # buttons, whose height follows the normal font.
+        # (measured like QPushButton measures its text: fm.height() is a pixel short with some
+        # fonts and sizes, e.g. DejaVu Sans 10 pt)
         opt = QStyleOptionButton()
         self.initStyleOption(opt)
+        text_h = fm.size(Qt.TextFlag.TextShowMnemonic, "Refresh").height()
         plain = self.style().sizeFromContents(QStyle.ContentsType.CT_PushButton, opt,
-                                              QSize(hint.width(), fm.height()), self)
+                                              QSize(hint.width(), text_h), self)
         hint.setHeight(min(hint.height(), plain.height()))
         return hint
 

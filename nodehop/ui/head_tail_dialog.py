@@ -385,6 +385,9 @@ class HeadTailDialog(QDialog):
         binary = looks_binary(data)
         text, enc, _lossy = decode_bytes(data)
         text = text.replace("\x00", "␀")  # NUL bytes as a visible symbol
+        # Windows line ends: the view turns each \r\n into one line break anyway, but a \r left
+        # by the final-newline trim below would show as an empty last line
+        text = text.replace("\r\n", "\n")
         tail_part = mode == "tail" and not res["whole"]
         # a tail starts deep in the file: its numbers come once the file's lines are counted
         self.view.first_line_number = None if tail_part else 1
