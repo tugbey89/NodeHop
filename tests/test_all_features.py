@@ -1309,8 +1309,11 @@ class TestBugFixRegressions(unittest.TestCase):
         a, b = SlurmJobMonitorWidget(conn), SlurmJobMonitorWidget(conn)
         a.resize(1800, 300)
         a.show()
-        a.resize(max(1800, header_level_widths(a)[0]), 300)  # wide enough for the full texts
         a._parse_and_display_jobs("1|short|gpu|u|RUNNING|1:00|1|n1|/w")
+        app.processEvents()
+        # wide enough for the full texts next to the status ("1 active job(s)") in this font
+        full = max(1800, header_level_widths(a)[0])
+        a.resize(full, 300)
         app.processEvents()
         hdr = a.table.horizontalHeader()
         right_edge = lambda: hdr.sectionViewportPosition(7) + hdr.sectionSize(7)
@@ -1344,7 +1347,7 @@ class TestBugFixRegressions(unittest.TestCase):
             self.assertGreater(hdr.sectionViewportPosition(0), 0)
             self.assertEqual(a.table.item(0, 7).textAlignment(), right_align)
             self.assertEqual(a.table.item(0, 0).text(), "1")  # the empty column changes no index
-            a.resize(1200, 300)
+            a.resize(full + 400, 300)  # (wider, not narrower: the full texts must still fit)
             app.processEvents()
             app.processEvents()
             self.assertEqual(right_edge(), a.table.viewport().width())  # follows the width
