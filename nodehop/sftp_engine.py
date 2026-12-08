@@ -22,6 +22,74 @@ from nodehop.utils.formatters import format_permissions
 _HOST_KEYS_LOCK = threading.Lock()
 
 
+class SizeCancelled(Exception):
+    """A folder size calculation was stopped by the user."""
+
+
+def _du_lines(out: str) -> Dict[str, int]:
+    """'<number>\\t<path>' lines of du output -> {path: number}."""
+    sizes: Dict[str, int] = {}
+    for line in out.splitlines():
+        num, sep, path = line.partition("\t")
+        if sep and num.strip().isdigit():
+            sizes[path] = int(num)
+    return sizes
+
+
+def _mentions_path(line: str, path: str) -> bool:
+    """du's message ``line`` is about ``path`` or something inside it."""
+    start = line.find(path)
+    while start >= 0:
+        end = start + len(path)
+        if (start == 0 or line[start - 1] in " '\"‘`") and (end == len(line) or line[end] in "/'\"’:"):
+            return True
+        start = line.find(path, start + 1)
+    return False
+
+
+def _error_path(line: str) -> Optional[str]:
+    """The path a du error message is about: 'du: cannot read directory '/a/b': ...' (GNU,
+    also with ‘…’ quotes) or 'du: /a/b: ...' (BSD)."""
+    for open_q, close_q in (("'", "'"), ("‘", "’"), ('"', '"')):
+        start = line.find(open_q + "/")
+        if start >= 0:
+            end = line.find(close_q, start + 1)
+            if end > start:
+                return line[start + 1:end]
+    if line.startswith("du: /"):
+        return line[4:].split(": ", 1)[0]
+    return None
+
+
+def parse_du_output(out: str, err: str, paths: List[str], unit: int = 1) -> Dict[str, Dict[str, Any]]:
+    """Results of ``du [-d N] <paths>``: path -> {"bytes", "partial", "approx", "error"} (see
+    dir_sizes). du still prints a total when some subfolders are unreadable; that total is marked
+    partial. Subfolders du also listed (with -d) come with "child": True."""
+    sizes = _du_lines(out)
+    err_lines = [ln.strip() for ln in err.splitlines() if ln.strip()]
+    results: Dict[str, Dict[str, Any]] = {}
+    wanted = set(paths)
+    unreadable_in = set()  # subfolders with something unreadable inside
+    for ln in err_lines:
+        p = _error_path(ln)
+        while p and p not in wanted and p != "/":
+            unreadable_in.add(p)
+            p = posixpath.dirname(p)
+    for p, n in sizes.items():
+        if p not in wanted:
+            results[p] = {"bytes": n * unit, "partial": p in unreadable_in, "approx": unit != 1,
+                          "error": "", "child": True}
+    for p in paths:
+        mine = [ln for ln in err_lines if _mentions_path(ln, p)]
+        if p in sizes:
+            results[p] = {"bytes": sizes[p] * unit, "partial": bool(mine), "approx": unit != 1,
+                          "error": mine[0] if mine else ""}
+        else:
+            results[p] = {"bytes": None, "partial": False, "approx": False,
+                          "error": mine[0] if mine else (err_lines[0] if err_lines else "du gave no result")}
+    return results
+
+
 def _app_known_hosts_path() -> Path:
     from nodehop.config import config_dir
     return config_dir() / "known_hosts"
@@ -1482,6 +1550,120 @@ class SftpConnection:
             try:
                 channel.close()
             except Exception:
+                pass
+
+    # ----------------------------------------------------------- folder sizes (du)
+    DU_BATCH = 200  # folders per du command (keeps the command line short)
+    DU_DEPTH = 3  # subfolders this many levels down are listed too (same reading, more lines)
+
+    def dir_sizes(self, paths: List[str], timeout: int = 3600,
+                  cancel: Optional[threading.Event] = None) -> Dict[str, Dict[str, Any]]:
+        """Total size of everything inside each folder, measured by ``du`` on the server.
+
+        Returns path -> {"bytes": int or None, "partial": bool, "approx": bool, "error": str,
+        "since": server time (s) when du started, or None}. Subfolders up to DU_DEPTH levels
+        down come for free from the same du run and are included with "child": True.
+        "partial": some subfolders could not be read, so the total is a lower bound.
+        "approx": the server's du could only report disk usage in KiB (not GNU du).
+        Raises SizeCancelled when ``cancel`` is set; du is then stopped on the server too."""
+        results: Dict[str, Dict[str, Any]] = {}
+        for i in range(0, len(paths), self.DU_BATCH):
+            results.update(self._du_batch(paths[i:i + self.DU_BATCH], timeout, cancel))
+        return results
+
+    def _du_batch(self, paths: List[str], timeout: int,
+                  cancel: Optional[threading.Event]) -> Dict[str, Dict[str, Any]]:
+        args = " ".join(shlex.quote(p) for p in paths)
+        depth = int(self.DU_DEPTH)
+        # -b: the bytes the files hold (as listed and as downloaded), -D: a folder given as a
+        # symlink is measured, links inside are not followed, -l: each folder counts all its
+        # files (else du skips what an earlier folder already counted, e.g. a folder and a
+        # symlink to it, or hard links). env: also works in csh-type shells.
+        _code, out, err, since = self._exec_cancellable(
+            f"env LC_ALL=C du -bDl -d {depth} -- {args}", timeout, cancel)
+        unit = 1
+        if not _du_lines(out) and ("illegal option" in err or "invalid option" in err
+                                   or "unrecognized option" in err):
+            # BSD / BusyBox du: no -b / -D; disk usage in KiB is the closest it gets
+            _code, out, err, since = self._exec_cancellable(
+                f"env LC_ALL=C du -kH -d {depth} -- {args}", timeout, cancel)
+            unit = 1024
+        results = parse_du_output(out, err, paths, unit=unit)
+        for res in results.values():
+            res["since"] = since
+        return results
+
+    def _exec_cancellable(self, cmd: str, timeout: int,
+                          cancel: Optional[threading.Event]) -> Tuple[int, str, str, Optional[int]]:
+        """Like exec_command, but ``cancel`` (or the timeout) stops the command on the server:
+        the shell prints its PID (and the server's clock) and then becomes the command, which
+        is killed by that PID. Returns (exit code, stdout, stderr, server time at the start)."""
+        if not self.is_connected:
+            raise RuntimeError("Not connected to server.")
+        trans = self.get_transport()
+        if trans is None or not trans.is_active():
+            raise RuntimeError("SSH session is no longer active.")
+
+        channel = self.open_session(30, trans)
+        pid: Optional[str] = None
+        server_time: Optional[int] = None
+        head = b""  # output until the PID line
+        out_chunks: List[bytes] = []
+        err_chunks: List[bytes] = []
+        try:
+            channel.settimeout(1.0)
+            # backticks, not $(...): also understood by csh-type login shells
+            channel.exec_command(f"echo $$ `date +%s`; exec {cmd}")
+            deadline = time.monotonic() + timeout
+            while True:
+                got = False
+                if channel.recv_ready():
+                    chunk = channel.recv(65536)
+                    got = True
+                    if pid is None:
+                        head += chunk
+                        while pid is None and b"\n" in head:  # (lines before it: a chatty shell rc file)
+                            first, head = head.split(b"\n", 1)
+                            parts = first.decode("ascii", "replace").split()
+                            if parts and parts[0].isdigit() and len(parts) <= 2:
+                                pid = parts[0]
+                                if len(parts) == 2 and parts[1].isdigit():
+                                    server_time = int(parts[1])
+                        if pid is not None and head:
+                            out_chunks.append(head)
+                    else:
+                        out_chunks.append(chunk)
+                if channel.recv_stderr_ready():
+                    err_chunks.append(channel.recv_stderr(65536))
+                    got = True
+                if channel.exit_status_ready() and not channel.recv_ready() and not channel.recv_stderr_ready():
+                    break
+                if channel.closed and not channel.recv_ready() and not channel.recv_stderr_ready():
+                    break
+                if cancel is not None and cancel.is_set():
+                    self._kill_remote_pid(pid)
+                    raise SizeCancelled("Stopped.")
+                if time.monotonic() > deadline:
+                    self._kill_remote_pid(pid)
+                    raise TimeoutError(f"Gave up after {timeout // 60} min.")
+                if not got:
+                    time.sleep(0.05)
+            exit_code = channel.recv_exit_status() if channel.exit_status_ready() else -1
+            if pid is None:
+                out_chunks = [head]  # no PID line came: keep the output anyway
+            return (exit_code, b"".join(out_chunks).decode("utf-8", errors="replace"),
+                    b"".join(err_chunks).decode("utf-8", errors="replace"), server_time)
+        finally:
+            try:
+                channel.close()
+            except Exception:
+                pass
+
+    def _kill_remote_pid(self, pid: Optional[str]):
+        if pid:
+            try:
+                self.exec_command(f"kill {pid}", timeout=10)
+            except Exception:  # noqa: BLE001 - best effort; the channel is closed anyway
                 pass
 
     def get_active_terminal_cwds(self) -> List[str]:

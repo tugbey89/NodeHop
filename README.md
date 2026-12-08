@@ -49,6 +49,7 @@
   - Drag & drop files and folders between panes, onto parent breadcrumb segments, or directly from your desktop file manager — or copy/paste across panes with `Ctrl+C` / `Ctrl+V`.
   - Drag items onto a folder in the same pane to move them there.
   - Pinned **`..`** parent row stays accessible at the top even in directories with thousands of files, and both panes auto-refresh as files arrive or change.
+  - **Folder sizes on request:** right-click → **Calculate folder size** (or **Calculate sizes of all folders here**) fills the Size column with `du` on the server, in the background and stoppable. Subfolders up to three levels down are measured in the same run, so their sizes are already there when you open them. Nothing is measured unless you ask, so large cluster file systems are not scanned on every visit. A size shows `~` once the folder has changed since it was measured, and `≥` when some subfolders could not be read.
 * **Per-Server Bookmarks (`Ctrl+B`) & Instant Row Filter (`Ctrl+F`):**
   - Save frequently used folders with one click; remote bookmarks are stored separately per server, and `Ctrl+B` works from anywhere in the window (except inside the terminal).
   - Filter large directories live as you type (`Ctrl+F`, press `Esc` to clear).

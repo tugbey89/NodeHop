@@ -28,6 +28,18 @@ def format_time(timestamp: Union[int, float]) -> str:
     except Exception:
         return "-"
 
+def format_ago(seconds: float) -> str:
+    """How long ago, roughly: 'just now', '5 min ago', '3 h ago', '2 days ago'."""
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return "just now"
+    if seconds < 3600:
+        return f"{seconds // 60} min ago"
+    if seconds < 86400:
+        return f"{seconds // 3600} h ago"
+    days = seconds // 86400
+    return f"{days} day{'' if days == 1 else 's'} ago"
+
 def format_permissions(mode: int) -> str:
     """Converts file mode (stat.st_mode) to rwxrwxrwx string."""
     try:

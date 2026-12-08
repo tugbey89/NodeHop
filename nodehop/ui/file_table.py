@@ -6,6 +6,8 @@ Shared building blocks for the local and remote file browser panes:
 import json
 import os
 import posixpath
+import threading
+import time
 from typing import Any, Dict, List, Optional
 
 from PyQt6.QtCore import (
@@ -23,7 +25,7 @@ from PyQt6.QtCore import QMimeDatabase
 from nodehop.ui import icons, theme
 from nodehop.ui.async_utils import call_later, run_async
 from nodehop.ui.path_bar import PathBar
-from nodehop.utils.formatters import format_size, format_time
+from nodehop.utils.formatters import format_ago, format_size, format_time
 
 MIME_REMOTE = "application/x-nodehop-remote"
 MIME_LOCAL = "application/x-nodehop-local"
@@ -488,6 +490,8 @@ class FileTable(QTableView):
 
         if col == 1:
             def key(e):
+                if e["is_dir"]:  # folders: by their calculated size, the others after them
+                    return e.get("_dir_size", -1)
                 return e.get("size", 0) or 0
         elif col == last:
             def key(e):
@@ -883,6 +887,12 @@ class BrowserPane(QFrame):
         self._dir_count_timer.setSingleShot(True)
         self._dir_count_timer.setInterval(120)  # arrowing through folders asks only for the last one
         self._dir_count_timer.timeout.connect(self._start_dir_count)
+        # Folder sizes, calculated only when asked (a whole folder tree has to be read):
+        # path key -> {"bytes", "partial", "approx", "error", "mtime" (the folder's then), "at"}
+        self._dir_sizes: Dict[str, Dict[str, Any]] = {}
+        self._dir_size_pending: set = set()
+        self._dir_size_cancels: List[threading.Event] = []
+        self._dir_size_gen = 0
         # Auto-refresh: each pane checks its folder and redraws only when the listing changed
         self.auto_refresh = False
         self._auto_timer = QTimer(self)
@@ -1222,7 +1232,8 @@ class BrowserPane(QFrame):
         entries = self.table.entries
         sel = self.table.selected_entries()
         if sel:
-            sel_size = sum(e.get("size", 0) for e in sel if not e["is_dir"])
+            # folders count once their size was calculated
+            sel_size = sum(e.get("_dir_size", 0) if e["is_dir"] else e.get("size", 0) for e in sel)
             text = f"{len(sel)} selected"
             if sel_size:
                 text += f" · {format_size(sel_size)}"
@@ -1318,7 +1329,7 @@ class BrowserPane(QFrame):
                 return entry["name"]
             if col == 1:
                 if entry["is_dir"]:
-                    return ""
+                    return self._dir_size_text(entry)
                 txt = entry.get("_size_s")
                 if txt is None:
                     txt = entry["_size_s"] = format_size(entry.get("size", 0))
@@ -1341,7 +1352,159 @@ class BrowserPane(QFrame):
                 return self._italic_font
         elif col == 1 and role == R.TextAlignmentRole:
             return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        elif col == 1 and role == R.ToolTipRole and entry["is_dir"]:
+            return self._dir_size_tip(entry) or None
         return None
+
+    # ----------------------------------------------------------- folder sizes (on request)
+    DIR_SIZE_HOW = "Calculating…"
+
+    def compute_dir_sizes(self, paths: List[str], cancel: threading.Event) -> Optional[Dict[str, Dict[str, Any]]]:
+        """path -> {"bytes", "partial", "approx", "error"} for each folder, on a worker thread;
+        None when ``cancel`` was set (implemented per pane)."""
+        raise NotImplementedError
+
+    def calculate_dir_sizes(self, entries: List[Dict[str, Any]]):
+        """Measure the folders among ``entries`` in the background; the Size column shows them."""
+        folders = [e for e in entries if e.get("is_dir") and e.get("name") != ".."
+                   and self._path_key(e["path"]) not in self._dir_size_pending]
+        if not folders:
+            return
+        paths = [e["path"] for e in folders]
+        mtimes = {e["path"]: e.get("mtime") for e in folders}  # to notice a change later
+        keys = {p: self._path_key(p) for p in paths}
+        self._dir_size_pending.update(keys.values())
+        cancel = threading.Event()
+        self._dir_size_cancels.append(cancel)
+        gen = self._dir_size_gen
+        started = time.monotonic()
+        started_wall = time.time()
+        what = f"'{folders[0]['name']}'" if len(folders) == 1 else f"{len(folders)} folders"
+        self.status_message_requested.emit(f"Calculating the size of {what}…")
+        self._dir_sizes_changed()
+
+        def finish(results: Optional[Dict[str, Dict[str, Any]]], error: str = ""):
+            if cancel in self._dir_size_cancels:
+                self._dir_size_cancels.remove(cancel)
+            if gen != self._dir_size_gen:
+                return  # disconnected meanwhile: these belong to another server
+            self._dir_size_pending.difference_update(keys.values())
+            now = time.time()
+            failed = 0
+            for p, res in (results or {}).items():
+                if res.get("bytes") is None and not res.get("child"):
+                    failed += 1
+                # subfolders (measured on the way) have no listed mtime: "since" tells their changes
+                self._dir_sizes[keys.get(p, self._path_key(p))] = dict(
+                    res, mtime=None if res.get("child") else mtimes.get(p),
+                    since=res.get("since") or started_wall, at=now)
+            self._dir_sizes_changed()
+            took = time.monotonic() - started
+            if error:
+                self.status_message_requested.emit(f"Folder size: {error}")
+            elif results is None:
+                self.status_message_requested.emit(f"Stopped calculating the size of {what}.")
+            elif failed:
+                self.status_message_requested.emit(
+                    f"Size of {what}: {failed} could not be calculated (hover the Size cell for why).")
+            elif len(folders) == 1:
+                b = results.get(paths[0], {}).get("bytes") or 0
+                self.status_message_requested.emit(f"'{folders[0]['name']}' holds {format_size(b)} "
+                                                   f"(took {took:.1f} s)")
+            else:
+                self.status_message_requested.emit(f"Calculated the size of {what} (took {took:.1f} s)")
+
+        run_async(self.compute_dir_sizes, paths, cancel, on_result=finish,
+                  on_error=lambda msg: finish({}, msg), owner=self)
+
+    def stop_dir_sizes(self):
+        for ev in self._dir_size_cancels:
+            ev.set()
+
+    def reset_dir_sizes(self):
+        """Forget all sizes and drop running calculations (e.g. disconnected from the server)."""
+        self.stop_dir_sizes()
+        self._dir_size_gen += 1
+        self._dir_size_cancels.clear()
+        self._dir_size_pending.clear()
+        self._dir_sizes.clear()
+
+    def _attach_dir_sizes(self, entries: List[Dict[str, Any]]):
+        """Copy known sizes onto the folder entries (sorting and the footer read them there)."""
+        for e in entries:
+            if e.get("is_dir"):
+                info = self._dir_sizes.get(self._path_key(e["path"]))
+                if info and info.get("bytes") is not None:
+                    e["_dir_size"] = info["bytes"]
+                else:
+                    e.pop("_dir_size", None)
+
+    def _dir_sizes_changed(self):
+        self._attach_dir_sizes(self.table.entries)
+        if self.table._sort_col == 1:
+            self.table._repopulate()
+            self.table.rows_resorted()
+        else:
+            self.table.retint_rows()  # repaints the cells (and re-fits the Size column)
+        self._update_footer()
+
+    def _dir_size_state(self, entry: Dict[str, Any]):
+        """(info or None, pending, stale) for a folder entry."""
+        if entry.get("name") == ".." or not entry.get("path"):
+            return None, False, False
+        key = self._path_key(entry["path"])
+        info = self._dir_sizes.get(key)
+        stale = False
+        if info and info.get("mtime") is not None:  # measured itself: its mtime then and now
+            stale = int(entry.get("mtime") or 0) != int(info["mtime"] or 0)
+        elif info and info.get("since") is not None:  # measured as a subfolder: changed since then?
+            stale = (entry.get("mtime") or 0) >= info["since"]
+        return info, key in self._dir_size_pending, stale
+
+    def _dir_size_text(self, entry: Dict[str, Any]) -> str:
+        info, pending, stale = self._dir_size_state(entry)
+        if pending:
+            return "calculating…"
+        if not info:
+            return ""
+        if info.get("bytes") is None:
+            return "?"
+        # "~": the folder changed since (may be out of date); "≥": some of it was unreadable
+        prefix = "~ " if stale else ("≥ " if info.get("partial") else "")
+        return prefix + format_size(info["bytes"])
+
+    def _dir_size_tip(self, entry: Dict[str, Any]) -> str:
+        info, pending, stale = self._dir_size_state(entry)
+        if pending:
+            return self.DIR_SIZE_HOW
+        if not info:
+            return ""
+        ago = format_ago(time.time() - info.get("at", time.time()))
+        if info.get("bytes") is None:
+            return f"Could not calculate the size ({ago}):\n{info.get('error') or 'unknown error'}"
+        lines = [f"{info['bytes']:,} bytes, calculated {ago}."]
+        if info.get("partial"):
+            lines.append("Some subfolders could not be read, so the folder holds at least this much.")
+        if info.get("approx"):
+            lines.append("Disk usage as reported by the server (its du cannot count exact bytes).")
+        if stale:
+            lines.append("The folder has changed since then, so this may be out of date.")
+        lines.append("Files growing inside it are not noticed. Right-click → Calculate folder size to update.")
+        return "\n".join(lines)
+
+    def add_selected_size_action(self, menu: QMenu, selected: List[Dict[str, Any]]):
+        folders = [e for e in selected if e.get("is_dir") and e.get("name") != ".."]
+        if folders:
+            text = "Calculate folder size" if len(folders) == 1 else f"Calculate size of {len(folders)} folders"
+            self.add_menu_action(menu, text, "info", lambda: self.calculate_dir_sizes(folders))
+
+    def add_folder_size_actions(self, menu: QMenu):
+        folders = [e for e in self.table.entries if e.get("is_dir")]
+        if folders:
+            self.add_menu_action(menu, "Calculate sizes of all folders here", "info",
+                                 lambda: self.calculate_dir_sizes(folders))
+        if self._dir_size_cancels:
+            self.add_menu_action(menu, "Stop calculating sizes", "x", self.stop_dir_sizes)
 
     def build_row(self, entry: Dict[str, Any]):
         """Kept for callers of the old item-based API; the table no longer needs it."""
@@ -1371,6 +1534,7 @@ class BrowserPane(QFrame):
             self._remember_scroll(self._populated_path, old_scroll, self.current_path)
             remembered = self._scroll_memory.get(self._path_key(self.current_path))
         self._forget_dir_counts()  # a re-listing may mean folders changed
+        self._attach_dir_sizes(entries)
         self.table.set_entries(entries, parent_entry, preserve_selection=same_folder)
         if self.filter_edit.text().strip():
             self._apply_filter(self.filter_edit.text())

@@ -22,6 +22,7 @@ from nodehop.ui.file_table import (
     make_icon_button, urls_to_paths
 )
 from nodehop.ui.local_pane import unique_copy_name
+from nodehop.sftp_engine import SizeCancelled
 from nodehop.utils.password_pipes import PasswordPipes
 
 
@@ -82,10 +83,14 @@ class RemotePane(BrowserPane):
                   self.btn_open_ssh_terminal, self.btn_new_folder, self.btn_download):
             w.setEnabled(is_connected)
         if is_connected:
+            if getattr(self, "_dir_size_origin", None) != self.origin_id():
+                self.reset_dir_sizes()  # sizes are per server
+                self._dir_size_origin = self.origin_id()
             self._auto_timer.setInterval(AUTO_REFRESH_MS)
             self.subtitle_label.setText(host_label)
         else:
             self._remote_home = None
+            self.stop_dir_sizes()  # (sizes are kept for a reconnect to the same server)
             self._request_id += 1  # drop any in-flight listing
             self._busy_ops = 0
             self._auto_timer.setInterval(AUTO_REFRESH_MS)
@@ -198,6 +203,14 @@ class RemotePane(BrowserPane):
 
     def home_path(self) -> Optional[str]:
         return self._remote_home
+
+    DIR_SIZE_HOW = "Calculating with du on the server…"
+
+    def compute_dir_sizes(self, paths: List[str], cancel) -> Optional[Dict[str, Dict[str, Any]]]:
+        try:
+            return self.conn.dir_sizes(paths, cancel=cancel)
+        except SizeCancelled:
+            return None
 
     def count_dir_entries(self, path: str) -> tuple:
         items = self.conn.list_dir(path, show_hidden=self.show_hidden)
@@ -502,7 +515,8 @@ class RemotePane(BrowserPane):
                     if _is_archive(e["name"]):
                         self.add_menu_action(menu, "Extract Archive Here (Remote)", "folder", lambda: self._extract_remote_archive(e))
                 self.add_menu_action(menu, "Rename", "rename", lambda: self.rename_entry(e), "F2")
-            
+            self.add_selected_size_action(menu, selected)
+
             compress_menu = menu.addMenu(icons.icon("archive", theme.current()["text_muted"]), "Compress (Remote)")
             self.add_menu_action(compress_menu, ".tar.gz", "archive", lambda: self._compress_selected_remote("tar.gz"))
             self.add_menu_action(compress_menu, ".zip", "archive", lambda: self._compress_selected_remote("zip"))
@@ -525,6 +539,7 @@ class RemotePane(BrowserPane):
         self.add_menu_action(menu, "Jump to terminal folder", "compass", self.sync_with_terminal_path, "Ctrl+G")
         self.add_menu_action(menu, "Copy current path", "copy",
                              lambda: QApplication.clipboard().setText(self.current_path))
+        self.add_folder_size_actions(menu)
         self.add_menu_action(menu, "Refresh", "refresh", self.refresh, "F5")
 
     # ----------------------------------------------------------- actions

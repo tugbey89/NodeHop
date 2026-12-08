@@ -4,6 +4,7 @@ import stat
 import string
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -71,6 +72,52 @@ def _count_local_dir(path: str, show_hidden: bool) -> tuple:
             else:
                 n_files += 1
     return n_dirs, n_files
+
+
+LOCAL_SIZE_DEPTH = 3  # like du -d 3 on a server: subfolders this deep get their own size
+
+
+def _local_dir_size(path: str, cancel, depth: int = LOCAL_SIZE_DEPTH) -> Optional[Dict[str, Dict[str, Any]]]:
+    """Bytes of all files under ``path`` (symlinks inside are not followed), like ``du -b``:
+    {path: info, subfolder: info (with "child": True) up to ``depth`` levels down}, info as in
+    BrowserPane.compute_dir_sizes. None when ``cancel`` is set."""
+    since = time.time()
+    totals: Dict[str, int] = {path: 0}
+    unreadable: set = set()
+    first_error: Dict[str, str] = {}
+    # (folder, the folders whose total its files add to: itself if shallow enough, and those above)
+    stack = [(path, (path,), 0)]
+    while stack:
+        if cancel.is_set():
+            return None
+        folder, chain, level = stack.pop()
+        try:
+            with os.scandir(folder) as it:
+                for de in it:
+                    try:
+                        is_junction = getattr(de, "is_junction", lambda: False)()
+                        if de.is_dir(follow_symlinks=False) and not is_junction:
+                            sub = chain
+                            if level + 1 <= depth:
+                                sub = chain + (de.path,)
+                                totals[de.path] = 0
+                            stack.append((de.path, sub, level + 1))
+                        else:
+                            size = de.stat(follow_symlinks=False).st_size
+                            for p in chain:
+                                totals[p] += size
+                    except OSError as ex:
+                        unreadable.update(chain)
+                        first_error.setdefault(path, str(ex))
+        except OSError as ex:
+            if folder == path:
+                return {path: {"bytes": None, "partial": False, "approx": False, "error": str(ex),
+                               "since": since}}
+            unreadable.update(chain)
+            first_error.setdefault(path, str(ex))
+    return {p: {"bytes": n, "partial": p in unreadable, "approx": False, "since": since,
+                "error": first_error.get(path, "") if p == path else "", **({"child": True} if p != path else {})}
+            for p, n in totals.items()}
 
 
 def unique_copy_name(name: str, taken) -> str:
@@ -431,6 +478,17 @@ class LocalPane(BrowserPane):
 
         run_async(_scan_local_dir, path, self.show_hidden, on_result=done, on_error=failed, owner=self)
 
+    def compute_dir_sizes(self, paths: List[str], cancel) -> Optional[Dict[str, Dict[str, Any]]]:
+        results = {}
+        for p in paths:
+            res = _local_dir_size(p, cancel)
+            if res is None:
+                return None
+            for k, info in res.items():
+                if not (info.get("child") and k in results and not results[k].get("child")):
+                    results[k] = info  # (a folder asked for itself is not replaced by a subfolder result)
+        return results
+
     def count_dir_entries(self, path: str) -> tuple:
         return _count_local_dir(path, self.show_hidden)
 
@@ -626,6 +684,7 @@ class LocalPane(BrowserPane):
                     self.add_menu_action(menu, "Edit", "edit", lambda: self.open_file_editor(e["path"]), "F4")
                 self.add_menu_action(menu, "Open with default app", "external", lambda: self._open_file(e["path"]))
                 self.add_menu_action(menu, "Rename", "rename", lambda: self.rename_entry(e), "F2")
+            self.add_selected_size_action(menu, selected)
             if len(selected) == 1 and selected[0]["is_dir"]:
                 d = selected[0]["path"]
                 self.add_menu_action(menu, "Open in file manager", "external", lambda: self.open_in_file_manager(d))
@@ -648,6 +707,7 @@ class LocalPane(BrowserPane):
         self.add_menu_action(menu, "Open this folder in file manager", "external", lambda: self.open_in_file_manager())
         self.add_menu_action(menu, "Open terminal here", "terminal", self._open_terminal_here)
         self.add_menu_action(menu, "Jump to file manager folder", "compass", self.sync_with_open_folder, "Ctrl+L")
+        self.add_folder_size_actions(menu)
         self.add_menu_action(menu, "Refresh", "refresh", self.refresh, "F5")
 
     def _upload_selected(self):
