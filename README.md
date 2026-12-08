@@ -49,7 +49,8 @@
   - Drag & drop files and folders between panes, onto parent breadcrumb segments, or directly from your desktop file manager — or copy/paste across panes with `Ctrl+C` / `Ctrl+V`.
   - Drag items onto a folder in the same pane to move them there.
   - Pinned **`..`** parent row stays accessible at the top even in directories with thousands of files, and both panes auto-refresh as files arrive or change.
-  - **Folder sizes on request:** right-click → **Calculate folder size** (or **Calculate sizes of all folders here**) fills the Size column with `du` on the server, in the background and stoppable. Subfolders up to three levels down are measured in the same run, so their sizes are already there when you open them. Nothing is measured unless you ask, so large cluster file systems are not scanned on every visit. A size shows `~` once the folder has changed since it was measured, and `≥` when some subfolders could not be read.
+  - Coming back out of a subfolder shows the list where you left it, with that subfolder selected. A selected folder shows in the footer how many folders and files it holds, without opening it.
+  - **Folder sizes on request:** right-click → **Calculate folder size** (or **Calculate sizes of all folders here**) fills the Size column (with `du` on the server, or by reading the folder on this computer), in the background and stoppable. Subfolders up to three levels down are measured in the same run, so their sizes are already there when you open them. Nothing is measured unless you ask, so large cluster file systems are not scanned on every visit. A size shows `~` once the folder has changed since it was measured, and `≥` when some subfolders could not be read.
 * **Per-Server Bookmarks (`Ctrl+B`) & Instant Row Filter (`Ctrl+F`):**
   - Save frequently used folders with one click; remote bookmarks are stored separately per server, and `Ctrl+B` works from anywhere in the window (except inside the terminal).
   - Filter large directories live as you type (`Ctrl+F`, press `Esc` to clear).
@@ -76,6 +77,7 @@
   - Embedded terminal right inside the bottom panel supporting your remote server, a mounted left-side server, **and** a local shell on your computer — all switchable in one tab, with right-click menu and independent color schemes (**View → Terminal colors**).
 * **Live SLURM Job Monitor & Notifications:**
   - Real-time `squeue -u $USER` tracking, `scontrol` job inspection, right-click actions to jump directly to a job's working directory or open a terminal there, and persistent finished-job history.
+  - Click a column title to sort the jobs (again for descending, a third time for `squeue`'s own order): Job ID and Nodes by number, Time as a duration. Running jobs stay above finished ones, and the sort holds across refreshes.
   - Desktop and in-window notifications when jobs start or finish — including **away reports** for jobs that finished while disconnected — all saved in the header **Notification History** bell.
   - Also monitors SLURM jobs on a mounted left-side server when active.
   - Column layout for wide windows, one button that steps through **⇤ Left**, **↔ Spread** (equal gaps, flush at both edges) and **⇥ Right** (spaced as on the left, against the right edge); all three are also on a right-click on the column titles.
