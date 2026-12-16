@@ -4,6 +4,7 @@ import stat
 import string
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -381,25 +382,64 @@ class LocalPane(BrowserPane):
         self.btn_upload.setEnabled(connected)
 
     # ----------------------------------------------------------- navigation
+    # The folder is read on a worker thread. The window waits this long for it, so an ordinary
+    # folder still shows at once (callers may rely on that); a slow one (network mount, a huge
+    # folder, a disk waking up) shows "Loading…" and appears when ready, without a freeze.
+    NAV_WAIT_S = 0.15
+    _nav_busy = False  # "Loading…" shown for a slow navigation
+
     def navigate_to(self, path: str, quiet: bool = False):
         path = os.path.abspath(os.path.expanduser(path))
-        if not os.path.isdir(path):
+        self._nav_request = getattr(self, "_nav_request", 0) + 1
+        req = self._nav_request
+        show_hidden = self.show_hidden
+        ready = threading.Event()
+        state = {"handled": False}
+        result_box = []
+
+        def work():
+            try:
+                if not os.path.isdir(path):
+                    res = ("missing", None)
+                else:
+                    res = ("ok", _scan_local_dir(path, show_hidden))
+            except OSError as e:
+                res = ("error", e)
+            result_box.append(res)
+            ready.set()
+            return res
+
+        def deliver(res):
+            if state["handled"]:
+                return
+            state["handled"] = True
+            if req != self._nav_request:
+                return  # a newer navigation superseded this one
+            if self._nav_busy:
+                self._nav_busy = False
+                self.set_busy("")
+            self._show_listing(path, res, quiet)
+
+        run_async(work, on_result=deliver, owner=self)
+        if ready.wait(self.NAV_WAIT_S):
+            deliver(result_box[0])
+        else:
+            self._nav_busy = True
+            self.set_busy("Loading…")
+
+    def _show_listing(self, path: str, res, quiet: bool):
+        kind, value = res
+        if kind != "ok":
             if not quiet:
-                QMessageBox.warning(self, "Folder not found", f"Directory not found:\n{path}")
+                if kind == "missing":
+                    QMessageBox.warning(self, "Folder not found", f"Directory not found:\n{path}")
+                elif isinstance(value, PermissionError):
+                    QMessageBox.warning(self, "Access denied", f"You do not have permission to open:\n{path}")
+                else:
+                    QMessageBox.warning(self, "Error", f"Could not read directory:\n{value}")
             self.path_edit.setText(self.current_path)
             return
-        try:
-            entries = _scan_local_dir(path, self.show_hidden)
-        except PermissionError:
-            if not quiet:
-                QMessageBox.warning(self, "Access denied", f"You do not have permission to open:\n{path}")
-            self.path_edit.setText(self.current_path)
-            return
-        except OSError as e:
-            if not quiet:
-                QMessageBox.warning(self, "Error", f"Could not read directory:\n{e}")
-            self.path_edit.setText(self.current_path)
-            return
+        entries = value
 
         changed = path != self.current_path
         self.current_path = path
@@ -594,7 +634,7 @@ class LocalPane(BrowserPane):
             self.refresh()
             QMessageBox.warning(self, "Paste", msg)
 
-        run_async(_copy_local_items, paths, dest, on_result=done, on_error=failed, owner=self)
+        run_async(_copy_local_items, paths, dest, on_result=done, on_error=failed, owner=self, dedicated=True)
 
     def _on_files_dropped(self, md: QMimeData, target: str):
         if md.hasFormat(MIME_LOCAL):
@@ -669,7 +709,7 @@ class LocalPane(BrowserPane):
             self.refresh()
             QMessageBox.warning(self, "Move", msg)
 
-        run_async(_move_local_items, paths, dest, overwrite, on_result=done, on_error=failed, owner=self)
+        run_async(_move_local_items, paths, dest, overwrite, on_result=done, on_error=failed, owner=self, dedicated=True)
 
     # ----------------------------------------------------------- context menu
     def build_context_menu(self, menu: QMenu, selected: List[Dict[str, Any]]):

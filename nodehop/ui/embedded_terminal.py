@@ -29,6 +29,7 @@ except ImportError:
     _WIN_PTY = False
 import re
 import json
+import math
 import shlex
 import subprocess
 import time
@@ -138,6 +139,92 @@ def fill_scheme_menu(menu: QMenu):
         act.triggered.connect(lambda _=False, k=key: set_terminal_scheme(k))
         if key == "auto":
             menu.addSeparator()  # below: fixed schemes
+
+
+# ------------------------------------------------------------------ text size
+FONT_MIN_PX, FONT_MAX_PX = 8, 40  # (index.html clamps to the same range)
+FONT_SETTING = "terminal_font_size"  # CSS px; missing = the desktop's monospace size
+
+
+class _FontNotifier(QObject):
+    changed = pyqtSignal()
+
+
+font_notifier = _FontNotifier()
+_font_save_pending = False
+
+
+def terminal_font_px() -> float:
+    """Text size of every terminal (CSS px): the chosen one, else the desktop's."""
+    from nodehop.config import ConfigManager
+    cfg = ConfigManager._shared  # never create one here (tests, early start)
+    value = cfg.settings.get(FONT_SETTING) if cfg is not None else None
+    try:
+        px = float(value)
+    except (TypeError, ValueError):
+        return system_mono_font()[1]
+    return min(FONT_MAX_PX, max(FONT_MIN_PX, px))
+
+
+def set_terminal_font_px(px: Optional[float]):
+    """Sets the text size of every terminal; None goes back to the desktop's size."""
+    global _font_save_pending
+    from nodehop.config import ConfigManager
+    cfg = ConfigManager.shared()
+    if px is None:
+        cfg.settings.pop(FONT_SETTING, None)
+    else:
+        cfg.settings[FONT_SETTING] = round(min(FONT_MAX_PX, max(FONT_MIN_PX, float(px))), 1)
+    font_notifier.changed.emit()
+    if not _font_save_pending:  # a held key or a wheel spin: one save at the end
+        _font_save_pending = True
+
+        def save():
+            global _font_save_pending
+            _font_save_pending = False
+            cfg.save_settings()
+        QTimer.singleShot(600, save)
+
+
+def step_terminal_font(step: int):
+    """+1 larger, -1 smaller (whole px), 0 back to the desktop's size."""
+    if step == 0:
+        set_terminal_font_px(None)
+        return
+    cur = terminal_font_px()
+    nxt = (math.floor(cur) + 1) if step > 0 else (math.ceil(cur) - 1)
+    set_terminal_font_px(nxt)
+
+
+def fill_font_menu(menu: QMenu):
+    """Fill ``menu`` with the text size actions (call on aboutToShow)."""
+    menu.clear()
+    px = terminal_font_px()
+    custom = _settings().get(FONT_SETTING) is not None
+    head = menu.addAction(f"Text size: {px:g} px" + ("" if custom else " (desktop default)"))
+    head.setEnabled(False)
+    menu.addSeparator()
+    act_in = menu.addAction("Larger")
+    act_in.setShortcut("Ctrl++")
+    act_in.setEnabled(px < FONT_MAX_PX)
+    act_in.triggered.connect(lambda: step_terminal_font(1))
+    act_out = menu.addAction("Smaller")
+    act_out.setShortcut("Ctrl+-")
+    act_out.setEnabled(px > FONT_MIN_PX)
+    act_out.triggered.connect(lambda: step_terminal_font(-1))
+    act_reset = menu.addAction("Default size")
+    act_reset.setShortcut("Ctrl+0")
+    act_reset.setEnabled(custom)
+    act_reset.triggered.connect(lambda: step_terminal_font(0))
+    # The keys work while the terminal has the focus; shown here as hints only
+    for act in (act_in, act_out, act_reset):
+        act.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
+
+
+def _settings() -> dict:
+    from nodehop.config import ConfigManager
+    cfg = ConfigManager._shared
+    return cfg.settings if cfg is not None else {}
 
 
 def system_mono_font() -> tuple:
@@ -375,6 +462,11 @@ class PyBridge(QObject):
         if text:
             QApplication.clipboard().setText(text)
 
+    @pyqtSlot(int)
+    def change_font_size(self, step: int):
+        """Ctrl++ / Ctrl+- / Ctrl+0 or Ctrl+wheel in the terminal: +1, -1, 0 = default."""
+        step_terminal_font(max(-1, min(1, int(step))))
+
     @pyqtSlot(int, int, str)
     def show_context_menu(self, x: int, y: int, selection: str):
         # Shown after the web channel call returns, so the page is not kept waiting on the menu
@@ -454,6 +546,15 @@ class EmbeddedTerminalWidget(QWidget):
         self.btn_colors.setMenu(colors_menu)
         top_bar.addWidget(self.btn_colors)
 
+        self.btn_font = QPushButton()
+        self._set_label(self.btn_font, "🔠 Text Size", "🔠 Size", "🔠")
+        self.btn_font.setToolTip("Terminal text size (Ctrl++ / Ctrl+- / Ctrl+0, or Ctrl+mouse wheel "
+                                 "in the terminal)")
+        font_menu = QMenu(self.btn_font)
+        font_menu.aboutToShow.connect(lambda m=font_menu: fill_font_menu(m))
+        self.btn_font.setMenu(font_menu)
+        top_bar.addWidget(self.btn_font)
+
         self.btn_clear = QPushButton()
         self.btn_clear.setToolTip("Clear the terminal screen")
         self._set_label(self.btn_clear, "Clear", "Clear", "🧹")
@@ -489,6 +590,8 @@ class EmbeddedTerminalWidget(QWidget):
             layout.addWidget(self.fallback_edit, 1)
         theme.manager.changed.connect(self._on_theme_changed)  # for "Follow app theme"
         scheme_notifier.changed.connect(self._on_theme_changed)
+        font_notifier.changed.connect(self._on_font_changed)
+        self._on_font_changed()
 
     def start_shell(self, start_dir: Optional[str] = None):
         """Open an interactive shell. The SSH round-trips (channel, PTY, shell) run in the
@@ -680,7 +783,7 @@ class EmbeddedTerminalWidget(QWidget):
         query = QUrlQuery()
         query.addQueryItem("theme", mode)
         query.addQueryItem("font", family)
-        query.addQueryItem("size", str(size))
+        query.addQueryItem("size", f"{terminal_font_px():g}")
         url.setQuery(query)
         self.web_view.load(url)
         self._body_layout.replaceWidget(self._placeholder, self.web_view)
@@ -703,10 +806,24 @@ class EmbeddedTerminalWidget(QWidget):
         if getattr(self, "fallback_edit", None) is not None:
             self.fallback_edit.setStyleSheet(f"background-color: {bg}; color: {fg};")
 
+    def _on_font_changed(self):
+        """Show the terminal text size chosen for every terminal (see set_terminal_font_px)."""
+        px = terminal_font_px()
+        if self.web_view is not None:
+            if self._page_loaded:
+                family = system_mono_font()[0]
+                self.web_view.page().runJavaScript(
+                    f"window.setTerminalFont && window.setTerminalFont({json.dumps(family)}, {px:g});")
+        elif getattr(self, "fallback_edit", None) is not None:
+            font = self.fallback_edit.font()
+            font.setPixelSize(max(1, round(px)))
+            self.fallback_edit.setFont(font)
+
     def _on_page_loaded(self, ok: bool):
         self._page_loaded = bool(ok)
         if self._page_loaded:
             self._on_theme_changed()  # re-apply in case theme changed while index.html loaded
+            self._on_font_changed()  # ...or the text size
         pending, self._pending_output = self._pending_output, []
         self._pending_size = 0
         for text in pending:
@@ -756,6 +873,9 @@ class EmbeddedTerminalWidget(QWidget):
             lambda: self.web_view.page().runJavaScript("window.selectAllTerm && window.selectAllTerm();"))
         act_clear = menu.addAction(icons.icon("broom", muted), "Clear")
         act_clear.triggered.connect(self.clear_screen)
+        menu.addSeparator()
+        size_menu = menu.addMenu("Text size")
+        fill_font_menu(size_menu)
         menu.aboutToHide.connect(self._refocus_terminal)
         menu.exec(self.web_view.mapToGlobal(pos))
 

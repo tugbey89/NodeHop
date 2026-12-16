@@ -451,9 +451,11 @@ class MainWindow(QMainWindow):
             self.accent_actions[key] = act
 
         # Terminal colours are chosen on their own (also the "Colors" button in the terminal)
-        from nodehop.ui.embedded_terminal import fill_scheme_menu
+        from nodehop.ui.embedded_terminal import fill_font_menu, fill_scheme_menu
         term_colors_menu = view_menu.addMenu("Terminal colors")
         term_colors_menu.aboutToShow.connect(lambda m=term_colors_menu: fill_scheme_menu(m))
+        term_font_menu = view_menu.addMenu("Terminal text size")
+        term_font_menu.aboutToShow.connect(lambda m=term_font_menu: fill_font_menu(m))
 
         tools_menu = menubar.addMenu("&Tools")
         act_hpc = QAction("HPC && SLURM console…", self)

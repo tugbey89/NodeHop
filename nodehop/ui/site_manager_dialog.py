@@ -1243,6 +1243,10 @@ class SiteManagerDialog(QDialog):
                     s for s in self.cfg.sites
                     if (s.get("folder") or "").strip() != group_name
                 ]
+                from nodehop.config import AUTO_IMPORT_ID_PREFIX
+                self.cfg.dismiss_imported([
+                    s["id"] for s in self.cfg.sites
+                    if s not in remaining and str(s.get("id") or "").startswith(AUTO_IMPORT_ID_PREFIX)])
                 self.cfg.save_sites(remaining)
                 self._load_sites_list()
 
@@ -1377,6 +1381,7 @@ class SiteManagerDialog(QDialog):
             return
 
         added = updated = 0
+        self.cfg.undismiss_imported([fz["id"] for fz in fz_sites])  # imported on purpose now
         for fz in fz_sites:
             existing = next((x for x in self.cfg.sites
                              if x.get("host") == fz.get("host") and x.get("username") == fz.get("username")), None)

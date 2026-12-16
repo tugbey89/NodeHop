@@ -96,6 +96,8 @@ DEFAULT_SITES = [
 ]
 
 IMPORT_NOTE = "Imported from another SFTP client"
+AUTO_IMPORT_ID_PREFIX = "fz_"  # ids of sites merged in from another SFTP client's site list
+DISMISSED_IMPORTS_KEY = "dismissed_imported_sites"  # such sites the user deleted
 # Written by older builds into the names and notes of imported sites
 _OLD_IMPORT_SUFFIX = " (FileZilla)"
 _OLD_IMPORT_NOTE = "Imported via FileZilla sitemanager.xml"
@@ -164,7 +166,7 @@ def parse_filezilla_sites() -> List[Dict[str, Any]]:
                 password = ""  # FileZilla does not store it either
 
             # Stable id (built-in hash() is randomized per process)
-            site_id = "fz_" + hashlib.sha1(f"{name}|{host}|{port}|{user}".encode("utf-8")).hexdigest()[:10]
+            site_id = AUTO_IMPORT_ID_PREFIX + hashlib.sha1(f"{name}|{host}|{port}|{user}".encode("utf-8")).hexdigest()[:10]
             imported_sites.append({
                 "id": site_id,
                 "name": name,
@@ -495,19 +497,23 @@ class ConfigManager:
                 _backup_corrupt(SITES_FILE)
                 loaded = []
 
-        # Auto-merge FileZilla sites and update passwords
-        fz_sites = parse_filezilla_sites()
-        for fz_s in fz_sites:
-            found = False
-            for s in loaded:
-                if s.get("host") == fz_s.get("host") and s.get("username") == fz_s.get("username"):
-                    # Refresh the password of password sites only: a site the user switched
-                    # to key authentication must not be switched back on every start.
-                    if fz_s.get("password") and s.get("auth_type", "password") == "password":
-                        s["password"] = fz_s["password"]
-                    found = True
-                    break
-            if not found:
+        # Sites saved in another SFTP client are merged in at every start. Only what is still
+        # missing is filled in: a site the user deleted here does not come back (its id is
+        # remembered), a site whose address was edited here is not added a second time, and a
+        # password changed here is not replaced by the other client's (the explicit import in
+        # the site manager still refreshes passwords).
+        dismissed = set(self.settings.get(DISMISSED_IMPORTS_KEY) or [])
+        for fz_s in parse_filezilla_sites():
+            match = next((s for s in loaded if s.get("id") == fz_s.get("id")), None) or next(
+                (s for s in loaded
+                 if s.get("host") == fz_s.get("host") and s.get("username") == fz_s.get("username")), None)
+            if match is not None:
+                # Fill an empty password of a password site only: a site the user switched
+                # to key authentication must not be switched back on every start.
+                if (fz_s.get("password") and not match.get("password")
+                        and match.get("auth_type", "password") == "password"):
+                    match["password"] = fz_s["password"]
+            elif fz_s.get("id") not in dismissed:
                 loaded.append(fz_s)
 
         if not loaded:
@@ -798,7 +804,25 @@ class ConfigManager:
 
     def delete_site(self, site_id: str):
         self.sites = [s for s in self.sites if s.get("id") != site_id]
+        if isinstance(site_id, str) and site_id.startswith(AUTO_IMPORT_ID_PREFIX):
+            self.dismiss_imported([site_id])
         self.save_sites(self.sites)
+
+    def dismiss_imported(self, site_ids: List[str]):
+        """Deleted sites that were merged in from another SFTP client: not added again at start."""
+        dismissed = list(self.settings.get(DISMISSED_IMPORTS_KEY) or [])
+        new = [i for i in site_ids if i not in dismissed]
+        if new:
+            self.settings[DISMISSED_IMPORTS_KEY] = dismissed + new
+            self.save_settings()
+
+    def undismiss_imported(self, site_ids: List[str]):
+        """The user imported these sites on purpose: merge them in at start again."""
+        dismissed = list(self.settings.get(DISMISSED_IMPORTS_KEY) or [])
+        keep = [i for i in dismissed if i not in set(site_ids)]
+        if len(keep) != len(dismissed):
+            self.settings[DISMISSED_IMPORTS_KEY] = keep
+            self.save_settings()
 
     def add_recent(self, site_name: str, host: str):
         recent = self.settings.get("recent_sites", [])

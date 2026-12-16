@@ -237,7 +237,9 @@ def _ssh_client_host_key_args(client: paramiko.SSHClient, host: str, port: int) 
 def replace_remote_file(sftp: paramiko.SFTPClient, src: str, dst: str):
     """Moves ``src`` over ``dst`` on the server, replacing it atomically when possible.
 
-    SFTP v3 rename fails if the target exists; OpenSSH's posix-rename extension does not."""
+    SFTP v3 rename fails if the target exists; OpenSSH's posix-rename extension does not.
+    Without it the old ``dst`` is parked next to it first and only deleted once ``src`` took its
+    place: if that fails, ``dst`` is put back, so it is never lost (it used to be deleted first)."""
     try:
         sftp.posix_rename(src, dst)
         return
@@ -246,13 +248,26 @@ def replace_remote_file(sftp: paramiko.SFTPClient, src: str, dst: str):
     try:
         sftp.rename(src, dst)
         return
-    except IOError:
-        pass
+    except IOError as e:
+        rename_err = e
     try:
-        sftp.remove(dst)
+        sftp.lstat(dst)
+    except IOError:
+        raise rename_err  # nothing in the way: the rename itself does not work
+    backup = f"{dst}.nodehop-old-{os.urandom(4).hex()}"
+    sftp.rename(dst, backup)
+    try:
+        sftp.rename(src, dst)
+    except BaseException:
+        try:
+            sftp.rename(backup, dst)
+        except Exception:
+            pass
+        raise
+    try:
+        sftp.remove(backup)
     except IOError:
         pass
-    sftp.rename(src, dst)
 
 
 def load_private_key(key_path: str, password: Optional[str] = None) -> Optional[paramiko.PKey]:
@@ -1593,6 +1608,8 @@ class SftpConnection:
             res["since"] = since
         return results
 
+    PID_MARK = "NODEHOP_PID"
+
     def _exec_cancellable(self, cmd: str, timeout: int,
                           cancel: Optional[threading.Event]) -> Tuple[int, str, str, Optional[int]]:
         """Like exec_command, but ``cancel`` (or the timeout) stops the command on the server:
@@ -1612,8 +1629,9 @@ class SftpConnection:
         err_chunks: List[bytes] = []
         try:
             channel.settimeout(1.0)
-            # backticks, not $(...): also understood by csh-type login shells
-            channel.exec_command(f"echo $$ `date +%s`; exec {cmd}")
+            # backticks, not $(...): also understood by csh-type login shells. The marker keeps
+            # a number printed by a chatty shell rc file from being taken for the PID (and killed)
+            channel.exec_command(f"echo {self.PID_MARK} $$ `date +%s`; exec {cmd}")
             deadline = time.monotonic() + timeout
             while True:
                 got = False
@@ -1625,10 +1643,11 @@ class SftpConnection:
                         while pid is None and b"\n" in head:  # (lines before it: a chatty shell rc file)
                             first, head = head.split(b"\n", 1)
                             parts = first.decode("ascii", "replace").split()
-                            if parts and parts[0].isdigit() and len(parts) <= 2:
-                                pid = parts[0]
-                                if len(parts) == 2 and parts[1].isdigit():
-                                    server_time = int(parts[1])
+                            if (len(parts) in (2, 3) and parts[0] == self.PID_MARK
+                                    and parts[1].isdigit()):
+                                pid = parts[1]
+                                if len(parts) == 3 and parts[2].isdigit():
+                                    server_time = int(parts[2])
                         if pid is not None and head:
                             out_chunks.append(head)
                     else:

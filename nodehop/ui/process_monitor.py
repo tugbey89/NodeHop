@@ -307,6 +307,9 @@ def _first_announcement(key: Tuple[str, int, str]) -> bool:
         for k, t in list(_ANNOUNCED.items()):
             if now - t > 3600:
                 del _ANNOUNCED[k]
+        # Many scripts ending within the hour: still keep only the newest (oldest are first)
+        for k in list(_ANNOUNCED)[:max(0, len(_ANNOUNCED) - 2000)]:
+            del _ANNOUNCED[k]
     _ANNOUNCED[key] = now
     return True
 

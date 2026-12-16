@@ -56,6 +56,22 @@ class _DaemonPool:
                 t = threading.Thread(target=self._run_worker, name=f"nodehop-async-{self._workers}", daemon=True)
                 t.start()
 
+    def start_dedicated(self, job: Callable[[], None]):
+        """Runs ``job`` on a new thread (counted by wait_for_done, outside the pool's limit)."""
+        with self._lock:
+            self._pending += 1
+
+        def run():
+            try:
+                job()
+            finally:
+                with self._cond:
+                    self._pending -= 1
+                    if self._pending == 0:
+                        self._cond.notify_all()
+
+        threading.Thread(target=run, name="nodehop-async-long", daemon=True).start()
+
     def _run_worker(self):
         first = True
         while True:
@@ -134,8 +150,13 @@ def run_async(fn: Callable, *args,
               on_result: Optional[Callable[[Any], None]] = None,
               on_error: Optional[Callable[[str], None]] = None,
               owner: Optional[QObject] = None,
+              dedicated: bool = False,
               **kwargs) -> None:
-    """Runs ``fn(*args, **kwargs)`` on a daemon worker thread."""
+    """Runs ``fn(*args, **kwargs)`` on a daemon worker thread.
+
+    ``dedicated``: on a thread of its own instead of the shared pool. For jobs that may take
+    minutes or hours (compressing, copying or deleting on a server, folder sizes): enough of
+    them at once used to take every pool thread, so folder listings waited behind them."""
     sig = _JobSignals()
     app = QCoreApplication.instance()
     if app is not None and sig.thread() is not app.thread():
@@ -183,7 +204,10 @@ def run_async(fn: Callable, *args,
         except RuntimeError:
             _release()
 
-    _get_pool().start(_job)
+    if dedicated:
+        _get_pool().start_dedicated(_job)
+    else:
+        _get_pool().start(_job)
 
 
 def wait_for_all(timeout_ms: int = 2000):

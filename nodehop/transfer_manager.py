@@ -6,7 +6,7 @@ import uuid
 import errno
 import socket
 import threading
-from collections import Counter
+from collections import Counter, deque
 from contextlib import contextmanager
 from typing import Dict, List, Optional, Tuple
 
@@ -52,7 +52,7 @@ class TransferTask:
         self.type = task_type
         self.is_op = task_type in OP_TYPES
         self.src_path = src_path
-        self.dst_path = dst_path  # destination directory (or full path); an operation's folder
+        self.dst_path = dst_path  # destination folder (a transfer) or the folder an operation works in
         if label:
             self.filename = label
         elif task_type == "upload":
@@ -78,6 +78,8 @@ class TransferTask:
         # real size read later may move the file to another class, and the large lane must still
         # be freed when it ends (it used to stay blocked, stopping the whole queue).
         self.lane = ""
+        self.run = None  # token of the current run (set by the dispatcher)
+        self._seq = 0  # position in the queue
         self.transient_failure = False  # failed on a network problem (retried after a reconnect)
 
     @property
@@ -157,8 +159,13 @@ class TransferWorker(QObject):
         self.channel_cap = MAX_CONCURRENT_SMALL
         self._cap_warned = False
         self.tasks: Dict[str, TransferTask] = {}
-        self._pending: List[TransferTask] = []
-        self._pending_ids: set = set()  # ids in _pending (cancelled ones stay until the dispatcher drops them)
+        # Queued tasks, one queue per lane, each in queue order (``_seq`` numbers the order across
+        # lanes). The dispatcher only looks at the heads, so a queue of 100 000 files costs no
+        # more per round than a short one (scanning the whole list used to make queueing a big
+        # folder of mid-size files quadratic). Cancelled tasks stay until they reach the head.
+        self._lanes: Dict[str, deque] = {"small": deque(), "mid": deque(), "large": deque()}
+        self._pending_ids: set = set()  # ids in the lane queues
+        self._seq = 0
         self._counts: Counter = Counter()  # (status, is_op) -> number of tasks, kept by _status_changed
         self._active: Dict[str, TransferTask] = {}
         self.running_ops: set = set()  # ids of file operations still running (the list animates them)
@@ -166,6 +173,7 @@ class TransferWorker(QObject):
         self._sessions_held = 0  # active transfers currently holding a dedicated SFTP session
         self._lock = threading.RLock()
         self._wake = threading.Event()
+        self._mkdir_sessions = threading.local()  # .map: id(conn) -> a folder walk's own session
         self.is_running = True
         self.version = 0  # bumped on every status change (the UI skips refreshes while unchanged)
 
@@ -221,7 +229,7 @@ class TransferWorker(QObject):
             task.cancel_requested = True
             self.version += 1
             if task.status == QUEUED:
-                task.status = CANCELLED  # the dispatcher drops it from _pending (no O(n) removal here)
+                task.status = CANCELLED  # the dispatcher drops it from its lane queue (no O(n) removal here)
                 emit = True
             else:
                 emit = False
@@ -249,8 +257,7 @@ class TransferWorker(QObject):
             task.attempts = 0
             task.transient_failure = False
             if task.id not in self._pending_ids:  # a cancelled task may still be listed there
-                self._pending.append(task)
-                self._pending_ids.add(task.id)
+                self._push_pending(task)
             self.version += 1
         self.task_requeued.emit(task.id)
         self._wake.set()
@@ -328,11 +335,53 @@ class TransferWorker(QObject):
         with self._lock:
             self.tasks[task.id] = task
             self._track(task)
-            self._pending.append(task)
-            self._pending_ids.add(task.id)
+            self._push_pending(task)
             self.version += 1
         self.task_added.emit(task)
         self._wake.set()
+
+    def _push_pending(self, task: TransferTask):
+        """Queues ``task`` at the end of its lane (call with ``_lock`` held)."""
+        lane = "large" if task.is_large else ("small" if task.is_small else "mid")
+        self._seq += 1
+        task._seq = self._seq
+        self._lanes[lane].append(task)
+        self._pending_ids.add(task.id)
+
+    def _has_pending(self) -> bool:
+        return bool(self._pending_ids)
+
+    def _lane_head(self, lane: str) -> Optional[TransferTask]:
+        """First task of ``lane`` still waiting; drops cancelled ones on the way (``_lock`` held)."""
+        q = self._lanes[lane]
+        while q:
+            t = q[0]
+            if t.cancel_requested or t.status != QUEUED:
+                q.popleft()
+                self._pending_ids.discard(t.id)
+                continue
+            return t
+        return None
+
+    def _next_to_start(self) -> Tuple[Optional[TransferTask], str]:
+        """The task the dispatcher starts next and its lane, or (None, "") (``_lock`` held).
+
+        Same order as one queue: files queued after a large one wait for it, a full mid-size
+        lane lets small files further back go first, and a large file runs alone."""
+        small, mid, large = self._lane_head("small"), self._lane_head("mid"), self._lane_head("large")
+        barrier = large._seq if large is not None else float("inf")
+        best, lane = None, ""
+        if small is not None and small._seq < barrier:
+            best, lane = small, "small"
+        if (mid is not None and mid._seq < barrier and self._mid_active() < self.max_concurrent
+                and (best is None or mid._seq < best._seq)):
+            best, lane = mid, "mid"
+        if best is not None:
+            return best, lane
+        waiting_before = any(t is not None and t._seq < barrier for t in (small, mid))
+        if large is not None and not self._active and not waiting_before:
+            return large, "large"
+        return None, ""
 
     def _dispatcher_loop(self):
         while self.is_running:
@@ -341,31 +390,20 @@ class TransferWorker(QObject):
             if not self.is_running:
                 break
             with self._lock:
-                if not self._pending or not self.conn.is_connected:
+                if not self._has_pending() or not self.conn.is_connected:
                     continue
                 limit = min(MAX_CONCURRENT_SMALL, self.channel_cap)
-                i = 0
-                while i < len(self._pending) and not self._large_running and len(self._active) < limit:
-                    nxt = self._pending[i]
-                    if nxt.cancel_requested or nxt.status != QUEUED:
-                        self._pending.pop(i)
-                        self._pending_ids.discard(nxt.id)
-                        continue
+                while not self._large_running and len(self._active) < limit:
+                    nxt, lane = self._next_to_start()
+                    if nxt is None:
+                        break
                     if not all(c is not None and c.is_connected for c in self._task_conns(nxt)):
                         break  # the left computer is (re)connecting: keep the queue order
-                    if nxt.is_large:
-                        if not self._active:
-                            self._pending.pop(i)
-                            self._pending_ids.discard(nxt.id)
-                            self._large_running = True
-                            self._start_task(nxt, "large")
-                        break  # files queued after a large one wait for it
-                    if not nxt.is_small and self._mid_active() >= self.max_concurrent:
-                        i += 1  # mid-size lane full: small files further back may still go
-                        continue
-                    self._pending.pop(i)
+                    self._lanes[lane].popleft()
                     self._pending_ids.discard(nxt.id)
-                    self._start_task(nxt, "small" if nxt.is_small else "mid")
+                    if lane == "large":
+                        self._large_running = True
+                    self._start_task(nxt, lane)
 
     def _mid_active(self) -> int:
         return sum(1 for t in self._active.values() if t.lane == "mid")
@@ -373,17 +411,24 @@ class TransferWorker(QObject):
     def _start_task(self, task: TransferTask, lane: str = "mid"):
         task.lane = lane
         task.status = RUNNING
+        run = task.run = object()  # this run (a retry may start the next one before it ends)
         self._active[task.id] = task
         self.version += 1
-        threading.Thread(target=self._run_task, args=(task,), name=f"nodehop-xfer-{task.id}", daemon=True).start()
+        threading.Thread(target=self._run_task, args=(task, run), name=f"nodehop-xfer-{task.id}",
+                         daemon=True).start()
 
-    def _on_task_finished(self, task: TransferTask):
-        task.end_time = time.time()
+    def _on_task_finished(self, task: TransferTask, run=None):
         with self._lock:
+            if run is not None and task.run is not run:
+                # Retried right after it failed: the new run owns the task now (it used to be
+                # dropped from the active ones here, and a large one unblocked the queue)
+                self._wake.set()
+                return
+            task.end_time = time.time()
             self._active.pop(task.id, None)
             if task.lane == "large":
                 self._large_running = False
-            if not self._active and not self._pending:
+            if not self._active and not self._has_pending():
                 self.channel_cap = MAX_CONCURRENT_SMALL  # free channels may differ next time
             self.version += 1
         self._wake.set()
@@ -431,7 +476,7 @@ class TransferWorker(QObject):
             return self.conn, self.peer
         return (self.conn,)
 
-    def _run_task(self, task: TransferTask):
+    def _run_task(self, task: TransferTask, run=None):
         task.start_time = time.time()
         self.task_started.emit(task.id)
         try:
@@ -500,7 +545,7 @@ class TransferWorker(QObject):
             self.task_failed.emit(task.id, task.error_msg)
             self.log_event.emit("ERROR", f"Transfer failed ({task.filename}): {task.error_msg}")
         finally:
-            self._on_task_finished(task)
+            self._on_task_finished(task, run)
 
     def _make_callback(self, task: TransferTask):
         last = {"t": time.time(), "b": 0}
@@ -638,8 +683,11 @@ class TransferWorker(QObject):
     def _exec_download(self, task: TransferTask, sftp: paramiko.SFTPClient):
         remote_path = task.src_path
         local_path = task.dst_path
-        if os.path.isdir(local_path):
-            local_path = os.path.join(local_path, os.path.basename(remote_path.rstrip("/")))
+        if not os.path.isdir(local_path):
+            # Every caller passes the destination folder: when it is gone (deleted while the
+            # file waited in the queue), never write a file under the folder's name
+            raise IOError(errno.ENOENT, f"Local folder not found: {local_path}")
+        local_path = os.path.join(local_path, os.path.basename(remote_path.rstrip("/")))
 
         remote_mtime = None
         try:
@@ -819,6 +867,25 @@ class TransferWorker(QObject):
         return done if done <= task.total_size else 0
 
     def _expand_directory_safe(self, task_type: str, src: str, dst: str):
+        # Folders are created on a pooled session of their own (where the server gives one),
+        # so creating a big tree does not hold up browsing on the shared session
+        mkdir_conn = self.conn if task_type == "upload" else (
+            self._task_conns(TransferTask(task_type, src, dst))[1] if task_type in RELAY_TYPES else None)
+        mkdir_sftp = None
+        if mkdir_conn is not None and hasattr(mkdir_conn, "acquire_sftp"):
+            try:
+                mkdir_sftp = mkdir_conn.acquire_sftp()
+            except Exception:  # noqa: BLE001
+                mkdir_sftp = None
+        self._mkdir_sessions.map = {id(mkdir_conn): mkdir_sftp} if mkdir_sftp is not None else {}
+        try:
+            self._expand_directory_queue(task_type, src, dst)
+        finally:
+            self._mkdir_sessions.map = {}
+            if mkdir_sftp is not None:
+                mkdir_conn.release_sftp(mkdir_sftp, broken=not mkdir_conn.check_alive())
+
+    def _expand_directory_queue(self, task_type: str, src: str, dst: str):
         try:
             if task_type == "upload":
                 count = self._expand_directory(task_type, src, dst, visited=set(), depth=0)
@@ -944,19 +1011,27 @@ class TransferWorker(QObject):
 
     def _remote_mkdir(self, path: str, conn=None):
         conn = conn or self.conn
+        own = getattr(self._mkdir_sessions, "map", {}).get(id(conn))
+        if own is not None:  # the folder walk's own session: no lock needed
+            self._mkdir_with(own, path)
+            return
         with conn._lock:
             if not conn.sftp:
                 raise ConnectionError("Not connected to server.")
+            self._mkdir_with(conn.sftp, path)
+
+    @staticmethod
+    def _mkdir_with(sftp, path: str):
+        try:
+            sftp.mkdir(path)
+        except IOError as mkdir_err:
+            # Most likely "already exists" - verify it really is a directory
             try:
-                conn.sftp.mkdir(path)
-            except IOError as mkdir_err:
-                # Most likely "already exists" - verify it really is a directory
-                try:
-                    st = conn.sftp.stat(path)
-                except IOError:
-                    raise IOError(f"Could not create remote folder '{path}': {mkdir_err}") from mkdir_err
-                if not stat.S_ISDIR(st.st_mode):
-                    raise IOError(f"Remote path exists and is not a folder: {path}")
+                st = sftp.stat(path)
+            except IOError:
+                raise IOError(f"Could not create remote folder '{path}': {mkdir_err}") from mkdir_err
+            if not stat.S_ISDIR(st.st_mode):
+                raise IOError(f"Remote path exists and is not a folder: {path}")
 
 
 @contextmanager

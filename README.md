@@ -74,7 +74,7 @@
   - Downloads ask before replacing existing files or folders: **Overwrite**, **Skip existing** (when only some exist), or **Cancel**.
   - Server-side operations (compress, extract, delete, copy, move) are tracked right alongside transfers.
 * **Built-In Interactive Terminal:**
-  - Embedded terminal right inside the bottom panel supporting your remote server, a mounted left-side server, **and** a local shell on your computer — all switchable in one tab, with right-click menu and independent color schemes (**View → Terminal colors**).
+  - Embedded terminal right inside the bottom panel supporting your remote server, a mounted left-side server, **and** a local shell on your computer — all switchable in one tab, with right-click menu, independent color schemes (**View → Terminal colors**) and an adjustable text size (**View → Terminal text size**, or `Ctrl++` / `Ctrl+-` / `Ctrl+0` and `Ctrl`+mouse wheel inside the terminal).
 * **Live SLURM Job Monitor & Notifications:**
   - Real-time `squeue -u $USER` tracking, `scontrol` job inspection, right-click actions to jump directly to a job's working directory or open a terminal there, and persistent finished-job history.
   - Click a column title to sort the jobs (again for descending, a third time for `squeue`'s own order): Job ID and Nodes by number, Time as a duration. Running jobs stay above finished ones, and the sort holds across refreshes.
@@ -116,6 +116,7 @@
 | `Ctrl+G` | Remote: jump to open SSH terminal folder |
 | `Ctrl+L` | Local: jump to desktop file manager folder |
 | `Ctrl+T` | Open HPC & SLURM console |
+| `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Terminal: larger / smaller / default text size (also `Ctrl`+mouse wheel) |
 | `Ctrl+H` / `F5` | Toggle hidden files / Refresh both panes |
 | `F1` | Start or replay the Interactive Tutorial |
 

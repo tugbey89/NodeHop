@@ -1055,7 +1055,7 @@ class RemotePane(BrowserPane):
             if self.current_path == folder and self._request_id == req_at_start:
                 self.refresh()
 
-        run_async(fn, on_result=done, on_error=failed, owner=self)
+        run_async(fn, on_result=done, on_error=failed, owner=self, dedicated=True)
 
     def create_folder(self):
         if not self.conn.is_connected:

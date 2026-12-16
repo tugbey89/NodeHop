@@ -410,77 +410,126 @@ class SlurmJobMonitorWidget(QWidget):
         except Exception:
             pass
 
-    def _job_left_queue(self, job: Dict[str, str]):
-        """squeue no longer lists the job. That alone does not prove it ended: a slow or
+    SACCT_BATCH = 200  # job ids per sacct command (keeps the command line short)
+    ANNOUNCE_EACH = 5  # more jobs ending at once get one summary notification
+
+    def _job_left_queue(self, jobs: List[Dict[str, str]]):
+        """squeue no longer lists these jobs. That alone does not prove they ended: a slow or
         restarting controller can leave a running job out of one answer. So ask sacct first,
-        and only call the job finished once sacct says it is over. Without accounting
-        (sacct gives nothing) the job must be missing from two listings in a row."""
-        jid = job["id"]
-        # Keep it as "unconfirmed" (shown and saved as active) until sacct answers: if the
-        # answer never comes (connection lost, app closed) the next connection still knows
-        # the job was running and reports how it ended
-        self._unconfirmed.setdefault(jid, job)
-        if jid in self._checking:
+        and only call a job finished once sacct says it is over. Without accounting (sacct
+        gives nothing) the job must be missing from two listings in a row.
+
+        One sacct command answers for all of them: a job array ending at once used to start
+        one command (and one SSH channel) per job, more than the server allows at a time."""
+        ask = []
+        for job in jobs:
+            jid = job["id"]
+            # Kept as "unconfirmed" (shown and saved as active) until sacct answers: if the
+            # answer never comes (connection lost, app closed) the next connection still knows
+            # the job was running and reports how it ended
+            self._unconfirmed.setdefault(jid, job)
+            if jid not in self._checking:
+                self._checking.add(jid)
+                ask.append(job)
+        if not ask:
             return
-        self._checking.add(jid)
         origin = self._origin
         gen = self._conn_gen
-        cmd = f"sacct -j {shlex.quote(jid)} -X -n -P -o State,Elapsed 2>/dev/null"
+        ids = [j["id"] for j in ask]
 
         def work():
-            _code, out, _err = self.conn.exec_command(cmd, timeout=10)
-            return out
+            outs = []
+            for i in range(0, len(ids), self.SACCT_BATCH):
+                part = ",".join(ids[i:i + self.SACCT_BATCH])
+                cmd = f"sacct -j {shlex.quote(part)} -X -n -P -o JobID,State,Elapsed 2>/dev/null"
+                _code, out, _err = self.conn.exec_command(cmd, timeout=20)
+                outs.append(out or "")
+            return "\n".join(outs)
 
         def done(out):
             if gen != self._conn_gen or self._origin != origin or not self.conn.is_connected:
                 return  # disconnected or switched server meanwhile (do not touch newer connection's _checking)
-            self._checking.discard(jid)
-            if jid in self._prev_jobs:
-                self._unconfirmed.pop(jid, None)
-                return  # back in squeue meanwhile: it never ended
-            line = next((l for l in (out or "").splitlines() if l.strip()), "")
-            parts = line.split("|")
-            state = parts[0].strip().split()[0] if parts[0].strip() else ""  # "CANCELLED by 123"
-            elapsed = parts[1].strip() if len(parts) > 1 else ""
-            if state.upper() in UNFINISHED_STATES:
+            self._checking.difference_update(ids)
+            rows: Dict[str, List[str]] = {}
+            for line in (out or "").splitlines():
+                parts = [p.strip() for p in line.strip().split("|")]
+                if len(parts) >= 2 and parts[0]:
+                    rows.setdefault(parts[0], parts[1:])
+            ended = []
+            for job in ask:
+                jid = job["id"]
+                if jid in self._prev_jobs:
+                    self._unconfirmed.pop(jid, None)
+                    continue  # back in squeue meanwhile: it never ended
+                row = rows.get(jid) or next((v for k, v in rows.items() if k.startswith(jid + "_")), None)
+                state = row[0].split()[0] if row and row[0] else ""  # "CANCELLED by 123"
+                elapsed = row[1] if row and len(row) > 1 else ""
+                if state.upper() in UNFINISHED_STATES:
+                    self._gone_misses.pop(jid, None)
+                    self._unconfirmed[jid] = job  # still alive: look again on the next refresh
+                    continue
+                if not state:
+                    misses = self._gone_misses.get(jid, 0) + 1
+                    if misses < 2:
+                        self._gone_misses[jid] = misses
+                        self._unconfirmed[jid] = job
+                        continue
                 self._gone_misses.pop(jid, None)
-                self._unconfirmed[jid] = job  # still alive: look again on the next refresh
+                self._unconfirmed.pop(jid, None)
+                ended.append((job, state or "FINISHED", elapsed))
+            if ended:
+                self._finish_jobs(ended)
+            else:
                 self._render()
-                return
-            if not state:
-                misses = self._gone_misses.get(jid, 0) + 1
-                if misses < 2:
-                    self._gone_misses[jid] = misses
-                    self._unconfirmed[jid] = job
-                    self._render()
-                    return
-            self._gone_misses.pop(jid, None)
-            self._unconfirmed.pop(jid, None)
-            self._finish_job(job, state or "FINISHED", elapsed)
 
         def failed(_msg):
             # Transient SSH/timeout error: do not increment _gone_misses or falsely mark finished
             if gen == self._conn_gen and self._origin == origin:
-                self._checking.discard(jid)
+                self._checking.difference_update(ids)
 
         run_async(work, on_result=done, on_error=failed, owner=self)
 
     def _finish_job(self, job: Dict[str, str], state: str, elapsed: str = ""):
-        jid = job["id"]
-        done = dict(job)
-        done["state"] = state
-        if elapsed:
-            done["time"] = elapsed
-        done["finished_at"] = time.time()
-        self._finished.pop(jid, None)
-        self._finished[jid] = done
-        self._save_finished(added=[done])
+        self._finish_jobs([(job, state, elapsed)])
+
+    def _finish_jobs(self, ended):
+        """Moves ``ended`` [(job, state, elapsed)] to the finished list: one save, one redraw."""
+        added = []
+        for job, state, elapsed in ended:
+            done = dict(job)
+            done["state"] = state
+            if elapsed:
+                done["time"] = elapsed
+            done["finished_at"] = time.time()
+            self._finished.pop(done["id"], None)
+            self._finished[done["id"]] = done
+            added.append(done)
+        self._save_finished(added=added)
         self._render()
-        if jid in self._notified:
+        new = [d for d in added if d["id"] not in self._notified]
+        if not new:
             return
-        self._remember_notified(jid)
+        for d in new:
+            self._remember_notified(d["id"])
         self._save_active(self._tracked_jobs())
-        self._announce_finished(done)
+        if len(new) <= self.ANNOUNCE_EACH:
+            for d in new:
+                self._announce_finished(d)
+            return
+        counts: Dict[str, int] = {}
+        for d in new:
+            counts[d["state"]] = counts.get(d["state"], 0) + 1
+        summary = ", ".join(f"{c} {st.lower()}" for st, c in sorted(counts.items(), key=lambda x: -x[1]))
+        lines = [f"{d['id']}  {d.get('name') or ''}  —  {d['state']}" for d in new[-8:][::-1]]
+        if len(new) > 8:
+            lines.append(f"…and {len(new) - 8} more")
+        title = f"{len(new)} SLURM jobs finished"
+        msg = f"{summary}\n\n" + "\n".join(lines)
+        levels = {_state_level(d["state"]) for d in new}
+        level = "error" if "error" in levels else ("success" if levels == {"success"} else "info")
+        self.job_finished_notification.emit(title, msg, level)
+        self.notification_requested.emit(title, msg)
+        self._send_system_notification(title, msg)
 
     def _announce_started(self, job: Dict[str, str]):
         """A job we saw waiting in the queue has started running."""
@@ -763,8 +812,6 @@ class SlurmJobMonitorWidget(QWidget):
         gone = {jid: info for jid, info in self._prev_jobs.items() if jid not in current_jobs}
         for jid, info in self._unconfirmed.items():
             gone.setdefault(jid, info)
-        for prev_info in gone.values():
-            self._job_left_queue(prev_info)  # finished only once sacct confirms it
         for jid, prev_info in self._prev_jobs.items():
             if jid in current_jobs:
                 curr_state = current_jobs[jid]["state"]
@@ -774,6 +821,10 @@ class SlurmJobMonitorWidget(QWidget):
 
         first, self._first_refresh = self._first_refresh, False
         self._prev_jobs = current_jobs
+        if gone:
+            # finished only once sacct confirms it (asked after _prev_jobs is the new listing:
+            # an answer that comes at once must not find the job "back in squeue")
+            self._job_left_queue(list(gone.values()))
         self._active = data_lines
         requeued = [jid for jid in current_jobs if jid in self._finished]
         for jid in requeued:  # a requeued job is active again

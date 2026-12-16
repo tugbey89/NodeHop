@@ -1415,7 +1415,7 @@ class BrowserPane(QFrame):
                 self.status_message_requested.emit(f"Calculated the size of {what} (took {took:.1f} s)")
 
         run_async(self.compute_dir_sizes, paths, cancel, on_result=finish,
-                  on_error=lambda msg: finish({}, msg), owner=self)
+                  on_error=lambda msg: finish({}, msg), owner=self, dedicated=True)
 
     def stop_dir_sizes(self):
         for ev in self._dir_size_cancels:

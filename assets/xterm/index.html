@@ -198,7 +198,52 @@
 
         // Copy / paste shortcuts: Ctrl+Shift+C/V everywhere, plus Cmd+C/V on macOS
         const isMac = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+        // Text size: Ctrl++ / Ctrl+= larger, Ctrl+- smaller, Ctrl+0 default (Cmd on macOS), as in
+        // desktop terminals. NodeHop keeps one size for every terminal and sends it back.
+        function fontStep(e) {
+            const mod = isMac ? (e.metaKey && !e.ctrlKey) : (e.ctrlKey && !e.metaKey);
+            if (!mod || e.altKey) {
+                return null;
+            }
+            if (e.key === "+" || e.key === "=" || e.code === "Equal" || e.code === "NumpadAdd") {
+                return 1;
+            }
+            // (Ctrl+Shift+- is Ctrl+_ for the shell: readline's undo)
+            if (!e.shiftKey && (e.key === "-" || e.code === "Minus" || e.code === "NumpadSubtract")) {
+                return -1;
+            }
+            if (!e.shiftKey && (e.key === "0" || e.code === "Digit0" || e.code === "Numpad0")) {
+                return 0;
+            }
+            return null;
+        }
+
+        function changeFontSize(step) {
+            if (window.pyBridge && window.pyBridge.change_font_size) {
+                window.pyBridge.change_font_size(step);
+            }
+        }
+
+        // Ctrl+wheel: the text size, not a zoom of the whole page (that would break the fit)
+        window.addEventListener('wheel', function(e) {
+            if (!(isMac ? e.metaKey : e.ctrlKey)) {
+                return;
+            }
+            e.preventDefault();
+            if (e.deltaY !== 0) {
+                changeFontSize(e.deltaY < 0 ? 1 : -1);
+            }
+        }, { passive: false });
+
         term.attachCustomKeyEventHandler(function(e) {
+            const step = fontStep(e);
+            if (step !== null) {
+                if (e.type === "keydown") {
+                    e.preventDefault();
+                    changeFontSize(step);
+                }
+                return false;
+            }
             if ((e.ctrlKey && e.shiftKey && e.code === "KeyC") ||
                 (isMac && e.metaKey && !e.ctrlKey && !e.altKey && e.code === "KeyC" && term.hasSelection())) {
                 if (e.type === "keydown") {

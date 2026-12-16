@@ -336,7 +336,7 @@ class TestNodeHopComprehensive(unittest.TestCase):
             "12346|vasp_opt|compute|your_username|PENDING|00:00:00|2|Priority\n"
         )
         # Left out of squeue but sacct says it is still running: no notification, still active
-        sacct["out"] = "RUNNING|02:16:00\n"
+        sacct["out"] = "12345|RUNNING|02:16:00\n"
         monitor._parse_and_display_jobs(raw_squeue_finished)
         self.assertTrue(wait_until(lambda: "12345" in monitor._unconfirmed and not monitor._checking))
         self.assertEqual(notifs, [])
@@ -361,7 +361,7 @@ class TestNodeHopComprehensive(unittest.TestCase):
         monitor._parse_and_display_jobs(raw_squeue)
 
         # sacct confirms the end: finished right away, with its real state
-        sacct["out"] = "COMPLETED|02:20:00\n"
+        sacct["out"] = "12345|COMPLETED|02:20:00\n"
         notifs.clear()
         monitor._parse_and_display_jobs(raw_squeue_finished)
         self.assertTrue(wait_until(lambda: "12345" in monitor._finished))
@@ -1234,6 +1234,9 @@ class TestBugFixRegressions(unittest.TestCase):
 
         def exec_command(cmd, timeout=30):
             kind = "squeue" if cmd.startswith("squeue") else "sacct" if cmd.startswith("sacct") else "away"
+            if kind == "sacct":  # one "<id>|<state>|<elapsed>" line per job asked about
+                ids = cmd.split()[2].strip("'").split(",")
+                return 0, "".join(f"{i}|{answers['sacct']}" for i in ids), ""
             return 0, answers[kind], ""
 
         for name, value in (("ACTIVE_JOBS_FILE", cfg / "a.json"), ("FINISHED_JOBS_FILE", cfg / "f.json"),
@@ -1820,7 +1823,7 @@ class TestBugFixRegressions(unittest.TestCase):
 
         # 1) zip must place '--' AFTER archive name
         captured_cmds = []
-        def fake_run_async(fn, on_result=None, on_error=None, owner=None):
+        def fake_run_async(fn, on_result=None, on_error=None, owner=None, **_kw):
             res = fn()
             if on_result:
                 on_result(res)
