@@ -116,8 +116,12 @@ def main():
     app.setWindowIcon(app_icon)
 
     if "--self-test" in sys.argv:
-        from nodehop.self_test import run
-        code = run()
+        try:
+            from nodehop.self_test import run
+            code = run()
+        except BaseException:  # noqa: B036 - report and fail; the error dialog would wait forever
+            traceback.print_exc()
+            code = 1
         if sys.stdout:  # None in a Windows package (no console)
             sys.stdout.flush()
         os._exit(code)

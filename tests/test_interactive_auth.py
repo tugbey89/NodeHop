@@ -87,13 +87,22 @@ def _serve(mode) -> int:
     ls.bind(("127.0.0.1", 0))
     ls.listen(5)
 
+    def handle(conn):
+        t = paramiko.Transport(conn)
+        t.add_server_key(_HOST_KEY)
+        t.set_subsystem_handler("sftp", paramiko.SFTPServer, paramiko.SFTPServerInterface)
+        try:
+            t.start_server(server=_TwoFactorServer(mode))
+        except (paramiko.SSHException, EOFError, OSError):
+            # the client left during the key exchange: tests that reject a host key do that
+            # on purpose. On a slow machine this raised in the accept loop and ended it, so
+            # every later connection waited for a banner that never came.
+            t.close()
+
     def loop():
         while True:
             conn, _ = ls.accept()
-            t = paramiko.Transport(conn)
-            t.add_server_key(_HOST_KEY)
-            t.set_subsystem_handler("sftp", paramiko.SFTPServer, paramiko.SFTPServerInterface)
-            t.start_server(server=_TwoFactorServer(mode))
+            threading.Thread(target=handle, args=(conn,), daemon=True).start()
 
     threading.Thread(target=loop, daemon=True).start()
     return ls.getsockname()[1]

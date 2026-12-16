@@ -39,7 +39,15 @@ jobs:
       - name: System libraries
         if: runner.os == 'Linux'
         run: bash packaging/linux/install_build_libs.sh
-      - run: pip install -r requirements.txt pyinstaller==6.22.3
+      - name: Python packages
+        run: |
+          if [ "$RUNNER_OS" = macOS ] && [ "$(uname -m)" = x86_64 ]; then
+            # cryptography has no Intel macOS wheels (since 49), pip builds it. Linked to
+            # Homebrew's libssl.3.dylib it would load the older one Python bundles under the
+            # same name in the app and fail; static OpenSSL leaves nothing to mix up.
+            export OPENSSL_STATIC=1 OPENSSL_DIR="$(brew --prefix openssl@3)"
+          fi
+          pip install -r requirements.txt pyinstaller==6.22.3
       - name: Icon converter
         if: runner.os == 'macOS'
         run: pip install pillow
@@ -55,12 +63,15 @@ jobs:
         if: runner.os == 'macOS'
         run: ditto -c -k --keepParent dist/NodeHop.app "dist/NodeHop-$NODEHOP_VERSION-${{ matrix.name }}.zip"
       - name: Self-test (Linux)
+        timeout-minutes: 5
         if: runner.os == 'Linux'
         run: xvfb-run -a dist/NodeHop-*-linux-x86_64.AppImage --appimage-extract-and-run --self-test
       - name: Self-test (Windows)
+        timeout-minutes: 5
         if: runner.os == 'Windows'
         run: timeout 180 ./dist/NodeHop/NodeHop.exe --self-test
       - name: Self-test (macOS)
+        timeout-minutes: 5
         if: runner.os == 'macOS'
         run: ./dist/NodeHop.app/Contents/MacOS/NodeHop --self-test
       - uses: actions/upload-artifact@v7

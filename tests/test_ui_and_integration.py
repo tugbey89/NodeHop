@@ -211,7 +211,8 @@ class TestUIAndIntegration(unittest.TestCase):
             for mode in ("dark", "light"):
                 t = time.perf_counter()
                 window.set_theme(mode, save=False)
-                self.assertLess(time.perf_counter() - t, 5.0)
+                # the bug took minutes; slow CI machines (Intel macOS) need ~6 s for a good run
+                self.assertLess(time.perf_counter() - t, 20.0)
                 # rows are recolored in place, and auto-sized columns are back on
                 fg = table.model().index(0, 1).data(Qt.ItemDataRole.ForegroundRole)
                 self.assertEqual(fg, QColor(theme.current()["text_muted"]))
