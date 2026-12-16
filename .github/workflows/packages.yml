@@ -84,19 +84,18 @@ jobs:
           retention-days: 14
 
   attach:
-    if: github.event_name == 'release'
+    # Also when some builds did not finish: what was built is attached at once
+    if: always() && github.event_name == 'release'
     needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: packaging/attach_release.sh
+          sparse-checkout-cone-mode: false
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.event.release.tag_name }}
-        run: |
-          gh run download "${{ github.run_id }}" --dir files
-          cd files
-          find . -type f -exec mv {} . \;
-          sha256sum NodeHop-*.* > SHA256SUMS.txt
-          gh release upload "$TAG" NodeHop-*.AppImage NodeHop-*.zip SHA256SUMS.txt --clobber
+        run: bash packaging/attach_release.sh "${{ github.run_id }}" "${{ github.event.release.tag_name }}" "${{ needs.build.result }}"

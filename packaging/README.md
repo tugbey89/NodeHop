@@ -12,6 +12,9 @@ dist/NodeHop/NodeHop --self-test
 (exit code 0 = fine).
 
 On GitHub, the **Packages** workflow builds and self-tests a Linux AppImage, a Windows zip and
-two macOS zips (Apple silicon and Intel). When a release is published, the files and their
-checksums are attached to it. The packages are not signed, so Windows and macOS warn at the first start. A package does
-not update itself: download the newer one from the releases page.
+two macOS zips (Apple silicon and Intel). When a release is published, the packages that built
+are attached to it with their checksums. If one does not build (for example, no free runner for
+that system), the others are attached anyway and the run fails: **Re-run failed jobs** builds the
+missing one and attaches it, with the checksums of all of them. The packages are not signed, so
+Windows and macOS warn at the first start. A package does not update itself: download the newer
+one from the releases page.
