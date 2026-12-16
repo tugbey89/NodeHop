@@ -277,6 +277,22 @@ class FileTableModel(QAbstractTableModel):
             self.dataChanged.emit(self.index(0, 0), self.index(len(self.rows) - 1, len(self.columns) - 1))
 
 
+COLUMN_WIDTHS_SETTING = "column_widths"  # {"Name|Size|...": {"Size": 90, ...}} dragged widths
+_save_timer: Optional[QTimer] = None
+
+
+def _schedule_settings_save():
+    """Several drags in a row (or the moves of one drag) give one write of the settings."""
+    global _save_timer
+    if _save_timer is None:
+        from nodehop.config import ConfigManager
+        _save_timer = QTimer()
+        _save_timer.setSingleShot(True)
+        _save_timer.setInterval(600)
+        _save_timer.timeout.connect(lambda: ConfigManager.shared().save_settings())
+    _save_timer.start()
+
+
 class FileTable(QTableView):
     """File list with folders-first sorting, '..' pinned on top and drag & drop."""
     activated_entry = pyqtSignal(dict)  # double-click / Enter
@@ -312,18 +328,26 @@ class FileTable(QTableView):
         self.setHorizontalHeader(self._pin_header)
         hdr = self.horizontalHeader()
         hdr.setSectionsClickable(True)
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self._auto_cols = list(range(1, len(columns)))
+        # Every column can be dragged. Widths are set by fit_columns(): a column fits its
+        # contents until the user drags it, and Name takes the room that is left.
+        hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        hdr.setStretchLastSection(False)
         self._auto_hold = 0
+        self._laying_out = False
+        self._widths_key = "|".join(columns)  # local and remote tables have their own widths
+        self._user_widths: Dict[int, int] = self._load_user_widths()
+        hdr.sectionResized.connect(self._on_section_resized)
+        hdr.sectionHandleDoubleClicked.connect(self.reset_column_width)
+        hdr.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        hdr.customContextMenuRequested.connect(self._show_header_menu)
         # When the pane is narrow the file name comes first: other columns are hidden in
         # this order (middle ones such as Permissions / Type, then Modified, then Size)
         last = len(columns) - 1
         self._drop_order = [c for c in range(2, last)] + ([last] if last > 1 else []) + ([1] if last >= 1 else [])
         self._col_want: Optional[Dict[int, int]] = None  # measured column widths, None = measure again
-        for c in self._auto_cols:
-            hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
-        # Auto-sized columns measure a sample of rows (plus the visible ones), not all of them
+        # Columns are measured on a sample of rows (plus the visible ones), not all of them
         hdr.setResizeContentsPrecision(200)
+        self.verticalHeader().setResizeContentsPrecision(200)
         hdr.setSortIndicatorShown(True)
         hdr.setSortIndicator(0, Qt.SortOrder.AscendingOrder)
         hdr.setHighlightSections(False)
@@ -401,26 +425,86 @@ class FileTable(QTableView):
             self.updateGeometries()
 
     # ----------------------------------------------------------- column sizing
-    # ResizeToContents columns re-measure rows on each geometry update. While rows are
-    # replaced, or while a new application stylesheet re-polishes every widget (theme /
-    # accent change), that can happen many times: hold the columns at their current width
-    # meanwhile and measure once at the end.
+    # Measuring columns reads many rows. While rows are replaced, or while a new application
+    # stylesheet re-polishes every widget (theme / accent change), the layout could be asked
+    # for many times: hold the columns at their current width meanwhile and measure once at
+    # the end.
     def hold_auto_resize(self):
         self._auto_hold += 1
-        if self._auto_hold == 1:
-            hdr = self.horizontalHeader()
-            for c in self._auto_cols:
-                hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
 
     def release_auto_resize(self):
         if self._auto_hold == 0:
             return
         self._auto_hold -= 1
         if self._auto_hold == 0:
-            hdr = self.horizontalHeader()
-            for c in self._auto_cols:
-                hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
             self.fit_columns()
+
+    MIN_COLUMN_WIDTH = 36
+
+    def _min_width(self) -> int:
+        return max(self.MIN_COLUMN_WIDTH, self.horizontalHeader().minimumSectionSize())
+
+    def _on_section_resized(self, col: int, old: int, new: int):
+        """The user dragged the right edge of ``col``. The next shown column gives or takes the
+        difference, like a splitter: the edge stays under the mouse and the others keep their
+        place. Both keep their widths from now on (also after a restart)."""
+        if self._laying_out or new == old or self.isColumnHidden(col):
+            return
+        self._user_widths[col] = new
+        nxt = next((c for c in range(col + 1, self.columnCount()) if not self.isColumnHidden(c)), None)
+        if nxt is not None:
+            hdr = self.horizontalHeader()
+            width = max(self._min_width(), hdr.sectionSize(nxt) - (new - old))
+            self._laying_out = True
+            try:
+                hdr.resizeSection(nxt, width)
+            finally:
+                self._laying_out = False
+            self._user_widths[nxt] = width
+        self._save_user_widths()
+
+    def reset_column_width(self, col: int):
+        """Double-click on a column edge: the column fits its contents again."""
+        if self._user_widths.pop(col, None) is not None:
+            self._save_user_widths()
+        self.fit_columns()
+
+    def reset_column_widths(self):
+        self._user_widths.clear()
+        self._save_user_widths()
+        self.fit_columns()
+
+    def _show_header_menu(self, pos):
+        from PyQt6.QtWidgets import QMenu
+        menu = QMenu(self)
+        act = menu.addAction("Fit columns to contents", self.reset_column_widths)
+        act.setEnabled(bool(self._user_widths))
+        act.setToolTip("Undo the widths you dragged (double-click a column edge for one column)")
+        menu.exec(self.horizontalHeader().mapToGlobal(pos))
+
+    def _load_user_widths(self) -> Dict[int, int]:
+        from nodehop.config import ConfigManager
+        saved = ConfigManager.shared().settings.get(COLUMN_WIDTHS_SETTING, {}).get(self._widths_key, {})
+        names = self._model.columns
+        out = {}
+        for name, width in saved.items() if isinstance(saved, dict) else ():
+            if name in names and isinstance(width, int) and width > 0:
+                out[names.index(name)] = max(self._min_width(), width)
+        return out
+
+    def _save_user_widths(self):
+        from nodehop.config import ConfigManager
+        cfg = ConfigManager.shared()
+        widths = dict(cfg.settings.get(COLUMN_WIDTHS_SETTING) or {})
+        names = self._model.columns
+        mine = {names[c]: w for c, w in sorted(self._user_widths.items())}
+        if mine:
+            widths[self._widths_key] = mine
+        else:
+            widths.pop(self._widths_key, None)
+        if widths != cfg.settings.get(COLUMN_WIDTHS_SETTING):
+            cfg.settings[COLUMN_WIDTHS_SETTING] = widths
+            _schedule_settings_save()
 
     def _column_wants(self) -> Dict[int, int]:
         """Width each column needs for its contents (a sample of rows, like ResizeToContents).
@@ -432,26 +516,45 @@ class FileTable(QTableView):
         return self._col_want
 
     def fit_columns(self):
-        """Hide the less important columns when the name would otherwise be cut short."""
-        if self._auto_hold or not self._drop_order or not self.isVisible():
+        """Size the columns: a dragged column keeps its width, the others fit their contents and
+        Name takes the room left (or, when the user sized Name, the last column does). When the
+        name would be cut short, the less important columns are hidden."""
+        if self._auto_hold or not self.isVisible():
             return
         avail = self.viewport().width()
         if avail <= 0:
             return
         want = self._column_wants()
+        width = {c: self._user_widths.get(c, want.get(c, 0)) for c in range(self.columnCount())}
         fm = self.fontMetrics()
         # The name column asks for its full width, but no more than about 30 characters
         name_cap = fm.averageCharWidth() * 30 + self.iconSize().width() + 16
-        name_need = min(want.get(0, 0), name_cap)
+        name_need = self._user_widths.get(0) or min(want.get(0, 0), name_cap)
         shown = [c for c in range(1, self.columnCount())]
         for c in self._drop_order:
-            if name_need + sum(want.get(s, 0) for s in shown) <= avail:
+            if name_need + sum(width[s] for s in shown) <= avail:
                 break
             shown.remove(c)
-        for c in range(1, self.columnCount()):
-            hide = c not in shown
-            if self.isColumnHidden(c) != hide:
-                self.setColumnHidden(c, hide)
+        hdr = self.horizontalHeader()
+        self._laying_out = True
+        try:
+            for c in range(1, self.columnCount()):
+                hide = c not in shown
+                if self.isColumnHidden(c) != hide:
+                    self.setColumnHidden(c, hide)
+            others = sum(width[c] for c in shown)
+            if 0 in self._user_widths:
+                name_w = self._user_widths[0]
+                if shown and name_w + others < avail:  # the last column takes the room left
+                    width[shown[-1]] += avail - name_w - others
+            else:
+                name_w = max(avail - others, min(name_need, avail), self._min_width())
+            width[0] = name_w
+            for c in [0] + shown:
+                if hdr.sectionSize(c) != width[c]:
+                    hdr.resizeSection(c, width[c])
+        finally:
+            self._laying_out = False
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
