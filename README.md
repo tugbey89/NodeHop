@@ -133,6 +133,7 @@
 | Linux (x86-64) | `NodeHop-…-linux-x86_64.AppImage` | `chmod +x` the file, then run it |
 | Windows (x86-64) | `NodeHop-…-windows-x86_64.zip` | unzip, run `NodeHop.exe` |
 | macOS (Apple silicon) | `NodeHop-…-macos-arm64.zip` | unzip, open `NodeHop.app` |
+| macOS (Intel) | `NodeHop-…-macos-x86_64.zip` | unzip, open `NodeHop.app` |
 
 The packages are not signed, so Windows and macOS warn at the first start (Windows: **More info → Run anyway**; macOS: try to open the app once, then **System Settings → Privacy & Security → Open Anyway**). A package does not update itself; download the newer one from the releases page. `SHA256SUMS.txt` holds the checksums.
 

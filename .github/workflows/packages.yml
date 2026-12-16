@@ -21,6 +21,7 @@ jobs:
           - {os: ubuntu-22.04, name: linux-x86_64}
           - {os: windows-latest, name: windows-x86_64}
           - {os: macos-latest, name: macos-arm64}
+          - {os: macos-15-intel, name: macos-x86_64}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     defaults:
@@ -52,7 +53,7 @@ jobs:
         run: Compress-Archive -Path dist/NodeHop -DestinationPath "dist/NodeHop-$env:NODEHOP_VERSION-windows-x86_64.zip"
       - name: Pack (macOS)
         if: runner.os == 'macOS'
-        run: ditto -c -k --keepParent dist/NodeHop.app "dist/NodeHop-$NODEHOP_VERSION-macos-arm64.zip"
+        run: ditto -c -k --keepParent dist/NodeHop.app "dist/NodeHop-$NODEHOP_VERSION-${{ matrix.name }}.zip"
       - name: Self-test (Linux)
         if: runner.os == 'Linux'
         run: xvfb-run -a dist/NodeHop-*-linux-x86_64.AppImage --appimage-extract-and-run --self-test

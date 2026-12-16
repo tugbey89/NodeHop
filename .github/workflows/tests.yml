@@ -17,7 +17,8 @@ jobs:
           - {os: ubuntu-22.04, python: "3.10"}
           - {os: ubuntu-24.04, python: "3.12"}
           - {os: windows-latest, python: "3.12"}
-          - {os: macos-latest, python: "3.12"}
+          - {os: macos-latest, python: "3.12"}       # Apple silicon
+          - {os: macos-15-intel, python: "3.12"}     # Intel
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     defaults:
@@ -45,3 +46,15 @@ jobs:
             echo "::endgroup::"
           done
           exit $failed
+      # The real terminal page (QtWebEngine + xterm.js) needs a screen: Xvfb on Linux, the
+      # runner's desktop on Windows and macOS. NODEHOP_TERMINAL_PAGE=1: no screen is a failure.
+      - name: Terminal page
+        if: success() || failure()
+        env:
+          NODEHOP_TERMINAL_PAGE: "1"
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a env QT_QPA_PLATFORM=xcb python tests/run.py tests/test_terminal_page.py
+          else
+            env -u QT_QPA_PLATFORM python tests/run.py tests/test_terminal_page.py
+          fi
