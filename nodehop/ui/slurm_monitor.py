@@ -21,7 +21,7 @@ from PyQt6.QtGui import QColor, QKeySequence, QShortcut
 
 from nodehop.config import CONFIG_DIR, ConfigManager, _atomic_write_json
 from nodehop.ui import icons, theme
-from nodehop.ui.async_utils import run_async
+from nodehop.ui.async_utils import call_later, run_async
 from nodehop.ui.shrinking_bar import ShrinkingBar
 
 # Jobs that left squeue stay listed until the user removes them (kept per server, across restarts)
@@ -206,6 +206,7 @@ class SlurmJobMonitorWidget(QWidget):
         self._gone_misses: Dict[str, int] = {}  # job id -> listings missed with no sacct answer
         self._checking: set = set()  # job ids with a sacct lookup running
         self._is_refreshing = False
+        self._refresh_no = 0  # tells a slow refresh's notice from a later refresh
         self._conn_gen = 0
         self._last_active_sig = None
         self._last_active_saved_at = 0.0
@@ -732,11 +733,16 @@ class SlurmJobMonitorWidget(QWidget):
         if self.conn.is_connected:
             self.refresh_jobs()
 
+    SQUEUE_TIMEOUT = 60  # seconds: a busy cluster may need far longer than usual to answer
+    SLOW_NOTICE_MS = 5000  # after this long without an answer, say that we are still waiting
+
     def refresh_jobs(self):
         if not self.conn.is_connected or self._is_refreshing:
             return
 
         self._is_refreshing = True
+        self._refresh_no += 1
+        refresh_no = self._refresh_no
         self.btn_refresh.setEnabled(False)
         gen = self._conn_gen
         origin = self._origin
@@ -744,7 +750,7 @@ class SlurmJobMonitorWidget(QWidget):
         cmd = "squeue -u $USER -o '%i|%j|%P|%u|%T|%M|%D|%R|%Z' 2>&1"
 
         def work():
-            code, out, err = self.conn.exec_command(cmd, timeout=10)
+            code, out, err = self.conn.exec_command(cmd, timeout=self.SQUEUE_TIMEOUT)
             return code, out.strip(), err.strip()
 
         def done(res):
@@ -760,8 +766,17 @@ class SlurmJobMonitorWidget(QWidget):
                 return
             self._is_refreshing = False
             self.btn_refresh.setEnabled(True)
-            self.header.set_status(f"SLURM Jobs: Error querying cluster ({msg})")
+            if "timed out" in msg.lower():
+                self.header.set_status(
+                    f"SLURM Jobs: no answer from the cluster within {self.SQUEUE_TIMEOUT} s (will retry)")
+            else:
+                self.header.set_status(f"SLURM Jobs: Error querying cluster ({msg})")
 
+        def still_waiting():
+            if self._is_refreshing and refresh_no == self._refresh_no and gen == self._conn_gen:
+                self.header.set_status("SLURM Jobs: the cluster is slow, still waiting for its answer…")
+
+        call_later(self, self.SLOW_NOTICE_MS, still_waiting)
         run_async(work, on_result=done, on_error=failed, owner=self)
 
     def _parse_and_display_jobs(self, raw_output: str, exit_code: int = 0):

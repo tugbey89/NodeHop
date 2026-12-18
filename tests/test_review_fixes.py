@@ -407,6 +407,61 @@ class TestSlurmBatchedSacct(unittest.TestCase):
         self.assertEqual(notes, ["30 SLURM jobs finished"])  # one summary, not 30 pop-ups
 
 
+class TestSlurmSlowCluster(unittest.TestCase):
+    def _monitor(self, exec_command):
+        cfg = Path(tempfile.mkdtemp(prefix="slurm_cfg_"))
+        self.addCleanup(shutil.rmtree, cfg, ignore_errors=True)
+        for name, file in (("ACTIVE_JOBS_FILE", "a.json"), ("FINISHED_JOBS_FILE", "f.json")):
+            p = patch.object(sm, name, cfg / file)
+            p.start()
+            self.addCleanup(p.stop)
+        conn = MagicMock()
+        conn.is_connected = True
+        conn.current_site_info = {"host": "h", "port": 22, "username": "u"}
+        conn.exec_command.side_effect = exec_command
+        mon = sm.SlurmJobMonitorWidget(conn)
+        mon.SLOW_NOTICE_MS = 30
+        self.addCleanup(mon.close)
+        self.addCleanup(mon._timer.stop)
+        return mon
+
+    def test_slow_answer_is_announced_and_then_shown(self):
+        answer = threading.Event()
+        self.addCleanup(answer.set)
+        timeouts = []
+
+        def exec_command(cmd, timeout=30):
+            if cmd.startswith("squeue"):
+                timeouts.append(timeout)
+                answer.wait(10)
+                return 0, "7|slow|gpu|u|RUNNING|1:00|1|n01|/w\n", ""
+            return 0, "", ""
+
+        mon = self._monitor(exec_command)
+        mon.set_connected_state(True)
+        self.assertTrue(wait_until(lambda: "still waiting" in mon.lbl_status.toolTip()))
+        answer.set()
+        self.assertTrue(wait_until(lambda: mon.table.rowCount() == 1))
+        self.assertIn("1 active", mon.lbl_status.toolTip())
+        self.assertEqual(timeouts, [60])
+
+    def test_quick_answer_shows_no_slow_notice(self):
+        mon = self._monitor(lambda cmd, timeout=30: (0, "", ""))
+        mon.set_connected_state(True)
+        self.assertTrue(wait_until(lambda: not mon._is_refreshing))
+        wait_until(lambda: False, timeout=0.15)  # let the notice's timer fire
+        self.assertIn("0 active", mon.lbl_status.toolTip())
+
+    def test_timeout_says_the_cluster_did_not_answer(self):
+        def exec_command(cmd, timeout=30):
+            raise TimeoutError(f"Command timed out after {timeout} s: {cmd}")
+
+        mon = self._monitor(exec_command)
+        mon.set_connected_state(True)
+        self.assertTrue(wait_until(lambda: "no answer from the cluster within 60 s" in mon.lbl_status.toolTip()))
+        self.assertTrue(mon.btn_refresh.isEnabled())
+
+
 # ----------------------------------------------------------------------------- imported sites
 class TestImportedSitesMerge(unittest.TestCase):
     def setUp(self):
