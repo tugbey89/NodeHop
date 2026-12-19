@@ -25,7 +25,7 @@ from nodehop.ui.onboarding_tour import OnboardingTour
 from nodehop.ui.site_manager_dialog import SiteManagerDialog
 from nodehop.ui.slurm_dialog import HpcToolsDialog
 
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.3.0"
 BASE_DIR = Path(__file__).resolve().parents[2]
 
 
