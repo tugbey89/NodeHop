@@ -79,11 +79,13 @@ LOCAL_SIZE_DEPTH = 3  # like du -d 3 on a server: subfolders this deep get their
 
 
 def _local_dir_size(path: str, cancel, depth: int = LOCAL_SIZE_DEPTH) -> Optional[Dict[str, Dict[str, Any]]]:
-    """Bytes of all files under ``path`` (symlinks inside are not followed), like ``du -b``:
+    """Bytes of all files under ``path`` (symlinks inside are not followed) and the newest change
+    among them and their folders, like ``du -b --time``:
     {path: info, subfolder: info (with "child": True) up to ``depth`` levels down}, info as in
     BrowserPane.compute_dir_sizes. None when ``cancel`` is set."""
     since = time.time()
     totals: Dict[str, int] = {path: 0}
+    newest: Dict[str, float] = {}
     unreadable: set = set()
     first_error: Dict[str, str] = {}
     # (folder, the folders whose total its files add to: itself if shallow enough, and those above)
@@ -93,6 +95,9 @@ def _local_dir_size(path: str, cancel, depth: int = LOCAL_SIZE_DEPTH) -> Optiona
             return None
         folder, chain, level = stack.pop()
         try:
+            changed = os.stat(folder).st_mtime
+            for p in chain:
+                newest[p] = max(newest.get(p, changed), changed)
             with os.scandir(folder) as it:
                 for de in it:
                     try:
@@ -104,9 +109,10 @@ def _local_dir_size(path: str, cancel, depth: int = LOCAL_SIZE_DEPTH) -> Optiona
                                 totals[de.path] = 0
                             stack.append((de.path, sub, level + 1))
                         else:
-                            size = de.stat(follow_symlinks=False).st_size
+                            st = de.stat(follow_symlinks=False)
                             for p in chain:
-                                totals[p] += size
+                                totals[p] += st.st_size
+                                newest[p] = max(newest.get(p, st.st_mtime), st.st_mtime)
                     except OSError as ex:
                         unreadable.update(chain)
                         first_error.setdefault(path, str(ex))
@@ -117,7 +123,8 @@ def _local_dir_size(path: str, cancel, depth: int = LOCAL_SIZE_DEPTH) -> Optiona
             unreadable.update(chain)
             first_error.setdefault(path, str(ex))
     return {p: {"bytes": n, "partial": p in unreadable, "approx": False, "since": since,
-                "error": first_error.get(path, "") if p == path else "", **({"child": True} if p != path else {})}
+                "error": first_error.get(path, "") if p == path else "",
+                **({"newest": newest[p]} if p in newest else {}), **({"child": True} if p != path else {})}
             for p, n in totals.items()}
 
 

@@ -24,6 +24,7 @@ app = QApplication.instance() or QApplication(sys.argv)
 from nodehop.sftp_engine import SftpConnection, SizeCancelled, parse_du_output
 from nodehop.ui.local_pane import LocalPane, _local_dir_size
 from nodehop.ui.remote_pane import RemotePane
+from nodehop.utils.formatters import format_time
 
 HAS_GNU_DU = shutil.which("du") is not None and sys.platform.startswith("linux")
 
@@ -49,6 +50,14 @@ def make_tree(root):
     with open(os.path.join(root, "b", "z.bin"), "wb") as f:
         f.write(b"z" * 500)
     return {"a": 3000, "b": 500}
+
+
+def age_tree(root, when):
+    """Set the time of ``root`` and everything in it."""
+    for folder, _dirs, files in os.walk(root, topdown=False):
+        for f in files:
+            os.utime(os.path.join(folder, f), (when, when))
+        os.utime(folder, (when, when))
 
 
 class LocalShellChannel:
@@ -183,6 +192,15 @@ class TestParseDuOutput(unittest.TestCase):
         self.assertEqual(res["/w/a"]["since"], 1700000000)
         self.assertEqual(res["/w/a"]["bytes"], 8192)
         self.assertTrue(res["/w/a"]["approx"])
+        self.assertNotIn("newest", res["/w/a"])  # such a du cannot tell
+
+    def test_newest_change_from_du_time(self):
+        out = "300\t1700000500\t/w/a/sub\n900\t1700000500\t/w/a\n5\t?\t/w/b\n"
+        res = parse_du_output(out, "", ["/w/a", "/w/b"], times=True)
+        self.assertEqual((res["/w/a"]["bytes"], res["/w/a"]["newest"]), (900, 1700000500))
+        self.assertEqual(res["/w/a/sub"]["newest"], 1700000500)
+        self.assertEqual(res["/w/b"]["bytes"], 5)
+        self.assertNotIn("newest", res["/w/b"])
 
     def test_kib_from_non_gnu_du(self):
         res = parse_du_output("4\t/w/a\n", "", ["/w/a"], unit=1024)
@@ -229,6 +247,15 @@ class TestDuOnServer(unittest.TestCase):
             f.write(b"q" * 4321)
         res = self.conn.dir_sizes([odd])
         self.assertGreaterEqual(res[odd]["bytes"], 4321)
+
+    def test_newest_change_inside(self):
+        a = os.path.join(self.root, "a")
+        age_tree(a, 1700000000)
+        os.utime(os.path.join(a, "deep", "y.bin"), (1700000500, 1700000500))  # a growing output file
+        res = self.conn.dir_sizes([a])
+        self.assertEqual(os.stat(a).st_mtime, 1700000000)
+        self.assertEqual(res[a]["newest"], 1700000500)
+        self.assertEqual(res[os.path.join(a, "deep")]["newest"], 1700000500)
 
     def test_depth_limit(self):
         a = os.path.join(self.root, "a")
@@ -303,6 +330,20 @@ class TestLocalFolderSize(unittest.TestCase):
         self.assertNotIn(l4, res)
         self.assertEqual(res[a]["bytes"], 3070)
 
+    def test_walk_finds_the_newest_change(self):
+        a = os.path.join(self.root, "a")
+        l4 = os.path.join(a, "deep", "l2", "l3", "l4")
+        os.makedirs(l4)
+        with open(os.path.join(l4, "f"), "wb") as f:
+            f.write(b"f")
+        age_tree(a, 1700000000)
+        os.utime(os.path.join(l4, "f"), (1700000500, 1700000500))  # below the listed levels
+        res = _local_dir_size(a, threading.Event())
+        self.assertEqual(res[a]["newest"], 1700000500)
+        self.assertEqual(res[os.path.join(a, "deep")]["newest"], 1700000500)
+        os.utime(l4, (1700000900, 1700000900))  # a folder's own time counts as well
+        self.assertEqual(_local_dir_size(a, threading.Event())[a]["newest"], 1700000900)
+
     def test_missing_folder_and_stop(self):
         nope = os.path.join(self.root, "nope")
         res = _local_dir_size(nope, threading.Event())
@@ -341,7 +382,8 @@ class TestRemotePaneSizes(unittest.TestCase):
             while not self.release.wait(0.02):
                 if cancel is not None and cancel.is_set():
                     raise SizeCancelled("Stopped.")
-            table = {"/work/big": {"bytes": 5 * 1024 ** 3, "partial": False, "approx": False, "error": ""},
+            table = {"/work/big": {"bytes": 5 * 1024 ** 3, "partial": False, "approx": False, "error": "",
+                                   "newest": 90000},
                      "/work/small": {"bytes": 2048, "partial": True, "approx": False,
                                      "error": "du: cannot read directory '/work/small/x': Permission denied"},
                      "/work/locked": {"bytes": None, "partial": False, "approx": False,
@@ -372,11 +414,11 @@ class TestRemotePaneSizes(unittest.TestCase):
     def by_name(self):
         return {e["name"]: e for e in self.pane.table.entries}
 
-    def size_cell(self, name, role=Qt.ItemDataRole.DisplayRole):
+    def size_cell(self, name, role=Qt.ItemDataRole.DisplayRole, col=1):
         table = self.pane.table
         for r in range(table.rowCount()):
             if table.entry_at_row(r)["name"] == name:
-                return table.model().index(r, 1).data(role)
+                return table.model().index(r, col).data(role)
         raise KeyError(name)
 
     def calculate(self, names):
@@ -417,6 +459,34 @@ class TestRemotePaneSizes(unittest.TestCase):
         table.selectRow(order.index("big"))
         self.pane._update_footer()
         self.assertIn("5.00 GB", self.pane.footer_label.text())
+
+    def test_modified_shows_and_sorts_by_the_newest_change_inside(self):
+        table = self.pane.table
+        last = table.columnCount() - 1
+        tip = Qt.ItemDataRole.ToolTipRole
+        order = lambda: [table.entry_at_row(r)["name"] for r in range(table.rowCount())]
+        self.assertEqual(self.size_cell("big", col=last), format_time(100))
+        self.assertIsNone(self.size_cell("big", tip, col=last))
+        table._on_header_clicked(last)
+        table._on_header_clicked(last)  # newest first
+        self.assertNotEqual(order()[0], "big")
+        self.calculate(["big", "small"])
+        self.assertTrue(wait_until(lambda: not self.pane._dir_size_pending))
+        self.assertEqual(order()[0], "big")  # sorted again by itself
+        self.assertEqual(self.size_cell("big", col=last), format_time(90000))
+        self.assertIn(format_time(100), self.size_cell("big", tip, col=last))  # its own date
+        self.assertEqual(self.size_cell("small", col=last), format_time(100))  # newest not known
+        self.pane.populate(self.entries(), "/")  # kept over a refresh, and not a change by itself
+        self.assertEqual(order()[0], "big")
+        self.assertEqual(self.size_cell("big"), "5.00 GB")
+        self.assertFalse(self.pane.apply_listing_if_changed(self.entries(), "/"))
+        later = self.entries()
+        later[1]["mtime"] = 200000  # something was added to 'big' after it was measured
+        self.pane.populate(later, "/")
+        self.assertEqual(self.size_cell("big", col=last), format_time(200000))
+        self.pane.reset_dir_sizes()
+        self.pane.populate(self.entries(), "/")
+        self.assertEqual(self.size_cell("big", col=last), format_time(100))
 
     def test_changed_folder_is_marked_out_of_date(self):
         self.calculate(["small", "big"])

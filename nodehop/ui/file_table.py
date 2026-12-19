@@ -597,8 +597,7 @@ class FileTable(QTableView):
                     return e.get("_dir_size", -1)
                 return e.get("size", 0) or 0
         elif col == last:
-            def key(e):
-                return e.get("mtime", 0) or 0
+            key = shown_mtime
         elif col == 0:
             def key(e):
                 return e["name"].lower()
@@ -958,6 +957,13 @@ class FileTable(QTableView):
 AUTO_REFRESH_MS = 4000
 
 
+def shown_mtime(entry: Dict[str, Any]) -> float:
+    """The time in the Modified column. The file system changes a folder's own time only when
+    something directly in it is added, removed or renamed; once the folder is measured, the
+    newest change anywhere inside counts too ("_newest", see BrowserPane._attach_dir_sizes)."""
+    return max(entry.get("mtime", 0) or 0, entry.get("_newest", 0) or 0)
+
+
 def listing_signature(entries: List[Dict[str, Any]]) -> frozenset:
     """What a refresh would show: names, kinds, sizes and modification times."""
     return frozenset((e.get("name"), bool(e.get("is_dir")), int(e.get("size") or 0), int(e.get("mtime") or 0))
@@ -991,7 +997,7 @@ class BrowserPane(QFrame):
         self._dir_count_timer.setInterval(120)  # arrowing through folders asks only for the last one
         self._dir_count_timer.timeout.connect(self._start_dir_count)
         # Folder sizes, calculated only when asked (a whole folder tree has to be read):
-        # path key -> {"bytes", "partial", "approx", "error", "mtime" (the folder's then), "at"}
+        # path key -> {"bytes", "partial", "approx", "error", "mtime" (the folder's then), "newest", "at"}
         self._dir_sizes: Dict[str, Dict[str, Any]] = {}
         self._dir_size_pending: set = set()
         self._dir_size_cancels: List[threading.Event] = []
@@ -1442,7 +1448,7 @@ class BrowserPane(QFrame):
                     return ""
                 txt = entry.get("_mtime_s")
                 if txt is None:
-                    txt = entry["_mtime_s"] = format_time(entry.get("mtime", 0))
+                    txt = entry["_mtime_s"] = format_time(shown_mtime(entry))
                 return txt
             return entry.get("_col%d" % col, "")
         if col == 0:
@@ -1457,18 +1463,22 @@ class BrowserPane(QFrame):
             return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         elif col == 1 and role == R.ToolTipRole and entry["is_dir"]:
             return self._dir_size_tip(entry) or None
+        elif col == len(self.COLUMNS) - 1 and role == R.ToolTipRole and entry["is_dir"]:
+            return self._dir_mtime_tip(entry) or None
         return None
 
     # ----------------------------------------------------------- folder sizes (on request)
     DIR_SIZE_HOW = "Calculating…"
 
     def compute_dir_sizes(self, paths: List[str], cancel: threading.Event) -> Optional[Dict[str, Dict[str, Any]]]:
-        """path -> {"bytes", "partial", "approx", "error"} for each folder, on a worker thread;
-        None when ``cancel`` was set (implemented per pane)."""
+        """path -> {"bytes", "partial", "approx", "error", "newest" (time of the newest change
+        inside, if known)} for each folder, on a worker thread; None when ``cancel`` was set
+        (implemented per pane)."""
         raise NotImplementedError
 
     def calculate_dir_sizes(self, entries: List[Dict[str, Any]]):
-        """Measure the folders among ``entries`` in the background; the Size column shows them."""
+        """Measure the folders among ``entries`` in the background; the Size column shows them
+        and the Modified column the newest change inside."""
         folders = [e for e in entries if e.get("is_dir") and e.get("name") != ".."
                    and self._path_key(e["path"]) not in self._dir_size_pending]
         if not folders:
@@ -1533,7 +1543,8 @@ class BrowserPane(QFrame):
         self._dir_sizes.clear()
 
     def _attach_dir_sizes(self, entries: List[Dict[str, Any]]):
-        """Copy known sizes onto the folder entries (sorting and the footer read them there)."""
+        """Copy known sizes and newest changes onto the folder entries (sorting and the footer
+        read them there)."""
         for e in entries:
             if e.get("is_dir"):
                 info = self._dir_sizes.get(self._path_key(e["path"]))
@@ -1541,10 +1552,15 @@ class BrowserPane(QFrame):
                     e["_dir_size"] = info["bytes"]
                 else:
                     e.pop("_dir_size", None)
+                if info and info.get("newest") is not None:
+                    e["_newest"] = info["newest"]
+                else:
+                    e.pop("_newest", None)
+                e.pop("_mtime_s", None)  # the cached text of the Modified cell
 
     def _dir_sizes_changed(self):
         self._attach_dir_sizes(self.table.entries)
-        if self.table._sort_col == 1:
+        if self.table._sort_col in (1, self.table.columnCount() - 1):  # Size, Modified
             self.table._repopulate()
             self.table.rows_resorted()
         else:
@@ -1593,6 +1609,18 @@ class BrowserPane(QFrame):
         if stale:
             lines.append("The folder has changed since then, so this may be out of date.")
         lines.append("Files growing inside it are not noticed. Right-click → Calculate folder size to update.")
+        return "\n".join(lines)
+
+    def _dir_mtime_tip(self, entry: Dict[str, Any]) -> str:
+        info = self._dir_size_state(entry)[0]
+        if not info or info.get("newest") is None:
+            return ""
+        ago = format_ago(time.time() - info.get("at", time.time()))
+        lines = [f"Newest change anywhere inside: {format_time(info['newest'])} (looked {ago}).",
+                 f"The folder's own date: {format_time(entry.get('mtime', 0))}."]
+        if info.get("partial"):
+            lines.append("Some subfolders could not be read; there may be newer changes in them.")
+        lines.append("Right-click → Calculate folder size to look again.")
         return "\n".join(lines)
 
     def add_selected_size_action(self, menu: QMenu, selected: List[Dict[str, Any]]):

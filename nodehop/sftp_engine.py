@@ -26,13 +26,21 @@ class SizeCancelled(Exception):
     """A folder size calculation was stopped by the user."""
 
 
-def _du_lines(out: str) -> Dict[str, int]:
-    """'<number>\\t<path>' lines of du output -> {path: number}."""
-    sizes: Dict[str, int] = {}
+def _du_lines(out: str, times: bool = False) -> Dict[str, Tuple[int, Optional[int]]]:
+    """'<number>\\t<path>' lines of du output -> {path: (number, None)}; with ``times`` (du
+    --time) '<number>\\t<unix time>\\t<path>' lines -> {path: (number, time)}."""
+    sizes: Dict[str, Tuple[int, Optional[int]]] = {}
     for line in out.splitlines():
         num, sep, path = line.partition("\t")
+        newest: Optional[int] = None
+        if times:
+            stamp, sep, path = path.partition("\t")
+            try:
+                newest = int(stamp)
+            except ValueError:
+                pass
         if sep and num.strip().isdigit():
-            sizes[path] = int(num)
+            sizes[path] = (int(num), newest)
     return sizes
 
 
@@ -61,11 +69,13 @@ def _error_path(line: str) -> Optional[str]:
     return None
 
 
-def parse_du_output(out: str, err: str, paths: List[str], unit: int = 1) -> Dict[str, Dict[str, Any]]:
+def parse_du_output(out: str, err: str, paths: List[str], unit: int = 1,
+                    times: bool = False) -> Dict[str, Dict[str, Any]]:
     """Results of ``du [-d N] <paths>``: path -> {"bytes", "partial", "approx", "error"} (see
     dir_sizes). du still prints a total when some subfolders are unreadable; that total is marked
-    partial. Subfolders du also listed (with -d) come with "child": True."""
-    sizes = _du_lines(out)
+    partial. Subfolders du also listed (with -d) come with "child": True. ``times``: the output
+    is of ``du --time``, whose newest change inside each folder is returned as "newest"."""
+    sizes = _du_lines(out, times)
     err_lines = [ln.strip() for ln in err.splitlines() if ln.strip()]
     results: Dict[str, Dict[str, Any]] = {}
     wanted = set(paths)
@@ -75,18 +85,21 @@ def parse_du_output(out: str, err: str, paths: List[str], unit: int = 1) -> Dict
         while p and p not in wanted and p != "/":
             unreadable_in.add(p)
             p = posixpath.dirname(p)
-    for p, n in sizes.items():
+    for p, (n, _newest) in sizes.items():
         if p not in wanted:
             results[p] = {"bytes": n * unit, "partial": p in unreadable_in, "approx": unit != 1,
                           "error": "", "child": True}
     for p in paths:
         mine = [ln for ln in err_lines if _mentions_path(ln, p)]
         if p in sizes:
-            results[p] = {"bytes": sizes[p] * unit, "partial": bool(mine), "approx": unit != 1,
+            results[p] = {"bytes": sizes[p][0] * unit, "partial": bool(mine), "approx": unit != 1,
                           "error": mine[0] if mine else ""}
         else:
             results[p] = {"bytes": None, "partial": False, "approx": False,
                           "error": mine[0] if mine else (err_lines[0] if err_lines else "du gave no result")}
+    for p, (_n, newest) in sizes.items():
+        if newest is not None:
+            results[p]["newest"] = newest
     return results
 
 
@@ -1576,7 +1589,8 @@ class SftpConnection:
         """Total size of everything inside each folder, measured by ``du`` on the server.
 
         Returns path -> {"bytes": int or None, "partial": bool, "approx": bool, "error": str,
-        "since": server time (s) when du started, or None}. Subfolders up to DU_DEPTH levels
+        "since": server time (s) when du started, or None, "newest": time (s) of the newest change
+        anywhere inside, missing when the server's du cannot tell}. Subfolders up to DU_DEPTH levels
         down come for free from the same du run and are included with "child": True.
         "partial": some subfolders could not be read, so the total is a lower bound.
         "approx": the server's du could only report disk usage in KiB (not GNU du).
@@ -1593,17 +1607,18 @@ class SftpConnection:
         # -b: the bytes the files hold (as listed and as downloaded), -D: a folder given as a
         # symlink is measured, links inside are not followed, -l: each folder counts all its
         # files (else du skips what an earlier folder already counted, e.g. a folder and a
-        # symlink to it, or hard links). env: also works in csh-type shells.
+        # symlink to it, or hard links). --time: the newest change inside, from the same reading.
+        # env: also works in csh-type shells.
         _code, out, err, since = self._exec_cancellable(
-            f"env LC_ALL=C du -bDl -d {depth} -- {args}", timeout, cancel)
-        unit = 1
-        if not _du_lines(out) and ("illegal option" in err or "invalid option" in err
-                                   or "unrecognized option" in err):
-            # BSD / BusyBox du: no -b / -D; disk usage in KiB is the closest it gets
+            f"env LC_ALL=C du -bDl --time --time-style=+%s -d {depth} -- {args}", timeout, cancel)
+        unit, times = 1, True
+        if not _du_lines(out, times) and ("illegal option" in err or "invalid option" in err
+                                          or "unrecognized option" in err):
+            # BSD / BusyBox du: no -b / -D / --time; disk usage in KiB is the closest it gets
             _code, out, err, since = self._exec_cancellable(
                 f"env LC_ALL=C du -kH -d {depth} -- {args}", timeout, cancel)
-            unit = 1024
-        results = parse_du_output(out, err, paths, unit=unit)
+            unit, times = 1024, False
+        results = parse_du_output(out, err, paths, unit=unit, times=times)
         for res in results.values():
             res["since"] = since
         return results
