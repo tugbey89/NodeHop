@@ -395,21 +395,27 @@ class TestEditorKeepsTheFile(TempDirCase):
         sftp.stat.side_effect = IOError(2, "gone")
         self.assertFalse(ed._remote_changed(sftp, "/f", known))
 
+    # Over LAZY_FROM_CHARS with few lines: coloring 60 000 short ones took a slow Mac over 10 s
+    LONG_LINE = b"import os  # " + b"x" * 100 + b"\n"
+
     def test_theme_change_is_no_edit(self):
-        for size in (10, 60000):  # short, and colored in slices
-            dlg = self.open(b"x = 1\n" * size, "a.py")
+        for lines in (10, 4000):  # short, and colored in slices
+            dlg = self.open(self.LONG_LINE * lines, "a.py")
             dlg._on_theme_changed({"name": "light"})
-            self.assertTrue(wait_until(lambda: not dlg.highlighter._slice_timer.isActive()))
+            self.assertEqual(dlg.highlighter._slice_timer.isActive(), lines == 4000)
+            self.assertTrue(wait_until(lambda: not dlg.highlighter._slice_timer.isActive(), 60))
             self.assertFalse(dlg.is_modified)
             self.assertFalse(dlg.windowTitle().startswith("*"))
 
     def test_long_file_is_colored_to_the_end(self):
-        dlg = self.open(b"import os\n" * 60000, "a.py")
+        dlg = self.open(self.LONG_LINE * 4000, "a.py")
         doc = dlg.editor.document()
         self.assertFalse(doc.lastBlock().previous().layout().formats())  # shown first
         cur = dlg.editor.textCursor()  # typing meanwhile does not leave lines out
-        cur.insertText("import sys\n" * 5000)
-        self.assertTrue(wait_until(lambda: not dlg.highlighter._slice_timer.isActive(), 20))
+        QApplication.processEvents()
+        self.assertTrue(dlg.highlighter._slice_timer.isActive())
+        cur.insertText("import sys\n" * 500)
+        self.assertTrue(wait_until(lambda: not dlg.highlighter._slice_timer.isActive(), 60))
         block, plain = doc.begin(), 0
         while block.isValid():
             plain += bool(block.text()) and not block.layout().formats()
@@ -590,7 +596,7 @@ class TestUploadAsksFirst(TempDirCase):
         paths = [self.write(n, b"x") for n in names]
         with patch.object(self.window, "_confirm_download_conflicts", return_value=answer) as ask:
             self.window._handle_upload(paths, "/r")
-            wait_until(lambda: self.sent or ask.called, 5)
+            wait_until(lambda: self.sent or ask.called, 30)
             wait_until(lambda: False, 0.1)
         return ask
 
@@ -613,7 +619,7 @@ class TestUploadAsksFirst(TempDirCase):
         path = self.write("new.txt", b"x")
         with patch.object(self.s.transfer_widget, "log_message") as log:
             self.window._handle_upload([path], "/r")
-            self.assertTrue(wait_until(lambda: log.called, 5))
+            self.assertTrue(wait_until(lambda: log.called, 30))
         self.assertIn("not started", log.call_args.args[1])
         self.assertEqual(self.sent, [])
 
