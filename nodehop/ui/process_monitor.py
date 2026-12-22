@@ -259,12 +259,13 @@ class ProcessSource:
         return rows
 
     def _list_windows(self) -> List[Dict[str, Any]]:
-        code, out, err = self.conn.exec_command(_WIN_LIST, timeout=20)
-        if code != 0 and not out.strip():
-            raise RuntimeError((err or f"exit code {code}").strip()[:300])
-        data = json.loads(out) if out.strip() else []
-        if isinstance(data, dict):
-            data = [data]
+        try:
+            from nodehop.utils.win_processes import list_processes
+            data = list_processes()
+        except (ImportError, OSError, AttributeError):
+            data = []
+        if not data:  # (at least NodeHop itself is always listed)
+            data = self._list_with_powershell()
         own = os.getpid()
         rows = []
         for d in data:
@@ -278,6 +279,13 @@ class ProcessSource:
             rows.append(_row(pid, int(d.get("ppid") or 0), "", int(d.get("age") or 0), "",
                              f"{mem / (1024 * 1024):.0f} MB", str(d.get("args") or "")))
         return rows
+
+    def _list_with_powershell(self) -> List[Dict[str, Any]]:
+        code, out, err = self.conn.exec_command(_WIN_LIST, timeout=20)
+        if code != 0 and not out.strip():
+            raise RuntimeError((err or f"exit code {code}").strip()[:300])
+        data = json.loads(out) if out.strip() else []
+        return [data] if isinstance(data, dict) else data
 
     def details(self, pid: int) -> str:
         if self.windows:

@@ -1374,7 +1374,7 @@ class SiteManagerDialog(QDialog):
         QMessageBox.information(self, "Import finished", msg)
 
     def _import_from_filezilla(self):
-        from nodehop.config import parse_filezilla_sites
+        from nodehop.config import _site_match_key, parse_filezilla_sites
         fz_sites = parse_filezilla_sites()
         if not fz_sites:
             QMessageBox.information(self, "Notice", "No saved sites of another SFTP client were found on this computer.")
@@ -1383,8 +1383,9 @@ class SiteManagerDialog(QDialog):
         added = updated = 0
         self.cfg.undismiss_imported([fz["id"] for fz in fz_sites])  # imported on purpose now
         for fz in fz_sites:
-            existing = next((x for x in self.cfg.sites
-                             if x.get("host") == fz.get("host") and x.get("username") == fz.get("username")), None)
+            existing = (next((x for x in self.cfg.sites if x.get("id") == fz.get("id")), None)
+                        or next((x for x in self.cfg.sites
+                                 if _site_match_key(x) == _site_match_key(fz)), None))
             if existing:
                 # Never overwrite a site switched to SSH key authentication
                 if fz.get("password") and existing.get("auth_type", "password") == "password":

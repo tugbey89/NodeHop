@@ -91,6 +91,8 @@ class Session:
         self.connecting = False
         self.gen = 0  # bumps on every attempt / cancel so stale results are ignored
         self.reconnect_attempts = 0
+        self.reconnect_refusals = 0  # attempts the server turned down (login, host key)
+        self.next_reconnect_at = 0.0  # time.monotonic() of the next automatic attempt
         self.user_disconnected = True
         self.closed = False
 
@@ -99,6 +101,8 @@ class Session:
         self.host_connecting = False
         self.host_gen = 0
         self.host_reconnect_attempts = 0
+        self.host_reconnect_refusals = 0
+        self.host_next_reconnect_at = 0.0
 
         self.status: Tuple[str, str, str] = ("idle", "Not connected", "")
         self.quota_text = ""

@@ -114,12 +114,23 @@ def _kh_host_label(host: str, port: int) -> str:
 
 
 def _load_host_keys_file(path: Path) -> paramiko.HostKeys:
+    """Line by line, not hk.load(): that stops at the first damaged line, so every host after
+    it looked new and its key was accepted without a question."""
     hk = paramiko.HostKeys()
-    if path.is_file():
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return hk
+    for number, line in enumerate(lines, 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
         try:
-            hk.load(str(path))
-        except Exception:
-            pass
+            entry = HostKeyEntry.from_line(line, number)
+        except Exception:  # noqa: BLE001 - damaged line: skip only this one
+            continue
+        if entry is not None:
+            hk._entries.append(entry)
     return hk
 
 
@@ -160,17 +171,18 @@ def _trust_host_key(host: str, port: int, remote_key: paramiko.PKey) -> None:
     label = _kh_host_label(host, port)
     kh_path = _app_known_hosts_path()
     kh_path.parent.mkdir(parents=True, exist_ok=True)
-    hk = _load_host_keys_file(kh_path)
-    # Not hk.add(): that would replace another key of the same type
-    hk._entries.append(HostKeyEntry([label], remote_key))
+    # Add one line and keep the rest of the file as it is, also lines we cannot read
+    try:
+        content = kh_path.read_bytes()
+    except FileNotFoundError:
+        content = b""
+    if content and not content.endswith(b"\n"):
+        content += b"\n"
+    content += HostKeyEntry([label], remote_key).to_line().encode("ascii")
     fd, tmp = tempfile.mkstemp(prefix="known_hosts.", suffix=".tmp", dir=str(kh_path.parent))
     try:
-        os.close(fd)
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        hk.save(tmp)
+        with os.fdopen(fd, "wb") as f:
+            f.write(content)
         try:
             os.chmod(tmp, 0o600)
         except OSError:
@@ -627,8 +639,9 @@ def resolve_with_ssh_config(config: Dict[str, Any],
         else:
             # Several hops: let OpenSSH walk the chain and hand us the last stream.
             *first, last = [h.strip() for h in hops]
-            cfg["proxy_command"] = (f"ssh -J {shlex.quote(','.join(first))} "
-                                    f"-W %h:%p {shlex.quote(last)}")
+            # (cmd.exe does not know single quotes)
+            quote = (lambda x: subprocess.list2cmdline([x])) if sys.platform == "win32" else shlex.quote
+            cfg["proxy_command"] = f"ssh -J {quote(','.join(first))} -W %h:%p {quote(last)}"
         used.append("ProxyJump")
     elif not has_route and proxy_cmd and proxy_cmd.lower() != "none":
         cfg["proxy_command"] = proxy_cmd
@@ -658,12 +671,14 @@ class ShellProxyCommand(paramiko.ProxyCommand):
 
     def __init__(self, command_line: str):
         if sys.platform == "win32":
-            argv = ["cmd.exe", "/d", "/c", command_line]
+            # One string, not a list: Python would write quotes inside it as \", which cmd.exe
+            # does not understand. /s removes just the outer pair of quotes.
+            argv = f'cmd.exe /d /s /c "{command_line}"'
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            self.cmd = ["cmd.exe", "/d", "/s", "/c", command_line]
         else:
-            argv = ["/bin/sh", "-c", command_line]
+            self.cmd = argv = ["/bin/sh", "-c", command_line]
             flags = 0
-        self.cmd = argv
         self.process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, bufsize=0, creationflags=flags)
         self.timeout = None
@@ -679,8 +694,33 @@ class ShellProxyCommand(paramiko.ProxyCommand):
         self._err_reader = threading.Thread(target=self._drain_stderr, name="nodehop-proxy-stderr",
                                             daemon=True)
         self._err_reader.start()
+        # Windows: select() works on sockets only, so a thread reads the output for recv()
+        self._out = bytearray()
+        self._out_cond = threading.Condition()
+        self._out_ended = False
+        if sys.platform == "win32":
+            threading.Thread(target=self._pump_stdout, name="nodehop-proxy-stdout", daemon=True).start()
 
     ERR_KEEP = 4096
+    OUT_MAX = 4 * 1024 * 1024  # read ahead at most this much (Windows)
+
+    def _pump_stdout(self):
+        try:
+            fd = self.process.stdout.fileno()
+            while True:
+                data = os.read(fd, 65536)
+                if not data:
+                    break
+                with self._out_cond:
+                    self._out += data
+                    self._out_cond.notify_all()
+                    while len(self._out) >= self.OUT_MAX and not self._closed_once:
+                        self._out_cond.wait(0.5)
+        except (OSError, ValueError):
+            pass
+        with self._out_cond:
+            self._out_ended = True
+            self._out_cond.notify_all()
 
     def _drain_stderr(self):
         try:
@@ -699,7 +739,15 @@ class ShellProxyCommand(paramiko.ProxyCommand):
         """Like a socket: what is there, and b"" once the command has ended. paramiko's own
         version never notices the end and spins until the login times out."""
         if sys.platform == "win32":
-            return super().recv(size)
+            with self._out_cond:
+                if not self._out_cond.wait_for(lambda: self._out or self._out_ended, self.timeout):
+                    raise socket.timeout()
+                data = bytes(self._out[:size])
+                del self._out[:size]
+                self._out_cond.notify_all()
+            if not data:
+                self._eof = True
+            return data
         ready, _, _ = select.select([self.process.stdout], [], [], self.timeout)
         if not ready:
             raise socket.timeout()

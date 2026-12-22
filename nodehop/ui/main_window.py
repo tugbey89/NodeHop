@@ -2,9 +2,10 @@ import os
 import posixpath
 import re
 import stat
+import time
 import weakref
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from PyQt6.QtCore import QByteArray, QEvent, QObject, QRectF, Qt, QTimer
 from PyQt6.QtGui import QAction, QActionGroup, QColor, QIcon, QKeySequence, QPainter, QPixmap
@@ -16,6 +17,7 @@ from PyQt6.QtWidgets import (
 
 from nodehop.config import ConfigManager
 from nodehop.sftp_engine import SftpConnection
+from nodehop.transfer_manager import local_name_for
 from nodehop.ui import auth_prompt, brand, icons, theme
 from nodehop.ui.async_utils import run_async, wait_for_all
 from nodehop.ui.file_table import make_icon_button, retint_buttons
@@ -339,9 +341,10 @@ class MainWindow(QMainWindow):
 
     def _update_header_buttons(self):
         s = self.session
-        live = s.connecting or s.conn.is_connected
+        waiting = not s.conn.is_connected and s.site is not None  # between two reconnect attempts
+        live = s.connecting or s.conn.is_connected or waiting
         self.btn_quick_disconnect.setVisible(live)
-        self.btn_quick_disconnect.setText("Cancel" if s.connecting else "Disconnect")
+        self.btn_quick_disconnect.setText("Cancel" if s.connecting or waiting else "Disconnect")
         self.act_disconnect.setEnabled(live)
 
     def close_session_tab(self, index: int):
@@ -1154,7 +1157,8 @@ class MainWindow(QMainWindow):
 
         if success:
             s.site = site_config
-            s.reconnect_attempts = 0
+            s.reconnect_attempts = s.reconnect_refusals = 0
+            s.next_reconnect_at = 0.0
             host_label = f"{site_config.get('username')}@{site_config.get('host')}"
             if site_config.get("use_jump"):
                 host_label += f"  ⇢ via {site_config.get('jump_host')}"
@@ -1197,7 +1201,13 @@ class MainWindow(QMainWindow):
             self._apply_disconnected_ui("Not connected", "Login cancelled", s=s)
             self._update_tab(s)
         else:
-            self._set_status("error", "Connection failed", message, s)
+            wait = None
+            if auto:
+                s.reconnect_attempts, s.reconnect_refusals, wait = self._after_failed_reconnect(
+                    s.reconnect_attempts, s.reconnect_refusals, message)
+                s.next_reconnect_at = time.monotonic() + wait
+            self._set_status("error", "Connection failed",
+                             f"{message} (trying again in {wait} s)" if wait else message, s)
             s.remote_pane.set_connected_state(False)
             s.local_pane.set_remote_connected(False)
             s.transfer_widget.set_connected_state(False)
@@ -1205,6 +1215,8 @@ class MainWindow(QMainWindow):
             if s is self.session:
                 self.lbl_quota.setText("")
             s.transfer_widget.log_message("ERROR", f"Connection failed: {message}")
+            if wait:
+                s.transfer_widget.log_message("INFO", f"Trying again in {wait} s. Queued transfers are kept.")
             if not auto:
                 s.site = None
                 if not notify_errors:
@@ -1217,21 +1229,22 @@ class MainWindow(QMainWindow):
 
     def disconnect_session(self, s: Optional[Session] = None):
         s = s if isinstance(s, Session) else self.session
+        if not s.connecting and not s.conn.is_connected and s.site is None:
+            return  # (with a site: waiting for the next reconnect attempt, which this ends)
+        active = s.worker.active_count()
+        if active and QMessageBox.question(
+                self, "Disconnect", f"{active} transfer(s) are still running or queued. Disconnect anyway?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
         if s.connecting:
             # Cancel the pending attempt: ignore its result when it arrives
             s.gen += 1
             s.connecting = False
             s.user_disconnected = True
             s.site = None
+            s.worker.cancel_all()  # kept for the reconnect; must not run on the next server
             self._apply_disconnected_ui("Not connected", "Connection attempt cancelled", s=s)
             s.transfer_widget.log_message("WARNING", "Connection attempt cancelled.")
-            return
-        if not s.conn.is_connected:
-            return
-        active = s.worker.active_count()
-        if active and QMessageBox.question(
-                self, "Disconnect", f"{active} transfer(s) are still running or queued. Disconnect anyway?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return
         s.user_disconnected = True
         s.site = None
@@ -1250,6 +1263,21 @@ class MainWindow(QMainWindow):
             self.lbl_quota.setText("")
         self._set_status(state, status, detail, s)
 
+    # Seconds to wait before each automatic reconnect: about 10 minutes in all, so a short Wi-Fi
+    # drop or a laptop waking up does not cost the transfer queue
+    RECONNECT_WAITS = (0, 5, 10, 20, 30) + (60,) * 9
+    RECONNECT_REFUSALS = 3  # wrong password / host key: stop early (servers lock accounts out)
+
+    def _after_failed_reconnect(self, attempts: int, refusals: int, message: str) -> Tuple[int, int, int]:
+        """(attempts, refusals, seconds until the next attempt) after an automatic one failed."""
+        if message.startswith(("Authentication failed", "SSH host key verification failed")):
+            refusals += 1
+            if refusals >= self.RECONNECT_REFUSALS:
+                return len(self.RECONNECT_WAITS), refusals, 0  # the watchdog gives up next
+        if attempts >= len(self.RECONNECT_WAITS):
+            return attempts, refusals, 0
+        return attempts, refusals, self.RECONNECT_WAITS[attempts]
+
     def _check_connection(self):
         """Watchdog: detects dropped connections in every tab and reconnects automatically."""
         for s in list(self.sessions):
@@ -1258,17 +1286,21 @@ class MainWindow(QMainWindow):
                 continue
             if s.conn.check_alive():
                 continue
+            if time.monotonic() < s.next_reconnect_at:
+                continue
             s.reconnect_attempts += 1
-            if s.reconnect_attempts > 3:
+            if s.reconnect_attempts > len(self.RECONNECT_WAITS):
                 s.transfer_widget.log_message("ERROR", "Connection lost and automatic reconnect failed.")
                 site = s.site
                 s.site = None
+                s.reconnect_attempts = s.reconnect_refusals = 0
                 # Cancel queued transfers so a future connection in this tab never runs them against another server
                 s.worker.cancel_all()
                 self._apply_disconnected_ui("Disconnected", f"Lost connection to {site.get('host')}", "error", s=s)
                 continue
             s.transfer_widget.log_message(
-                "WARNING", f"Connection lost — reconnecting (attempt {s.reconnect_attempts}/3)…")
+                "WARNING", f"Connection lost — reconnecting (attempt {s.reconnect_attempts}/"
+                           f"{len(self.RECONNECT_WAITS)})…")
             self.connect_to_site(s.site, auto=True, session=s)
 
     # ================================================================== other computer on the left
@@ -1323,12 +1355,16 @@ class MainWindow(QMainWindow):
                 return
             self._cancel_relay_tasks(s)
             s.host_conn.close_async()
+        elif not auto and s.host_site is not None and any(
+                s.host_site.get(k) != site_config.get(k) for k in ("host", "port", "username")):
+            self._cancel_relay_tasks(s)  # waiting for the lost computer: never run them on another one
         s.host_connecting = True
         s.host_gen += 1
         gen = s.host_gen
         if not auto:
             s.host_site = None
-            s.host_reconnect_attempts = 0
+            s.host_reconnect_attempts = s.host_reconnect_refusals = 0
+            s.host_next_reconnect_at = 0.0
         cfg = dict(site_config)
         label = f"{cfg.get('username', '')}@{cfg.get('host', '')}"
         if cfg.get("use_jump"):
@@ -1353,7 +1389,8 @@ class MainWindow(QMainWindow):
             s.host_connecting = False
             if ok:
                 s.host_site = cfg
-                s.host_reconnect_attempts = 0
+                s.host_reconnect_attempts = s.host_reconnect_refusals = 0
+                s.host_next_reconnect_at = 0.0
                 hp.set_connected_state(True, label)
                 target = (cfg.get("remote_dir") or "").strip()
                 if auto and hp.current_path not in ("", "/"):
@@ -1374,8 +1411,11 @@ class MainWindow(QMainWindow):
                 self.use_this_computer(s, confirm=False)
                 return
             s.transfer_widget.log_message("ERROR", f"Left side: could not connect to {name}: {message}")
-            if auto:
-                return  # the watchdog tries again (or gives up)
+            if auto:  # the watchdog tries again (or gives up)
+                s.host_reconnect_attempts, s.host_reconnect_refusals, wait = self._after_failed_reconnect(
+                    s.host_reconnect_attempts, s.host_reconnect_refusals, message)
+                s.host_next_reconnect_at = time.monotonic() + wait
+                return
             s.host_site = None
             self.use_this_computer(s, confirm=False)
             QMessageBox.critical(self, "Connection error", f"Could not connect to {name}:\n\n{message}")
@@ -1423,8 +1463,10 @@ class MainWindow(QMainWindow):
             return
         if s.host_conn.check_alive():
             return
+        if time.monotonic() < s.host_next_reconnect_at:
+            return
         s.host_reconnect_attempts += 1
-        if s.host_reconnect_attempts > 3:
+        if s.host_reconnect_attempts > len(self.RECONNECT_WAITS):
             name = s.host_site.get("name") or s.host_site.get("host")
             s.transfer_widget.log_message("ERROR", f"Lost the connection to {name} (left side).")
             self._cancel_relay_tasks(s)
@@ -1435,7 +1477,8 @@ class MainWindow(QMainWindow):
             self._update_tab(s)
             return
         s.transfer_widget.log_message(
-            "WARNING", f"Left side connection lost — reconnecting (attempt {s.host_reconnect_attempts}/3)…")
+            "WARNING", f"Left side connection lost — reconnecting (attempt {s.host_reconnect_attempts}/"
+                       f"{len(self.RECONNECT_WAITS)})…")
         self.connect_host(s.host_site, s, auto=True)
 
     # ================================================================== transfers
@@ -1445,6 +1488,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Not connected", "Connect to a server before uploading files.")
             return
         dest_dir = target_remote_dir or s.remote_pane.current_path
+        entries = []
         for p in local_paths:
             if not os.path.exists(p):
                 s.transfer_widget.log_message("WARNING", f"Skipped missing file: {p}")
@@ -1454,8 +1498,68 @@ class MainWindow(QMainWindow):
                 size = 0 if is_dir else os.path.getsize(p)
             except OSError:
                 size = 0
-            s.worker.add_transfer("upload", p, dest_dir, is_dir=is_dir, size=size)
-        s.transfer_widget.tabs.setCurrentIndex(0)
+            entries.append({"name": os.path.basename(p.rstrip(os.sep + "/")), "path": p,
+                            "is_dir": is_dir, "size": size})
+        if entries:
+            self._send_after_check("upload", entries, dest_dir, s, s.conn, s.remote_pane)
+
+    LIST_FROM = 100  # more items than this: list the folder once instead of asking for each name
+
+    def _send_after_check(self, kind: str, entries: List[Dict[str, Any]], dest_dir: str, s: Session,
+                          conn, pane: QWidget):
+        """Queues ``entries`` for the remote folder ``dest_dir`` on ``conn``, after asking about
+        those that already exist there (looked up in the background)."""
+        def server():
+            info = conn.current_site_info or {}
+            return info.get("host"), info.get("port"), info.get("username")
+
+        before = server()
+        title = "Download" if kind == "pull" else "Upload"
+
+        def preflight():
+            named = [(e, (e.get("name") or posixpath.basename(str(e.get("path", "")).rstrip("/"))).strip("/"))
+                     for e in entries]
+            named = [(e, name) for e, name in named if name]
+            if len(named) > self.LIST_FROM:
+                _real, listing = conn.list_dir_resolved(dest_dir, show_hidden=True)
+                there = {x["name"]: bool(x["is_dir"]) for x in listing}
+                return [(e, name, there[name]) for e, name in named if name in there]
+            found = []
+            for e, name in named:
+                st = conn.lstat(posixpath.join(dest_dir, name))
+                if st is not None:
+                    found.append((e, name, stat.S_ISDIR(getattr(st, "st_mode", None) or 0)))
+            return found
+
+        def done(conflicts):
+            if s.closed:
+                return
+            if (not s.conn.is_connected or not conn.is_connected or server() != before
+                    or (kind != "upload" and not s.uses_host)):
+                s.transfer_widget.log_message(
+                    "WARNING", f"{title} not started: the connection changed while checking the destination.")
+                return
+            selected = entries
+            if conflicts:
+                extra = {} if kind == "pull" else {"title": title}
+                choice = self._confirm_download_conflicts(
+                    conflicts, len(entries), dest_dir, posix_dest=True, **extra)
+                if choice == "cancel":
+                    return
+                if choice == "skip":
+                    conflict_paths = {e["path"] for e, _, _ in conflicts}
+                    selected = [e for e in entries if e["path"] not in conflict_paths]
+            for entry in selected:
+                s.worker.add_transfer(kind, entry["path"], dest_dir,
+                                      is_dir=bool(entry.get("is_dir")), size=int(entry.get("size") or 0))
+            if selected:
+                s.transfer_widget.tabs.setCurrentIndex(0)
+
+        def failed(msg):
+            if not s.closed:
+                QMessageBox.warning(self, title, f"Could not check destination folder:\n{msg}")
+
+        run_async(preflight, on_result=done, on_error=failed, owner=pane)
 
     def _confirm_download_conflicts(
         self,
@@ -1463,8 +1567,9 @@ class MainWindow(QMainWindow):
         total_count: int,
         dest_dir: str,
         posix_dest: bool = False,
+        title: str = "Download",
     ) -> str:
-        """Warn when files or folders to download already exist in ``dest_dir``.
+        """Warn when files or folders to download (or upload) already exist in ``dest_dir``.
         Each conflict is ``(entry, name, existing_is_dir)``.
         Returns ``'overwrite'``, ``'skip'``, or ``'cancel'``."""
         dest_name = (
@@ -1482,7 +1587,7 @@ class MainWindow(QMainWindow):
             else:
                 existing_kind = "folder" if existing_is_dir else "file"
                 msg = (f"A {existing_kind} named '{name}' already exists in '{dest_name}'.\n\n"
-                       "Continue downloading anyway?")
+                       f"Continue {title.lower()}ing anyway?")
         else:
             labels = [
                 f"{name}/" if (existing_is_dir or entry.get("is_dir")) else name
@@ -1502,7 +1607,7 @@ class MainWindow(QMainWindow):
             msg = (f"{len(conflicts)} item(s) already exist in '{dest_name}':\n\n"
                    f"{shown}\n\n{question}")
 
-        box = QMessageBox(QMessageBox.Icon.Warning, "Download", msg, parent=self)
+        box = QMessageBox(QMessageBox.Icon.Warning, title, msg, parent=self)
         btn_overwrite = box.addButton("Overwrite", QMessageBox.ButtonRole.DestructiveRole)
         btn_skip = None
         if len(conflicts) < total_count:
@@ -1538,7 +1643,7 @@ class MainWindow(QMainWindow):
             name = (entry.get("name") or posixpath.basename(str(entry.get("path", "")).rstrip("/"))).strip("/")
             if not name:
                 continue
-            target_path = os.path.join(dest_dir, name)
+            target_path = os.path.join(dest_dir, local_name_for(name))
             if os.path.lexists(target_path):
                 conflicts.append((entry, name, os.path.isdir(target_path)))
         entries_to_download = list(remote_entries)
@@ -1570,53 +1675,8 @@ class MainWindow(QMainWindow):
         dest_pane = s.remote_pane if kind == "push" else s.host_pane
         dest_dir = target_dir or dest_pane.current_path
 
-        def enqueue(selected_entries: List[Dict[str, Any]]):
-            for entry in selected_entries:
-                s.worker.add_transfer(kind, entry["path"], dest_dir,
-                                      is_dir=bool(entry.get("is_dir")), size=int(entry.get("size") or 0))
-            s.transfer_widget.tabs.setCurrentIndex(0)
-
-        if kind != "pull":
-            enqueue(entries)
-            return
-
-        entries_copy = list(entries)
-
-        def preflight():
-            found = []
-            for entry in entries_copy:
-                name = (entry.get("name") or posixpath.basename(str(entry.get("path", "")).rstrip("/"))).strip("/")
-                if not name:
-                    continue
-                dst_path = posixpath.join(dest_dir, name)
-                st = s.host_conn.lstat(dst_path)
-                if st is not None:
-                    found.append((entry, name, stat.S_ISDIR(getattr(st, "st_mode", None) or 0)))
-            return found
-
-        def done(conflicts):
-            if s.closed or not s.conn.is_connected or not s.uses_host or not s.host_conn.is_connected:
-                return
-            selected = entries_copy
-            if conflicts:
-                choice = self._confirm_download_conflicts(
-                    conflicts, len(entries_copy), dest_dir, posix_dest=True
-                )
-                if choice == "cancel":
-                    return
-                if choice == "skip":
-                    conflict_paths = {e["path"] for e, _, _ in conflicts}
-                    selected = [e for e in entries_copy if e["path"] not in conflict_paths]
-                    if not selected:
-                        return
-            enqueue(selected)
-
-        def failed(msg):
-            if s.closed:
-                return
-            QMessageBox.warning(self, "Download", f"Could not check destination folder:\n{msg}")
-
-        run_async(preflight, on_result=done, on_error=failed, owner=s.host_pane)
+        self._send_after_check(kind, list(entries), dest_dir, s,
+                               s.conn if kind == "push" else s.host_conn, dest_pane)
 
     def _on_transfer_task_completed(self, task_id: str, s: Session):
         if s.closed:

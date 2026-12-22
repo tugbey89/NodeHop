@@ -506,7 +506,7 @@ class ConfigManager:
         for fz_s in parse_filezilla_sites():
             match = next((s for s in loaded if s.get("id") == fz_s.get("id")), None) or next(
                 (s for s in loaded
-                 if s.get("host") == fz_s.get("host") and s.get("username") == fz_s.get("username")), None)
+                 if _site_match_key(s) == _site_match_key(fz_s)), None)
             if match is not None:
                 # Fill an empty password of a password site only: a site the user switched
                 # to key authentication must not be switched back on every start.

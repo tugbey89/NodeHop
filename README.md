@@ -72,7 +72,7 @@
 * **Resumable Multi-Channel Transfer Queue:**
   - Non-blocking background queue with live progress bars, throughput (MB/s), and ETA.
   - Adaptive concurrency: large files (≥ 100 MB) transfer exclusively for peak speed; small files batch up to 10 in parallel. Interrupted transfers resume automatically from their byte offset.
-  - Downloads ask before replacing existing files or folders: **Overwrite**, **Skip existing** (when only some exist), or **Cancel**.
+  - Downloads and uploads ask before replacing existing files or folders: **Overwrite**, **Skip existing** (when only some exist), or **Cancel**.
   - Server-side operations (compress, extract, delete, copy, move) are tracked right alongside transfers.
 * **Built-In Interactive Terminal:**
   - Embedded terminal right inside the bottom panel supporting your remote server, a mounted left-side server, **and** a local shell on your computer — all switchable in one tab, with right-click menu, independent color schemes (**View → Terminal colors**) and an adjustable text size (**View → Terminal text size**, or `Ctrl++` / `Ctrl+-` / `Ctrl+0` and `Ctrl`+mouse wheel inside the terminal).

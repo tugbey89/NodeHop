@@ -143,15 +143,50 @@ def unique_copy_name(name: str, taken) -> str:
         n += 1
 
 
+class _NamesInFolder:
+    """``name in _NamesInFolder(folder)``, as the file system sees it: "Report.txt" is taken by
+    "report.txt" on Windows and macOS (a set of names said it was free, and the copy replaced it)."""
+
+    def __init__(self, folder: str):
+        self.folder = folder
+
+    def __contains__(self, name: str) -> bool:
+        return os.path.lexists(os.path.join(self.folder, name))
+
+
+def _writable_and_retry(func, path, exc_info):
+    """shutil.rmtree error handler: Windows does not delete read-only files (every object in a
+    .git folder is one), which left the folder half deleted."""
+    if sys.platform != "win32" or func not in (os.unlink, os.remove, os.rmdir) or os.path.islink(path):
+        raise exc_info[1] if isinstance(exc_info, tuple) else exc_info
+    os.chmod(path, stat.S_IWRITE)
+    func(path)
+
+
+def _delete_tree(path: str):
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_writable_and_retry)
+    else:
+        shutil.rmtree(path, onerror=_writable_and_retry)
+
+
+def _delete_file(path: str):
+    try:
+        os.remove(path)
+    except PermissionError as e:
+        _writable_and_retry(os.remove, path, e)
+
+
 def _copy_local_items(paths: List[str], dest_dir: str):
     """Copy files/folders into ``dest_dir``; returns (errors, created_names). Never overwrites."""
     errors = []
     created = []
     dest_real = os.path.realpath(dest_dir)
     try:
-        taken = set(os.listdir(dest_dir))
+        os.stat(dest_dir)
     except OSError as e:
         return [f"{dest_dir}: {e}"], created
+    taken = _NamesInFolder(dest_dir)
     for src in paths:
         name = os.path.basename(src.rstrip(os.sep + "/")) or src
         try:
@@ -165,7 +200,6 @@ def _copy_local_items(paths: List[str], dest_dir: str):
                     errors.append(f"{name}: cannot copy a folder into itself")
                     continue
             new_name = unique_copy_name(name, taken)
-            taken.add(new_name)
             target = os.path.join(dest_dir, new_name)
             if is_dir:
                 shutil.copytree(src, target, symlinks=True)
@@ -242,9 +276,9 @@ def _replace_local(src: str, target: str):
                       f"{os.path.basename(backup)})") from e
     try:
         if target_is_dir:
-            shutil.rmtree(backup)
+            _delete_tree(backup)
         else:
-            os.unlink(backup)
+            _delete_file(backup)
     except OSError as e:
         raise OSError(f"moved, but the replaced item could not be deleted; it is kept as "
                       f"{os.path.basename(backup)} ({e})") from e
@@ -928,10 +962,13 @@ class LocalPane(BrowserPane):
             QMessageBox.warning(self, "Invalid name", "Names cannot contain path separators.")
             return
         new_path = os.path.join(os.path.dirname(old_path), new_name)
-        if os.path.lexists(new_path):
-            QMessageBox.warning(self, "Rename", f"'{new_name}' already exists.")
-            return
         try:
+            # "File.txt" -> "file.txt": on Windows and macOS the new name "exists", but it is
+            # the same file. Only a listed name is really another one.
+            if os.path.lexists(new_path) and (new_name in os.listdir(os.path.dirname(old_path))
+                                              or not os.path.samestat(os.lstat(old_path), os.lstat(new_path))):
+                QMessageBox.warning(self, "Rename", f"'{new_name}' already exists.")
+                return
             os.rename(old_path, new_path)
             self.refresh()
         except OSError as e:
@@ -964,9 +1001,9 @@ class LocalPane(BrowserPane):
                         if not ok:
                             raise OSError("could not move it to the Trash (try 'Delete permanently')")
                     elif os.path.isdir(p) and not os.path.islink(p):
-                        shutil.rmtree(p)
+                        _delete_tree(p)
                     else:
-                        os.remove(p)
+                        _delete_file(p)
                 except OSError as e:
                     errors.append(f"{os.path.basename(p)}: {e}")
             return errors

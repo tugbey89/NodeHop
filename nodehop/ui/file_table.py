@@ -689,9 +689,17 @@ class FileTable(QTableView):
         self.setRowHidden(row, hidden)
 
     def _clear_hidden_rows(self):
-        for r in self._hidden_rows:
-            if r < self.rowCount():
-                self.setRowHidden(r, False)
+        if not self._hidden_rows:
+            return
+        # Without this Qt looks for what to repaint after every single row (0.8 s for 50 000)
+        updates = self.updatesEnabled()
+        self.setUpdatesEnabled(False)
+        try:
+            for r in self._hidden_rows:
+                if r < self.rowCount():
+                    self.setRowHidden(r, False)
+        finally:
+            self.setUpdatesEnabled(updates)
         self._hidden_rows.clear()
 
     def visible_row_count(self) -> int:

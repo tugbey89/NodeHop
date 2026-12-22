@@ -70,8 +70,11 @@ def _excepthook(exc_type, exc, tb):
     """
     global _showing_error
     text = "".join(traceback.format_exception(exc_type, exc, tb))
-    sys.stderr.write(text)
     _log_exception(text)
+    try:
+        sys.stderr.write(text)
+    except Exception:  # noqa: BLE001 - None under pythonw and in the Windows package
+        pass
     if exc_type is KeyboardInterrupt:
         QApplication.quit()
         return

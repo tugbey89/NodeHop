@@ -1,6 +1,10 @@
+import hashlib
 import os
+import platform
 import posixpath
+import re
 import stat
+import sys
 import time
 import uuid
 import errno
@@ -37,6 +41,55 @@ FINISHED_STATES = (COMPLETED, FAILED, CANCELLED)
 
 def _local_basename(path: str) -> str:
     return os.path.basename(path.rstrip(os.sep + "/")) or path
+
+
+_WIN_BAD_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_WIN_RESERVED = re.compile(r"^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)", re.IGNORECASE)
+
+
+def local_name_for(remote_path: str) -> str:
+    """Name a remote file or folder gets on this computer.
+
+    Always one plain name inside the target folder. Windows refuses some characters that are
+    fine on a server, and worse: "run_12:30.log" would write to a hidden stream of "run_12",
+    and "..\\x" would leave the folder. They are written as %XX (":" -> "%3A"), so two
+    different names never end up as the same file."""
+    name = posixpath.basename(remote_path.rstrip("/"))
+    if name in ("", ".", ".."):
+        return "_" if name else "root"
+    if sys.platform != "win32":
+        return name
+    safe = _WIN_BAD_CHARS.sub(lambda m: f"%{ord(m.group()):02X}", name)
+    if safe[-1] in ". ":  # Windows drops them silently
+        safe = f"{safe[:-1]}%{ord(safe[-1]):02X}"
+    if _WIN_RESERVED.match(safe):
+        safe = f"%{ord(safe[0]):02X}{safe[1:]}"
+    return safe
+
+
+def _host_id(conn) -> str:
+    """Which computer ``conn`` is connected to."""
+    site = getattr(conn, "current_site_info", None) or {}
+    return f"{site.get('host', '')}:{site.get('port', 22) or 22}" if isinstance(site, dict) else str(id(conn))
+
+
+def part_path_for(target: str, *source) -> str:
+    """The temporary file a transfer to ``target`` is written to. Its name carries a short hash
+    of the source (computer, path, size, modification time), so only the same, unchanged file
+    is ever resumed: a leftover of another file with the same name used to be continued into a
+    silent mix of both."""
+    tag = hashlib.sha1("|".join(str(x) for x in source).encode("utf-8", "surrogatepass")).hexdigest()[:8]
+    end = f".{tag}{PART_SUFFIX}"
+    cut = max(target.rfind("/"), target.rfind(os.sep)) + 1
+    folder, name = target[:cut], target[cut:]
+    while name and len((name + end).encode("utf-8", "surrogatepass")) > 255:  # file name limit
+        name = name[:-1]
+    return folder + name + end
+
+
+# Targets being written right now, over all tabs: two transfers to one file wait for each other
+_BUSY_TARGETS: set = set()
+_BUSY_COND = threading.Condition()
 
 
 class TransferCancelled(Exception):
@@ -81,6 +134,7 @@ class TransferTask:
         self.run = None  # token of the current run (set by the dispatcher)
         self._seq = 0  # position in the queue
         self.transient_failure = False  # failed on a network problem (retried after a reconnect)
+        self.part_path = ""  # temporary file of the last attempt
 
     @property
     def status(self) -> str:
@@ -134,7 +188,7 @@ class TransferWorker(QObject):
     - Files in between run up to ``max_concurrent`` (the setting) at once, alongside small ones.
     If the server refuses more SFTP channels, the worker lowers its limit to what it got.
     Transient network errors are retried automatically; downloads are written to a
-    temporary ``.nodehop-part`` file and only renamed when complete.
+    temporary ``.nodehop-part`` file and only renamed when complete (see part_path_for).
     """
     task_added = pyqtSignal(object)
     task_started = pyqtSignal(str)
@@ -476,52 +530,37 @@ class TransferWorker(QObject):
             return self.conn, self.peer
         return (self.conn,)
 
+    def _target_key(self, task: TransferTask) -> tuple:
+        """The file ``task`` writes, the same for every task that writes it."""
+        if task.type == "download":
+            path = os.path.join(task.dst_path, local_name_for(task.src_path))
+            return "local", os.path.normcase(os.path.abspath(path))
+        name = _local_basename(task.src_path) if task.type == "upload" else posixpath.basename(task.src_path.rstrip("/"))
+        return _host_id(self._task_conns(task)[-1]), task.dst_path.rstrip("/") + "/" + name
+
+    @contextmanager
+    def _own_target(self, task: TransferTask):
+        """Waits until no other transfer writes the same file, then keeps others away from it."""
+        key = self._target_key(task)
+        with _BUSY_COND:
+            while key in _BUSY_TARGETS:
+                if task.cancel_requested or not self.is_running:
+                    raise TransferCancelled()
+                _BUSY_COND.wait(0.2)
+            _BUSY_TARGETS.add(key)
+        try:
+            yield
+        finally:
+            with _BUSY_COND:
+                _BUSY_TARGETS.discard(key)
+                _BUSY_COND.notify_all()
+
     def _run_task(self, task: TransferTask, run=None):
         task.start_time = time.time()
         self.task_started.emit(task.id)
         try:
-            while True:
-                if task.cancel_requested:
-                    raise TransferCancelled()
-                conns = self._task_conns(task)
-                if not all(c is not None and c.is_connected for c in conns):
-                    raise ConnectionError("Not connected to server.")
-                task.attempts += 1
-                try:
-                    if task.type in RELAY_TYPES:
-                        with _dedicated_sftp(conns[0]) as src, _dedicated_sftp(conns[1]) as dst:
-                            task.transferred_size = 0
-                            self._exec_relay(task, src, dst, conns[0], conns[1])
-                        break
-                    sftp = self._acquire_sftp(task)
-                    shared = sftp is None
-                    broken = False
-                    try:
-                        if shared:
-                            if not self.conn.sftp:
-                                raise ConnectionError("Not connected to server.")
-                            with self.conn._lock:
-                                self._transfer(task, self.conn.sftp)
-                        else:
-                            self._transfer(task, sftp)
-                    except BaseException:
-                        broken = True
-                        raise
-                    finally:
-                        if not shared:
-                            with self._lock:
-                                self._sessions_held = max(0, self._sessions_held - 1)
-                            self.conn.release_sftp(sftp, broken=broken)
-                    break
-                except Exception as e:
-                    if task.cancel_requested or isinstance(e, (TransferCancelled, InterruptedError)):
-                        raise TransferCancelled() from e
-                    if task.attempts <= MAX_RETRIES and _is_transient(e) and all(c.check_alive() for c in conns):
-                        self.log_event.emit("WARNING", f"Retrying '{task.filename}' after error: {e}")
-                        time.sleep(1.0 * task.attempts)
-                        continue
-                    raise
-
+            with self._own_target(task):
+                self._run_attempts(task)
             task.status = COMPLETED
             task.transferred_size = task.total_size
             task.speed = 0.0
@@ -546,6 +585,50 @@ class TransferWorker(QObject):
             self.log_event.emit("ERROR", f"Transfer failed ({task.filename}): {task.error_msg}")
         finally:
             self._on_task_finished(task, run)
+
+    def _run_attempts(self, task: TransferTask):
+        """Transfers ``task``, again after a network error; raises when it did not work."""
+        while True:
+            if task.cancel_requested:
+                raise TransferCancelled()
+            conns = self._task_conns(task)
+            if not all(c is not None and c.is_connected for c in conns):
+                raise ConnectionError("Not connected to server.")
+            task.attempts += 1
+            try:
+                if task.type in RELAY_TYPES:
+                    with _dedicated_sftp(conns[0]) as src, _dedicated_sftp(conns[1]) as dst:
+                        task.transferred_size = 0
+                        self._exec_relay(task, src, dst, conns[0], conns[1])
+                    break
+                sftp = self._acquire_sftp(task)
+                shared = sftp is None
+                broken = False
+                try:
+                    if shared:
+                        if not self.conn.sftp:
+                            raise ConnectionError("Not connected to server.")
+                        with self.conn._lock:
+                            self._transfer(task, self.conn.sftp)
+                    else:
+                        self._transfer(task, sftp)
+                except BaseException:
+                    broken = True
+                    raise
+                finally:
+                    if not shared:
+                        with self._lock:
+                            self._sessions_held = max(0, self._sessions_held - 1)
+                        self.conn.release_sftp(sftp, broken=broken)
+                break
+            except Exception as e:
+                if task.cancel_requested or isinstance(e, (TransferCancelled, InterruptedError)):
+                    raise TransferCancelled() from e
+                if task.attempts <= MAX_RETRIES and _is_transient(e) and all(c.check_alive() for c in conns):
+                    self.log_event.emit("WARNING", f"Retrying '{task.filename}' after error: {e}")
+                    time.sleep(1.0 * task.attempts)
+                    continue
+                raise
 
     def _make_callback(self, task: TransferTask):
         last = {"t": time.time(), "b": 0}
@@ -575,6 +658,16 @@ class TransferWorker(QObject):
             self._exec_upload(task, sftp)
         else:
             self._exec_download(task, sftp)
+
+    @staticmethod
+    def _drop_old_part(task: TransferTask, part_path: str, remove):
+        """The source changed since the last attempt of ``task``: its old part is of no use."""
+        old, task.part_path = task.part_path, part_path
+        if old and old != part_path:
+            try:
+                remove(old)
+            except Exception:  # noqa: BLE001 - only leftovers
+                pass
 
     RESUME_CHUNK = 256 * 1024
     PREFETCH_MAX_REQUESTS = 64
@@ -620,10 +713,12 @@ class TransferWorker(QObject):
             pass
 
         cb = self._make_callback(task)
-        # Written to "<name>.nodehop-part" and renamed when complete: an interrupted upload
+        # Written to a ".nodehop-part" file and renamed when complete: an interrupted upload
         # never leaves a truncated file under the real name, and an existing (older, shorter)
         # file is never mistaken for a partial upload and "resumed" into a corrupt mix.
-        part_path = remote_path + PART_SUFFIX
+        part_path = part_path_for(remote_path, platform.node(), os.path.abspath(local_path),
+                                  lst.st_size, lst.st_mtime)
+        self._drop_old_part(task, part_path, sftp.remove)
 
         resume_offset = 0
         try:
@@ -687,7 +782,10 @@ class TransferWorker(QObject):
             # Every caller passes the destination folder: when it is gone (deleted while the
             # file waited in the queue), never write a file under the folder's name
             raise IOError(errno.ENOENT, f"Local folder not found: {local_path}")
-        local_path = os.path.join(local_path, os.path.basename(remote_path.rstrip("/")))
+        name = local_name_for(remote_path)
+        if name != posixpath.basename(remote_path.rstrip("/")):
+            self.log_event.emit("INFO", f"'{task.filename}' is not a valid file name here; saved as '{name}'.")
+        local_path = os.path.join(local_path, name)
 
         remote_mtime = None
         try:
@@ -699,12 +797,14 @@ class TransferWorker(QObject):
             pass
 
         os.makedirs(os.path.dirname(local_path) or ".", exist_ok=True)
-        part_path = local_path + PART_SUFFIX
+        part_path = part_path_for(local_path, _host_id(self.conn), remote_path, task.total_size, remote_mtime)
+        self._drop_old_part(task, part_path, os.remove)
         cb = self._make_callback(task)
 
-        # Check for resumable download (ignore partial files older than the remote source)
+        # Check for resumable download (ignore partial files older than the remote source, and
+        # never resume when the server does not tell the time: the file may be another one)
         resume_offset = 0
-        if os.path.exists(part_path) and task.total_size > 0:
+        if remote_mtime and os.path.exists(part_path) and task.total_size > 0:
             try:
                 pst = os.stat(part_path)
                 stale = bool(remote_mtime and pst.st_mtime and remote_mtime > pst.st_mtime + 2)
@@ -776,13 +876,14 @@ class TransferWorker(QObject):
             pass
 
         # Same ".nodehop-part" + rename scheme as uploads: never a truncated file under the real name
-        part_path = dst_path + PART_SUFFIX
+        part_path = part_path_for(dst_path, _host_id(src_conn), src_path, task.total_size, sst.st_mtime)
+        self._drop_old_part(task, part_path, dst_sftp.remove)
         resume_offset = 0
         try:
             part_st = dst_sftp.stat(part_path)
             part_size = part_st.st_size or 0
             stale = bool(part_st.st_mtime and sst.st_mtime and sst.st_mtime > part_st.st_mtime + 2)
-            if not stale and 0 < part_size < task.total_size:
+            if sst.st_mtime and not stale and 0 < part_size < task.total_size:
                 resume_offset = part_size
         except IOError:
             pass
@@ -966,8 +1067,7 @@ class TransferWorker(QObject):
                 return 0
             visited.add(real)
 
-            dir_name = posixpath.basename(src.rstrip("/")) or src
-            target_local_dir = os.path.join(dst, dir_name)
+            target_local_dir = os.path.join(dst, local_name_for(src))
             os.makedirs(target_local_dir, exist_ok=True)
 
             for item in items:

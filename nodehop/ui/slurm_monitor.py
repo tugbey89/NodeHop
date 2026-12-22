@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import sys
 import threading
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, Iterable, List, Optional, Set, Tuple
 
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
@@ -113,6 +113,83 @@ def _slurm_seconds(text: str) -> int:
         return secs + (int(days) * 86400 if days else 0)
     except ValueError:
         return -1
+
+
+# ----------------------------------------------------------------------------- job arrays
+# squeue lists the waiting tasks of an array as one line, "500_[1-4]". When task 1 starts, the
+# line turns into "500_[2-4]" plus "500_1": the old id is gone although nothing has ended.
+_ARRAY_ID = re.compile(r"^(\d+)_(?:(\d+)|\[([^\]]*)\])$")
+
+
+def array_tasks(job_id: str) -> Optional[Tuple[str, Optional[Set[int]]]]:
+    """"500_[1-3,7%2]" -> ("500", {1, 2, 3, 7}), "500_4" -> ("500", {4}); None for other jobs.
+    The set is None when squeue cut a long list short ("500_[1,3,5,...]")."""
+    m = _ARRAY_ID.match(job_id or "")
+    if m is None:
+        return None
+    base, single, expr = m.groups()
+    if single is not None:
+        return base, {int(single)}
+    tasks: Set[int] = set()
+    for part in expr.split("%")[0].split(","):
+        r = re.match(r"^(\d+)(?:-(\d+)(?::(\d+))?)?$", part.strip())
+        if r is None:
+            return base, None
+        first = int(r.group(1))
+        tasks.update(range(first, int(r.group(2) or first) + 1, max(1, int(r.group(3) or 1))))
+    return base, tasks
+
+
+def _array_id(base: str, tasks: Iterable[int]) -> str:
+    """The opposite of array_tasks: "500", {1, 2, 3, 7} -> "500_[1-3,7]"."""
+    runs: List[List[int]] = []
+    for t in sorted(tasks):
+        if runs and t == runs[-1][1] + 1:
+            runs[-1][1] = t
+        else:
+            runs.append([t, t])
+    return f"{base}_[" + ",".join(str(a) if a == b else f"{a}-{b}" for a, b in runs) + "]"
+
+
+def _is_task_group(job_id: str) -> bool:
+    return "_[" in job_id
+
+
+ARRAY_SPLIT_MAX = 20  # more tasks leaving the queue at once are followed as one group
+
+
+def really_gone(gone: Dict[str, Dict[str, Any]], current: Iterable[str]) -> Dict[str, Dict[str, Any]]:
+    """``gone`` (jobs whose id squeue no longer lists) without array tasks that are still in
+    ``current`` under another id. What is left of an array line comes as its single tasks, or
+    as one smaller group when there are many."""
+    listed: Dict[str, Optional[Set[int]]] = {}
+    for jid in current:
+        arr = array_tasks(jid)
+        if arr is not None:
+            base, tasks = arr
+            known = listed.get(base, set())
+            listed[base] = None if tasks is None or known is None else known | tasks
+    out: Dict[str, Dict[str, Any]] = {}
+    for jid, job in gone.items():
+        arr = array_tasks(jid)
+        if arr is None or arr[0] not in listed and not _is_task_group(jid):
+            out[jid] = job
+            continue
+        base, tasks = arr
+        alive = listed.get(base, set())
+        if tasks is None or alive is None:
+            if base not in listed:
+                out[jid] = job  # nothing of the array is listed any more
+            continue
+        left = tasks - alive
+        if len(left) > ARRAY_SPLIT_MAX:
+            new = _array_id(base, left)
+            out[new] = job if new == jid else {**job, "id": new}
+        else:
+            for t in sorted(left):
+                new = f"{base}_{t}"
+                out[new] = job if new == jid else {**job, "id": new}
+    return out
 
 
 class _CycleButton(QPushButton):
@@ -437,12 +514,16 @@ class SlurmJobMonitorWidget(QWidget):
         origin = self._origin
         gen = self._conn_gen
         ids = [j["id"] for j in ask]
+        # a group of array tasks is asked for by the array's own number
+        asked = list(dict.fromkeys(i.split("_")[0] if _is_task_group(i) else i for i in ids))
 
         def work():
             outs = []
-            for i in range(0, len(ids), self.SACCT_BATCH):
-                part = ",".join(ids[i:i + self.SACCT_BATCH])
-                cmd = f"sacct -j {shlex.quote(part)} -X -n -P -o JobID,State,Elapsed 2>/dev/null"
+            for i in range(0, len(asked), self.SACCT_BATCH):
+                part = ",".join(asked[i:i + self.SACCT_BATCH])
+                # (no "2>/dev/null": csh / tcsh as login shell does not know it, and stderr
+                # comes separately anyway)
+                cmd = f"sacct -j {shlex.quote(part)} -X -n -P -o JobID,State,Elapsed"
                 _code, out, _err = self.conn.exec_command(cmd, timeout=20)
                 outs.append(out or "")
             return "\n".join(outs)
@@ -462,7 +543,7 @@ class SlurmJobMonitorWidget(QWidget):
                 if jid in self._prev_jobs:
                     self._unconfirmed.pop(jid, None)
                     continue  # back in squeue meanwhile: it never ended
-                row = rows.get(jid) or next((v for k, v in rows.items() if k.startswith(jid + "_")), None)
+                row = self._sacct_row(rows, jid)
                 state = row[0].split()[0] if row and row[0] else ""  # "CANCELLED by 123"
                 elapsed = row[1] if row and len(row) > 1 else ""
                 if state.upper() in UNFINISHED_STATES:
@@ -489,6 +570,29 @@ class SlurmJobMonitorWidget(QWidget):
                 self._checking.difference_update(ids)
 
         run_async(work, on_result=done, on_error=failed, owner=self)
+
+    @staticmethod
+    def _sacct_row(rows: Dict[str, List[str]], jid: str) -> Optional[List[str]]:
+        """sacct's [state, elapsed] for ``jid``. Array tasks may be reported in groups cut
+        differently from squeue's; for a group the state that matters most counts."""
+        row = rows.get(jid) or next((v for k, v in rows.items() if k.startswith(jid + "_")), None)
+        arr = array_tasks(jid)
+        if row or arr is None:
+            return row
+        hits = []
+        for k, v in rows.items():
+            other = array_tasks(k)
+            if (v and v[0] and other is not None and other[0] == arr[0]
+                    and (arr[1] is None or other[1] is None or arr[1] & other[1])):
+                hits.append(v)
+        if not hits:
+            return None
+
+        def weight(v):
+            state = v[0].split()[0].upper()
+            return 0 if state in UNFINISHED_STATES else (2 if state == "COMPLETED" else 1)
+        best = min(hits, key=weight)
+        return [best[0]] if _is_task_group(jid) else best  # (one task's time says nothing about a group)
 
     def _finish_job(self, job: Dict[str, str], state: str, elapsed: str = ""):
         self._finish_jobs([(job, state, elapsed)])
@@ -529,6 +633,20 @@ class SlurmJobMonitorWidget(QWidget):
         levels = {_state_level(d["state"]) for d in new}
         level = "error" if "error" in levels else ("success" if levels == {"success"} else "info")
         self.job_finished_notification.emit(title, msg, level)
+        self.notification_requested.emit(title, msg)
+        self._send_system_notification(title, msg)
+
+    def _announce_all_started(self, jobs: List[Dict[str, str]]):
+        if len(jobs) <= self.ANNOUNCE_EACH:
+            for job in jobs:
+                self._announce_started(job)
+            return
+        title = f"{len(jobs)} SLURM jobs started"
+        lines = [f"{j['id']}  {j.get('name') or ''}" for j in jobs[:8]]
+        if len(jobs) > 8:
+            lines.append(f"…and {len(jobs) - 8} more")
+        msg = "\n".join(lines)
+        self.job_started_notification.emit(title, msg, "info")
         self.notification_requested.emit(title, msg)
         self._send_system_notification(title, msg)
 
@@ -573,6 +691,9 @@ class SlurmJobMonitorWidget(QWidget):
         skip = set(current_jobs) | set(self._finished) | set(self._notified)
         gone = {jid: dict(j) for jid, j in (base.get("jobs") or {}).items()
                 if isinstance(j, dict) and jid not in skip}
+        gone = {jid: j for jid, j in really_gone(gone, current_jobs).items() if jid not in skip}
+        # groups of array tasks: tasks sacct tells about one by one are taken out of them
+        groups = {jid: set(array_tasks(jid)[1] or ()) for jid in gone if _is_task_group(jid)}
         since_epoch = int(float(seen_at)) - 120  # a little overlap for clock differences
         origin = self._origin
         gen = self._conn_gen
@@ -602,6 +723,12 @@ class SlurmJobMonitorWidget(QWidget):
                 jid, name, state, elapsed, end = (p.strip() for p in parts[:5])
                 workdir = parts[5].strip() if len(parts) > 5 else ""
                 state = state.split()[0] if state else ""
+                arr = array_tasks(jid)
+                for g, tasks in list(groups.items()) if arr else ():
+                    if g == jid:
+                        del groups[g]  # told about as a whole: handled like any job below
+                    elif g.split("_")[0] == arr[0]:
+                        tasks -= arr[1] or tasks
                 if not jid or jid in skip:
                     continue
                 if state.upper() in UNFINISHED_STATES:
@@ -616,6 +743,11 @@ class SlurmJobMonitorWidget(QWidget):
                     job["workdir"] = workdir
                 job["_end"] = end
                 gone[jid] = job
+            for g, tasks in groups.items():
+                job = gone.pop(g, None)
+                if job is not None and tasks:
+                    left = _array_id(g.split("_")[0], tasks)
+                    gone[left] = {**job, "id": left}
             finish(gone)
 
         def finish(jobs: Dict[str, Dict[str, Any]]):
@@ -747,7 +879,8 @@ class SlurmJobMonitorWidget(QWidget):
         gen = self._conn_gen
         origin = self._origin
 
-        cmd = "squeue -u $USER -o '%i|%j|%P|%u|%T|%M|%D|%R|%Z' 2>&1"
+        # No "2>&1": csh / tcsh as login shell takes the 2 for a user name and writes a file "1"
+        cmd = "squeue -u $USER -o '%i|%j|%P|%u|%T|%M|%D|%R|%Z'"
 
         def work():
             code, out, err = self.conn.exec_command(cmd, timeout=self.SQUEUE_TIMEOUT)
@@ -759,7 +892,7 @@ class SlurmJobMonitorWidget(QWidget):
             self._is_refreshing = False
             self.btn_refresh.setEnabled(True)
             code, out, err = res
-            self._parse_and_display_jobs(out, exit_code=code)
+            self._parse_and_display_jobs(f"{out}\n{err}" if err else out, exit_code=code)
 
         def failed(msg):
             if gen != self._conn_gen or origin != self._origin or not self.conn.is_connected:
@@ -827,12 +960,26 @@ class SlurmJobMonitorWidget(QWidget):
         gone = {jid: info for jid, info in self._prev_jobs.items() if jid not in current_jobs}
         for jid, info in self._unconfirmed.items():
             gone.setdefault(jid, info)
-        for jid, prev_info in self._prev_jobs.items():
-            if jid in current_jobs:
-                curr_state = current_jobs[jid]["state"]
-                prev_state = prev_info.get("state", "")
-                if prev_state in ("PENDING", "CONFIGURING") and curr_state == "RUNNING":
-                    self._announce_started(current_jobs[jid])
+        gone = {jid: info for jid, info in really_gone(gone, current_jobs).items() if jid not in self._finished}
+        for jid in [j for j in self._unconfirmed if j not in gone]:
+            self._unconfirmed.pop(jid)  # an array group now followed under another id
+            self._gone_misses.pop(jid, None)
+        waiting = [array_tasks(jid) for jid, info in self._prev_jobs.items()
+                   if _is_task_group(jid) and info.get("state") in ("PENDING", "CONFIGURING")]
+        waiting = {arr[0]: arr[1] for arr in waiting if arr is not None}
+        started = []
+        for jid, job in current_jobs.items():
+            if job["state"] != "RUNNING":
+                continue
+            arr = array_tasks(jid)
+            if jid in self._prev_jobs:
+                if self._prev_jobs[jid].get("state", "") in ("PENDING", "CONFIGURING"):
+                    started.append(job)
+            elif arr is not None and arr[0] in waiting:
+                tasks = waiting[arr[0]]
+                if tasks is None or (arr[1] and arr[1] <= tasks):
+                    started.append(job)
+        self._announce_all_started(started)
 
         first, self._first_refresh = self._first_refresh, False
         self._prev_jobs = current_jobs
@@ -1120,7 +1267,7 @@ class SlurmJobMonitorWidget(QWidget):
         # squeue gave no %Z (old SLURM, or the list came from elsewhere): ask scontrol
         gen = self._conn_gen
         origin = self._origin
-        cmd = f"scontrol show job {shlex.quote(job_id)} 2>&1"
+        cmd = f"scontrol show job {shlex.quote(job_id)}"
 
         def work():
             _code, out, _err = self.conn.exec_command(cmd, timeout=8)
@@ -1161,11 +1308,11 @@ class SlurmJobMonitorWidget(QWidget):
         job_id = item.text()
         gen = self._conn_gen
         origin = self._origin
-        cmd = f"scontrol show job {shlex.quote(job_id)} 2>&1"
+        cmd = f"scontrol show job {shlex.quote(job_id)}"
 
         def work():
-            _code, out, _err = self.conn.exec_command(cmd, timeout=8)
-            return out
+            _code, out, err = self.conn.exec_command(cmd, timeout=8)
+            return out if out.strip() else err
 
         def done(details):
             if gen != self._conn_gen or origin != self._origin:

@@ -1,8 +1,13 @@
 import re
-from PyQt6.QtGui import QSyntaxHighlighter, QTextCharFormat, QColor, QFont
-from PyQt6.QtCore import QRegularExpression
+import time
+from contextlib import contextmanager
+
+from PyQt6.QtGui import QSyntaxHighlighter, QTextCharFormat, QTextCursor, QColor, QFont
+from PyQt6.QtCore import QRegularExpression, QTimer
 
 MAX_HIGHLIGHT_LINE_LEN = 8192
+LAZY_FROM_CHARS = 300_000  # longer texts are colored in slices: all at once froze the window for seconds
+SLICE_SECONDS = 0.012
 
 
 class CodeHighlighter(QSyntaxHighlighter):
@@ -17,6 +22,12 @@ class CodeHighlighter(QSyntaxHighlighter):
         self.is_dark = is_dark
         self.highlighting_rules = []
         self._token_re = None
+        self.quiet_widget = None  # its signals (textChanged) are held back while only colors change
+        self._skip = False  # a long text is being loaded: colored afterwards
+        self._next = None  # QTextCursor: the text from here on is not colored yet
+        self._slice_timer = QTimer(self)
+        self._slice_timer.setInterval(0)
+        self._slice_timer.timeout.connect(self._color_slice)
         self._init_styles()
         self._build_rules()
 
@@ -24,7 +35,53 @@ class CodeHighlighter(QSyntaxHighlighter):
         self.is_dark = is_dark
         self._init_styles()
         self._build_rules()
-        self.rehighlight()
+        if self.document().characterCount() > LAZY_FROM_CHARS:
+            self._color_later()
+            return
+        with self._quiet():
+            self.rehighlight()
+
+    # ----------------------------------------------------------- long texts
+    @contextmanager
+    def loading(self, chars: int):
+        """Around setPlainText(): a long text shows at once and gets its colors in slices."""
+        self._slice_timer.stop()
+        self._next = None
+        self._skip = chars > LAZY_FROM_CHARS
+        try:
+            yield
+        finally:
+            if self._skip:
+                self._skip = False
+                self._color_later()
+
+    @contextmanager
+    def _quiet(self):
+        w = self.quiet_widget
+        was = w.blockSignals(True) if w is not None else False
+        try:
+            yield
+        finally:
+            if w is not None:
+                w.blockSignals(was)
+
+    def _color_later(self):
+        self._next = QTextCursor(self.document())  # (moves along when text before it is edited)
+        self._slice_timer.start()
+
+    def _color_slice(self):
+        if self.document() is None or self._next is None:
+            self._slice_timer.stop()
+            return
+        block, self._next, start = self._next.block(), None, time.perf_counter()
+        with self._quiet():
+            while block.isValid() and time.perf_counter() - start < SLICE_SECONDS:
+                self.rehighlightBlock(block)
+                block = block.next()
+        if block.isValid():
+            self._next = QTextCursor(block)
+        else:
+            self._slice_timer.stop()
 
     def _init_styles(self):
         # Color palette adapting to dark/light backgrounds
@@ -182,8 +239,10 @@ class CodeHighlighter(QSyntaxHighlighter):
         self._token_re = QRegularExpression("|".join(token_parts))
 
     def highlightBlock(self, text):
-        if not text or len(text) > MAX_HIGHLIGHT_LINE_LEN:
+        if self._skip or not text or len(text) > MAX_HIGHLIGHT_LINE_LEN:
             return
+        if self._next is not None and self.currentBlock().position() >= self._next.position():
+            return  # its slice comes
         for pattern, fmt in self.highlighting_rules:
             match_iterator = pattern.globalMatch(text)
             while match_iterator.hasNext():
