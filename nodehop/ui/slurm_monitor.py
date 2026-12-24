@@ -263,6 +263,7 @@ class SlurmJobMonitorWidget(QWidget):
     # A pending job started running while connected: title, message, level
     job_started_notification = pyqtSignal(str, str, str)
     open_folder_requested = pyqtSignal(str)  # remote path of a job's working directory
+    analyze_folder_requested = pyqtSignal(str)  # plot the values of the job's output files
     open_terminal_requested = pyqtSignal(str)  # open the built-in SSH Terminal in that folder
     open_desktop_terminal_requested = pyqtSignal(str)  # open a desktop terminal in that folder
 
@@ -1228,6 +1229,8 @@ class SlurmJobMonitorWidget(QWidget):
         self.table.selectRow(row)
         menu = QMenu(self)
         menu.addAction("📂 Go to Job Folder", self._open_selected_job_folder)
+        menu.addAction("📈 Analyze Job Folder",
+                       lambda: self._with_selected_workdir(self.analyze_folder_requested.emit))
         menu.addAction("💻 Open in SSH Terminal",
                        lambda: self._with_selected_workdir(self.open_terminal_requested.emit))
         menu.addAction("🖥️ Open in Desktop Terminal",

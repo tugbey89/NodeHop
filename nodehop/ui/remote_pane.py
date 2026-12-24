@@ -15,6 +15,7 @@ from nodehop.ui.async_utils import run_async
 from nodehop.ui.file_editor_dialog import FileEditorDialog
 from nodehop.ui.head_tail_dialog import open_head_tail
 from nodehop.ui.quick_look_dialog import ImagePreviewDialog, DataTableDialog
+from nodehop.ui.analysis_dialog import open_analysis
 from nodehop.ui.live_log_dialog import LiveLogDialog
 from nodehop.ui.file_table import (
     AUTO_REFRESH_MS,
@@ -515,6 +516,7 @@ class RemotePane(BrowserPane):
                     if _is_archive(e["name"]):
                         self.add_menu_action(menu, "Extract Archive Here (Remote)", "folder", lambda: self._extract_remote_archive(e))
                 self.add_menu_action(menu, "Rename", "rename", lambda: self.rename_entry(e), "F2")
+            self.add_analysis_action(menu, selected)
             self.add_selected_size_action(menu, selected)
 
             compress_menu = menu.addMenu(icons.icon("archive", theme.current()["text_muted"]), "Compress (Remote)")
@@ -539,6 +541,8 @@ class RemotePane(BrowserPane):
         self.add_menu_action(menu, "Jump to terminal folder", "compass", self.sync_with_terminal_path, "Ctrl+G")
         self.add_menu_action(menu, "Copy current path", "copy",
                              lambda: QApplication.clipboard().setText(self.current_path))
+        if not selected:
+            self.add_analysis_action(menu, selected)
         self.add_folder_size_actions(menu)
         self.add_menu_action(menu, "Refresh", "refresh", self.refresh, "F5")
 
@@ -566,6 +570,10 @@ class RemotePane(BrowserPane):
         if self.conn.is_connected:
             open_head_tail(file_path, is_remote=True, sftp_conn=self.conn, parent=self.window(), mode=mode,
                            on_edit=self.open_file_editor)
+
+    def open_analysis(self, path: str, is_dir: bool):
+        if self.conn.is_connected:
+            open_analysis(path, is_dir, sftp_conn=self.conn, parent=self.window())
 
     def open_live_log(self, remote_path: str):
         dlg = LiveLogDialog(remote_path, self.conn, parent=self.window())

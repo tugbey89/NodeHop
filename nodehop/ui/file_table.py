@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import QMimeDatabase
 
+from nodehop.output_values import kind_by_name
 from nodehop.ui import icons, theme
 from nodehop.ui.async_utils import call_later, run_async
 from nodehop.ui.path_bar import PathBar
@@ -1636,6 +1637,21 @@ class BrowserPane(QFrame):
         if folders:
             text = "Calculate folder size" if len(folders) == 1 else f"Calculate size of {len(folders)} folders"
             self.add_menu_action(menu, text, "info", lambda: self.calculate_dir_sizes(folders))
+
+    # ----------------------------------------------------------- analysis of calculations
+    def add_analysis_action(self, menu: QMenu, selected: List[Dict[str, Any]]):
+        """Plots the values inside output files: of the selected file, or of a folder's calculation."""
+        if not selected:
+            self.add_menu_action(menu, "Analyze this folder", "chart", lambda: self.open_analysis(self.current_path, True))
+        elif len(selected) == 1 and selected[0].get("name") != "..":
+            e = selected[0]
+            if e["is_dir"]:
+                self.add_menu_action(menu, "Analyze folder", "chart", lambda: self.open_analysis(e["path"], True))
+            elif kind_by_name(e["name"]):
+                self.add_menu_action(menu, "Analyze (plot values)", "chart", lambda: self.open_analysis(e["path"], False))
+
+    def open_analysis(self, path: str, is_dir: bool):
+        """Implemented per pane."""
 
     def add_folder_size_actions(self, menu: QMenu):
         folders = [e for e in self.table.entries if e.get("is_dir")]

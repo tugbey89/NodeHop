@@ -266,6 +266,8 @@ class MainWindow(QMainWindow):
             for side in ("right", "left"):
                 mon = tw.slurm_box.monitor(side)
                 mon.open_folder_requested.connect(lambda p, s=s, d=side: self._open_job_folder(p, s, d))
+                mon.analyze_folder_requested.connect(
+                    lambda p, s=s, d=side: self._job_side(s, d)[1].open_analysis(p, True))
                 mon.open_terminal_requested.connect(lambda p, s=s, d=side: self._open_job_in_terminal(p, s, d))
                 mon.open_desktop_terminal_requested.connect(
                     lambda p, s=s, d=side: self._open_job_in_desktop_terminal(p, s, d))

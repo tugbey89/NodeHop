@@ -62,6 +62,10 @@
   - Press **`Space`** for instant preview of images (PNG, JPG, GIF, WebP, SVG, BMP, ICO with zoom/fit), tabular files (CSV, TSV, tabular DAT with numeric sorting and search) and text files.
   - Text files of any size: the whole file, or **Head / Tail** with a typed line count (like `head -n 100` / `tail -n 100`), read straight from the file (local or remote) without loading all of it. Large files open in Head; **Edit** (`F4`) opens the editor for files up to 20 MB.
   - Right-click any remote `.log`, `.out`, or `.err` file to stream live output with auto-scroll and pause/resume.
+* **Analysis of Calculations (plot the values in output files):**
+  - Right-click a file → **Analyze (plot values)**, a folder → **Analyze folder**, or a SLURM job → **Analyze Job Folder**: energy, forces, temperature, pressure, stress, cell, magnetic moment and electronic convergence are found, listed with their last value and plotted. Click the ones you want to see together; point at the plot to read a step.
+  - Reads `OUTCAR`, `OSZICAR`, `vasprun.xml`, `XDATCAR` (mean square displacement), `pw.x` output, `log.lammps` and `thermo.out`, on this computer and on servers. On a server the file is searched there and only the values travel, so outputs of several GB are no problem.
+  - A short summary (steps, last energy, largest force, whether a relaxation has converged), **Live** for running jobs, and **Save CSV…** / **Save picture…** (PNG, SVG).
 * **Remote Archive & Extract:**
   - Compress selected remote files/folders into `.tar.gz` or `.zip` directly on the server, or extract archives in place with one click.
 * **One-Click Terminal & File Manager Sync (`Ctrl+G` / `Ctrl+L`):**

@@ -16,6 +16,7 @@ from nodehop.ui import theme
 from nodehop.ui.async_utils import call_later, run_async
 from nodehop.ui.file_editor_dialog import FileEditorDialog
 from nodehop.ui.head_tail_dialog import open_head_tail
+from nodehop.ui.analysis_dialog import open_analysis
 from nodehop.ui.quick_look_dialog import ImagePreviewDialog, DataTableDialog
 from nodehop.ui.file_table import (
     MIME_GNOME_COPIED, MIME_LOCAL, MIME_REMOTE, MIME_REMOTE_ORIGIN, BrowserPane, decode_entries, listing_signature,
@@ -765,6 +766,7 @@ class LocalPane(BrowserPane):
                     self.add_menu_action(menu, "Edit", "edit", lambda: self.open_file_editor(e["path"]), "F4")
                 self.add_menu_action(menu, "Open with default app", "external", lambda: self._open_file(e["path"]))
                 self.add_menu_action(menu, "Rename", "rename", lambda: self.rename_entry(e), "F2")
+            self.add_analysis_action(menu, selected)
             self.add_selected_size_action(menu, selected)
             if len(selected) == 1 and selected[0]["is_dir"]:
                 d = selected[0]["path"]
@@ -788,6 +790,8 @@ class LocalPane(BrowserPane):
         self.add_menu_action(menu, "Open this folder in file manager", "external", lambda: self.open_in_file_manager())
         self.add_menu_action(menu, "Open terminal here", "terminal", self._open_terminal_here)
         self.add_menu_action(menu, "Jump to file manager folder", "compass", self.sync_with_open_folder, "Ctrl+L")
+        if not selected:
+            self.add_analysis_action(menu, selected)
         self.add_folder_size_actions(menu)
         self.add_menu_action(menu, "Refresh", "refresh", self.refresh, "F5")
 
@@ -821,6 +825,9 @@ class LocalPane(BrowserPane):
         """Read-only look at a text file: whole, or its head / tail (any size); Edit opens F4."""
         open_head_tail(file_path, is_remote=False, parent=self.window(), mode=mode,
                        on_edit=self.open_file_editor)
+
+    def open_analysis(self, path: str, is_dir: bool):
+        open_analysis(path, is_dir, parent=self.window())
 
     def _on_editor_saved(self, _path: str, _is_remote: bool):
         self.refresh()
