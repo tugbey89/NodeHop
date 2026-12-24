@@ -1,3 +1,4 @@
+import gc
 import os
 import posixpath
 import re
@@ -177,6 +178,9 @@ class MainWindow(QMainWindow):
         from nodehop.ui.embedded_terminal import WEBENGINE_AVAILABLE
         if not WEBENGINE_AVAILABLE:
             return
+        # Python 3.10 crashed when it collected garbage while this module was being loaded
+        collecting = gc.isenabled()
+        gc.disable()
         try:
             from PyQt6.QtQuickWidgets import QQuickWidget as AnchorWidget
         except ImportError:
@@ -184,6 +188,9 @@ class MainWindow(QMainWindow):
                 from PyQt6.QtOpenGLWidgets import QOpenGLWidget as AnchorWidget
             except ImportError:
                 return
+        finally:
+            if collecting:
+                gc.enable()
         self._gl_anchor = AnchorWidget(self)
         self._gl_anchor.setFixedSize(1, 1)
         self._gl_anchor.hide()
