@@ -133,6 +133,12 @@ class ShellSource(ov.RemoteSource):
     def __init__(self, conn=None):
         super().__init__(conn or local_shell_connection())
 
+    def join(self, folder, name):  # (on Windows these are no server paths)
+        return self._files.join(folder, name)
+
+    def split(self, path):
+        return self._files.split(path)
+
     def stat(self, path):
         return self._files.stat(path)
 
@@ -278,7 +284,7 @@ class TestReading(Base):
         path = write(self.tmp, "OSZICAR", "a" * 10000 + "\n")
         src = ov.LocalSource()
         src.read_whole(path)
-        with open(path, "a") as f:
+        with open(path, "a", newline="\n") as f:
             f.write("new\n")
         with patch.object(src, "read_range", wraps=src.read_range) as rr:
             self.assertTrue(src.read_whole(path).endswith("a\nnew\n"))
@@ -345,7 +351,7 @@ class TestWindow(Base):
         dlg.choose(["T"])
         with patch.object(ad, "LIVE_SECONDS", 0.05):
             dlg.chk_live.setChecked(True)
-            with open(path, "a") as f:
+            with open(path, "a", newline="\n") as f:
                 f.write(outcar_step(3, -12.0, 320, 0.1))
             self.assertTrue(wait_until(lambda: len(dlg.chart.series[0]["y"]) == 3))
             dlg.chk_live.setChecked(False)
