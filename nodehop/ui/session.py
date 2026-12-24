@@ -153,6 +153,8 @@ class Session:
         self.refresh_remote_timer.deleteLater()
         self.refresh_local_timer.deleteLater()
         self.refresh_host_timer.deleteLater()
+        for pane in (self.local_pane, self.remote_pane, self.host_pane):
+            pane.stop_search()
         self.host_pane.set_auto_refresh(False)
         self.remote_pane.set_auto_refresh(False)
         self.local_pane.set_auto_refresh(False)

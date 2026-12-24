@@ -402,6 +402,20 @@ class TestRemotePane(TreeTest):
         self.assertEqual((self.pane._results, self.pane.filter_edit.text(), self.pane.table.rowCount()), (None, "", 0))
 
 
+class TestClosingATab(unittest.TestCase):
+    def test_running_searches_are_stopped(self):
+        from nodehop.ui.main_window import MainWindow
+        win = MainWindow()
+        self.addCleanup(win.close)
+        s = win.session
+        jobs = []
+        for pane in (s.local_pane, s.remote_pane, s.host_pane):
+            pane._search = file_table._Search("/", "x", False)
+            jobs.append(pane._search)
+        s.shutdown()
+        self.assertTrue(all(job.cancel.is_set() for job in jobs))
+
+
 class TestTransfersOfSameNames(unittest.TestCase):
     def test_download_is_refused(self):
         from nodehop.ui.main_window import MainWindow

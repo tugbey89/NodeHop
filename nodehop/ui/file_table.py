@@ -1082,8 +1082,6 @@ class BrowserPane(QFrame):
         # Search in subfolders (Ctrl+F): the list of the open folder is narrowed at once, then
         # replaced by what is found at any depth
         self._search: Optional[_Search] = None  # the running or last one
-        running = self._running_search = []
-        self.destroyed.connect(lambda *_: [job.cancel.set() for job in running])  # the tab was closed
         self._search_folder: Optional[str] = None  # selected folder to search in; None: the open one
         self._search_whole = False  # search the open folder although a folder is selected
         self._results: Optional[List[Dict[str, Any]]] = None  # shown instead of the listing
@@ -1374,7 +1372,6 @@ class BrowserPane(QFrame):
             return
         self._stop_search()
         job = self._search = _Search(self.search_root(), query, again)
-        self._running_search[:] = [job]
 
         def finish(partial, error: str = ""):
             job.done, job.partial, job.error = True, bool(partial), error
@@ -1386,13 +1383,16 @@ class BrowserPane(QFrame):
         self._search_tick.start()
         self._update_footer()
 
+    def stop_search(self):
+        """The tab is closed: do not go on reading folders."""
+        self._stop_search()
+
     def _stop_search(self):
         self._search_delay.stop()
         self._search_tick.stop()
         if self._search is not None:
             self._search.cancel.set()
             self._search = None
-            self._running_search.clear()
 
     def _on_search_tick(self):
         job = self._search
