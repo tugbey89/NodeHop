@@ -52,9 +52,9 @@
   - Coming back out of a subfolder shows the list where you left it, with that subfolder selected. A selected folder shows in the footer how many folders and files it holds, without opening it.
   - **Folder sizes on request:** right-click → **Calculate folder size** (or **Calculate sizes of all folders here**) fills the Size column (with `du` on the server, or by reading the folder on this computer), in the background and stoppable. Subfolders up to three levels down are measured in the same run, so their sizes are already there when you open them. The same run finds the newest change anywhere inside each folder; the Modified column then shows it and sorts by it (a folder's own date does not change when a file inside it grows or something changes in a subfolder). Hover the date to see both. Nothing is measured unless you ask, so large cluster file systems are not scanned on every visit. A size shows `~` once the folder has changed since it was measured, and `≥` when some subfolders could not be read.
   - Columns fit their contents and Name takes the room left. Drag a column edge to size it yourself; the widths are kept, also after a restart. Double-click an edge to fit that column again, or right-click the column titles → **Fit columns to contents** for all of them.
-* **Per-Server Bookmarks (`Ctrl+B`) & Instant Row Filter (`Ctrl+F`):**
+* **Per-Server Bookmarks (`Ctrl+B`) & Search in Subfolders (`Ctrl+F`):**
   - Save frequently used folders with one click; remote bookmarks are stored separately per server, and `Ctrl+B` works from anywhere in the window (except inside the terminal).
-  - Filter large directories live as you type (`Ctrl+F`, press `Esc` to clear).
+  - `Ctrl+F` searches by name in the open folder and all its subfolders, or only in the folder you selected in the list. The open folder is narrowed as you type; results from subfolders follow with their location next to the name. On a server `find` does the work there (or the folders are read over SFTP when it has no GNU find). Right-click a result → **Show in its folder**. Hidden files are searched only when they are shown, links to folders are not followed, and the first 5000 matches are listed. `Esc` closes the search.
 * **In-Place File Editor (`F4` / `Ctrl+E`):**
   - Edit local or remote files without manual downloading and re-uploading.
   - Syntax highlighting for Python, Bash/Shell/SLURM, C/C++, Fortran, JSON, YAML, and Markdown, plus line numbers, search & replace (`Ctrl+F`), and direct `Ctrl+S` save.
@@ -112,7 +112,7 @@
 | `Ctrl+C` / `Ctrl+V` | Copy / Paste files within or across panes |
 | `Backspace` / `Alt+Up` | Go to the parent folder |
 | `Ctrl+B` | Open Bookmarks for the active pane (per-server on remote) |
-| `Ctrl+F` | Toggle instant row filter bar |
+| `Ctrl+F` | Search in this folder and all subfolders |
 | `Ctrl+Shift+L` | Edit path bar directly |
 | `F4` / `Ctrl+E` | Edit selected file in place |
 | `Space` | Quick Look preview (images, CSV/TSV/DAT tables, head / tail of large files) |

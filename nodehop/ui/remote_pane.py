@@ -20,7 +20,7 @@ from nodehop.ui.live_log_dialog import LiveLogDialog
 from nodehop.ui.file_table import (
     AUTO_REFRESH_MS,
     MIME_HOST, MIME_LOCAL, MIME_REMOTE, MIME_REMOTE_ORIGIN, BrowserPane, decode_entries, encode_entries,
-    make_icon_button, urls_to_paths
+    make_icon_button, repeated_names, urls_to_paths, without_nested
 )
 from nodehop.ui.local_pane import unique_copy_name
 from nodehop.sftp_engine import SizeCancelled
@@ -45,6 +45,7 @@ class RemotePane(BrowserPane):
 
     COLUMNS = ["Name", "Size", "Permissions", "Modified"]
     POSIX_PATHS = True
+    SEARCH_DELAY_MS = 500
     PANE_TITLE, PANE_ICON = "Remote", "server"
     ACCEPT_FORMATS = [MIME_LOCAL, MIME_HOST, "text/uri-list"]
     OWN_FORMAT = MIME_REMOTE
@@ -94,6 +95,7 @@ class RemotePane(BrowserPane):
             self.stop_dir_sizes()  # (sizes are kept for a reconnect to the same server)
             self._request_id += 1  # drop any in-flight listing
             self._busy_ops = 0
+            self._forget_search()
             self._auto_timer.setInterval(AUTO_REFRESH_MS)
             self.subtitle_label.setText("not connected")
             self.path_edit.setText("")
@@ -212,6 +214,20 @@ class RemotePane(BrowserPane):
             return self.conn.dir_sizes(paths, cancel=cancel)
         except SizeCancelled:
             return None
+
+    def can_search(self) -> bool:
+        return self.conn.is_connected
+
+    def search_tree(self, root: str, query: str, on_found, cancel) -> bool:
+        def found(entries):
+            for e in entries:
+                e["_col2"] = e.get("permissions", "")
+            return on_found(entries)
+
+        try:
+            return self.conn.search_tree(root, query, found, show_hidden=self.show_hidden, cancel=cancel)
+        except SizeCancelled:
+            return False
 
     def count_dir_entries(self, path: str) -> tuple:
         items = self.conn.list_dir(path, show_hidden=self.show_hidden)
@@ -339,7 +355,7 @@ class RemotePane(BrowserPane):
     def _paste_remote_copy(self, entries: List[Dict[str, Any]], dest: str):
         """Copy on the server itself (cp -a): nothing goes through this computer."""
         dest_norm = dest.rstrip("/") or "/"
-        taken = {e["name"] for e in self.table.entries}
+        taken = {e["name"] for e in self.folder_entries()}
         jobs = []
         for e in entries:
             src = e["path"].rstrip("/") or "/"
@@ -409,6 +425,12 @@ class RemotePane(BrowserPane):
                 return
             jobs.append((src, posixpath.join(dest_norm, name), name, is_real_dir))
         if not jobs:
+            return
+        kept = set(without_nested([j[0] for j in jobs]))
+        jobs = [j for j in jobs if j[0] in kept]
+        same = repeated_names([j[2] for j in jobs])
+        if same:
+            self.warn_same_names("Move", same)
             return
 
         self._busy_ops += 1
@@ -623,7 +645,9 @@ class RemotePane(BrowserPane):
         if not archive_name.endswith(ext):
             archive_name += ext
 
-        item_names = " ".join(shlex.quote(e["name"]) for e in selected)
+        # (search results are in subfolders of the open folder)
+        item_names = " ".join(shlex.quote(e["name"] if self._results is None
+                                          else posixpath.relpath(e["path"], self.current_path)) for e in selected)
         # Prefix with './' so GNU tar never interprets colons (e.g. timestamps) as host:file
         # and neither tar nor zip treats a leading '-' as an option.
         safe_archive = "./" + archive_name
@@ -1119,7 +1143,8 @@ class RemotePane(BrowserPane):
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
-        items = list(entries)
+        kept = set(without_nested([e["path"] for e in entries]))
+        items = [e for e in entries if e["path"] in kept]
 
         def work():
             errors = []

@@ -20,7 +20,7 @@ from nodehop.sftp_engine import SftpConnection
 from nodehop.transfer_manager import local_name_for
 from nodehop.ui import auth_prompt, brand, icons, theme
 from nodehop.ui.async_utils import run_async, wait_for_all
-from nodehop.ui.file_table import make_icon_button, retint_buttons
+from nodehop.ui.file_table import make_icon_button, repeated_names, retint_buttons
 from nodehop.ui.session import Session
 from nodehop.ui.toast import NotificationHistoryPopup, ToastManager
 from nodehop.ui.onboarding_tour import OnboardingTour
@@ -1517,6 +1517,10 @@ class MainWindow(QMainWindow):
 
         before = server()
         title = "Download" if kind == "pull" else "Upload"
+        same = repeated_names([posixpath.basename(str(e.get("name") or e["path"]).rstrip("/")) for e in entries])
+        if same:
+            pane.warn_same_names(title, same)
+            return
 
         def preflight():
             named = [(e, (e.get("name") or posixpath.basename(str(e.get("path", "")).rstrip("/"))).strip("/"))
@@ -1639,6 +1643,10 @@ class MainWindow(QMainWindow):
         dest_dir = target_local_dir or s.local_pane.current_path
         if not os.access(dest_dir, os.W_OK):
             QMessageBox.warning(self, "Download", f"The local folder is not writable:\n{dest_dir}")
+            return
+        same = repeated_names([os.path.normcase(local_name_for(e["path"])) for e in remote_entries])
+        if same:
+            s.local_pane.warn_same_names("Download", same)
             return
         conflicts = []
         for entry in remote_entries:

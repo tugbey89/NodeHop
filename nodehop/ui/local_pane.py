@@ -6,12 +6,14 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from PyQt6.QtCore import QFile, QFileSystemWatcher, QMimeData, QTimer, Qt, QUrl, pyqtSignal
 from PyQt6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox
 
+from nodehop.sftp_engine import SEARCH_SKIP
 from nodehop.ui import theme
 from nodehop.ui.async_utils import call_later, run_async
 from nodehop.ui.file_editor_dialog import FileEditorDialog
@@ -20,38 +22,76 @@ from nodehop.ui.analysis_dialog import open_analysis
 from nodehop.ui.quick_look_dialog import ImagePreviewDialog, DataTableDialog
 from nodehop.ui.file_table import (
     MIME_GNOME_COPIED, MIME_LOCAL, MIME_REMOTE, MIME_REMOTE_ORIGIN, BrowserPane, decode_entries, listing_signature,
-    make_icon_button, paths_to_urls, urls_to_paths
+    make_icon_button, paths_to_urls, repeated_names, urls_to_paths, without_nested
 )
 from nodehop.utils.formatters import get_open_file_manager_dirs
 
 
+def _local_entry(de: os.DirEntry, show_hidden: bool) -> Optional[Dict[str, Any]]:
+    """The row of a file or folder; None when it is hidden and hidden ones are not shown."""
+    name = de.name
+    if not show_hidden and name.startswith("."):
+        return None
+    try:
+        is_link = de.is_symlink()
+        is_dir = de.is_dir(follow_symlinks=True)
+        st = de.stat(follow_symlinks=True)
+        if (not show_hidden and sys.platform == "win32"
+                and (getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_HIDDEN", 0))):
+            return None
+        size, mtime = (0 if is_dir else st.st_size), st.st_mtime
+    except OSError:
+        is_link, is_dir, size, mtime = True, False, 0, 0
+    if is_dir:
+        type_str = "Folder"
+    else:
+        ext = os.path.splitext(name)[1].lower()
+        type_str = f"{ext[1:].upper()} file" if ext else "File"
+    return {"name": name, "path": de.path, "is_dir": is_dir, "is_link": is_link,
+            "size": size, "mtime": mtime, "_col2": type_str}
+
+
 def _scan_local_dir(path: str, show_hidden: bool) -> List[Dict[str, Any]]:
-    entries = []
     with os.scandir(path) as it:
-        for de in it:
-            name = de.name
-            if not show_hidden and name.startswith("."):
-                continue
-            try:
-                is_link = de.is_symlink()
-                is_dir = de.is_dir(follow_symlinks=True)
-                st = de.stat(follow_symlinks=True)
-                if (not show_hidden and sys.platform == "win32"
-                        and (getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_HIDDEN", 0))):
-                    continue
-                size, mtime = (0 if is_dir else st.st_size), st.st_mtime
-            except OSError:
-                is_link, is_dir, size, mtime = True, False, 0, 0
-            if is_dir:
-                type_str = "Folder"
-            else:
-                ext = os.path.splitext(name)[1].lower()
-                type_str = f"{ext[1:].upper()} file" if ext else "File"
-            entries.append({
-                "name": name, "path": de.path, "is_dir": is_dir, "is_link": is_link,
-                "size": size, "mtime": mtime, "_col2": type_str,
-            })
-    return entries
+        return [e for e in (_local_entry(de, show_hidden) for de in it) if e is not None]
+
+
+def _search_local(root: str, query: str, show_hidden: bool, on_found, cancel) -> bool:
+    """See BrowserPane.search_tree. Nearest folders first; links to folders are not followed."""
+    partial = False
+    folders = deque([root])
+    while folders and not cancel.is_set():
+        folder = folders.popleft()
+        found = []
+        try:
+            with os.scandir(folder) as it:
+                for de in it:
+                    if cancel.is_set():
+                        break
+                    if not show_hidden and de.name.startswith("."):
+                        continue
+                    matches = query in de.name.lower()
+                    try:
+                        is_folder = (de.is_dir(follow_symlinks=False)
+                                     and not getattr(de, "is_junction", lambda: False)())
+                    except OSError:
+                        is_folder = False
+                    if not matches and not is_folder:
+                        continue
+                    entry = _local_entry(de, show_hidden)
+                    if entry is None:
+                        continue
+                    if matches:
+                        found.append(entry)
+                    if is_folder and not (root == "/" and de.path in SEARCH_SKIP):
+                        folders.append(de.path)
+        except OSError:
+            if folder == root:
+                raise
+            partial = True
+        if found and not on_found(found):
+            break
+    return partial
 
 
 def _count_local_dir(path: str, show_hidden: bool) -> tuple:
@@ -510,6 +550,9 @@ class LocalPane(BrowserPane):
             self._bg_refresh_busy = False
             if path != self.current_path:
                 return  # navigated meanwhile (that listed the new folder already)
+            if self._results is not None:
+                self._listing_stale = True  # read again when the search is closed
+                return
             if self._user_is_interacting():
                 call_later(self, 500, self.refresh_in_background)  # not under the user's mouse
                 return
@@ -570,6 +613,9 @@ class LocalPane(BrowserPane):
                 if not (info.get("child") and k in results and not results[k].get("child")):
                     results[k] = info  # (a folder asked for itself is not replaced by a subfolder result)
         return results
+
+    def search_tree(self, root: str, query: str, on_found, cancel) -> bool:
+        return _search_local(root, query, self.show_hidden, on_found, cancel)
 
     def count_dir_entries(self, path: str) -> tuple:
         return _count_local_dir(path, self.show_hidden)
@@ -695,6 +741,11 @@ class LocalPane(BrowserPane):
             return
         if not os.access(dest, os.W_OK):
             QMessageBox.warning(self, "Move", f"This folder is not writable:\n{dest}")
+            return
+        paths = without_nested(paths, os.sep)
+        same = repeated_names([os.path.normcase(os.path.basename(p.rstrip(os.sep + "/"))) for p in paths])
+        if same:
+            self.warn_same_names("Move", same)
             return
         self.set_busy(f"Preparing to move {len(paths)} item(s)…")
 
@@ -994,7 +1045,7 @@ class LocalPane(BrowserPane):
         if clicked not in (btn_trash, btn_perm):
             return
         to_trash = clicked is btn_trash
-        paths = [e["path"] for e in entries]
+        paths = without_nested([e["path"] for e in entries], os.sep)
         self.set_busy(f"{'Moving' if to_trash else 'Deleting'} {len(paths)} item(s)…")
         label = self.op_label([e["name"] for e in entries])
         op_id = self.op_begin("delete", f"{label} → Trash" if to_trash else label, "\n".join(paths[:10]))

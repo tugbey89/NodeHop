@@ -2,6 +2,7 @@ import base64
 import errno
 import hashlib
 import os
+import re
 import sys
 import posixpath
 import stat
@@ -12,6 +13,7 @@ import tempfile
 import threading
 import shlex
 import subprocess
+from collections import deque
 from typing import List, Dict, Optional, Callable, Tuple, Any
 from pathlib import Path
 
@@ -42,6 +44,28 @@ def _du_lines(out: str, times: bool = False) -> Dict[str, Tuple[int, Optional[in
         if sep and num.strip().isdigit():
             sizes[path] = (int(num), newest)
     return sizes
+
+
+_FIND_TYPES = {"d": stat.S_IFDIR, "f": stat.S_IFREG, "l": stat.S_IFLNK, "p": stat.S_IFIFO, "s": stat.S_IFSOCK,
+               "b": stat.S_IFBLK, "c": stat.S_IFCHR}
+SEARCH_SKIP = ("/proc", "/sys", "/dev")  # not real files; left out of a search that starts at "/"
+
+
+def _find_entry(record: bytes) -> Optional[Dict[str, Any]]:
+    """'<type> <type behind a link> <size> <time> <octal mode> <path>' (see
+    SftpConnection.search_tree) -> an entry like those of list_dir()."""
+    parts = record.decode("utf-8", errors="replace").split(" ", 5)
+    if len(parts) != 6 or not parts[5].startswith("/"):
+        return None
+    kind, target, size, mtime, perms, path = parts
+    try:
+        mode = int(perms, 8) | _FIND_TYPES.get(kind, 0)
+        is_dir = target == "d"
+        return {"name": posixpath.basename(path), "path": path, "is_dir": is_dir, "is_link": kind == "l",
+                "size": 0 if is_dir else int(size), "mtime": int(float(mtime)), "mode": mode,
+                "permissions": format_permissions(mode)}
+    except ValueError:
+        return None
 
 
 def _mentions_path(line: str, path: str) -> bool:
@@ -1671,13 +1695,102 @@ class SftpConnection:
             res["since"] = since
         return results
 
+    # ----------------------------------------------------------- search by name (find)
+    def search_tree(self, root: str, query: str, on_found: Callable[[List[Dict[str, Any]]], bool],
+                    show_hidden: bool = False, cancel: Optional[threading.Event] = None,
+                    timeout: int = 3600) -> bool:
+        """Files and folders at any depth inside ``root`` whose name contains ``query`` (lower
+        case), looked for by ``find`` on the server; links to folders are not followed.
+
+        ``on_found`` gets them (entries like those of list_dir) in groups as they are found and
+        returns False to stop. Returns True when some folders could not be read. Raises
+        SizeCancelled when ``cancel`` is set; find is then stopped on the server too."""
+        skip: List[str] = []
+        if root == "/":
+            for folder in SEARCH_SKIP:
+                skip += ["-path", folder, "-prune", "-o"]
+        if not show_hidden:
+            skip += ["-name", ".?*", "-prune", "-o"]
+        # find folds only the letters its locale knows, so others match anything there and are
+        # compared here (as in the list of the open folder)
+        pattern = "".join(c if c.isascii() else "*" for c in re.sub(r"([\\*?\[\]])", r"\\\1", query))
+        # env: also works in csh-type shells. -mindepth 1: a hidden folder can be searched itself
+        cmd = "env find -H " + shlex.join([root, "-mindepth", "1", *skip, "-iname", f"*{pattern}*",
+                                           "-printf", r"%y %Y %s %T@ %m %p\0"])
+        rest = b""
+        any_found = False
+
+        def on_out(chunk: bytes) -> bool:
+            nonlocal rest, any_found
+            *records, rest = (rest + chunk).split(b"\0")
+            entries = [e for e in map(_find_entry, records) if e and query in e["name"].lower()]
+            any_found = any_found or bool(records)
+            self._add_link_sizes(entries)
+            return on_found(entries) if entries else True
+
+        code, _out, err, since = self._exec_cancellable(cmd, timeout, cancel, on_out)
+        if not any_found and (since is None or code == 127 or "-printf" in err):
+            # No find, not GNU find (macOS, BusyBox), or no Unix shell (Windows): read the folders
+            return self._search_sftp(root, query, on_found, show_hidden, cancel)
+        if not any_found:
+            for line in err.splitlines():
+                if any(q in line for q in (f"'{root}'", f"‘{root}’", f": {root}: ")):
+                    raise RuntimeError(line)  # the folder itself is gone or unreadable
+        return bool(err.strip())
+
+    def _add_link_sizes(self, entries: List[Dict[str, Any]]):
+        """find tells the length of a link; the lists show the size of the file behind it."""
+        links = [e for e in entries if e["is_link"] and not e["is_dir"]]
+        if not links:
+            return
+        with self._lock:
+            stats = self._batch_stat_symlinks(self.sftp, [e["path"] for e in links]) if self.sftp else {}
+        for e in links:
+            if e["path"] in stats:
+                e["size"] = stats[e["path"]].st_size or 0
+
+    def _search_sftp(self, root: str, query: str, on_found: Callable[[List[Dict[str, Any]]], bool],
+                     show_hidden: bool, cancel: Optional[threading.Event]) -> bool:
+        """search_tree() without a command on the server: every folder is listed over SFTP."""
+        sftp = self.acquire_sftp()  # one of its own: browsing goes on meanwhile
+        partial = broken = False
+        folders = deque([root])
+        try:
+            while folders:
+                if cancel is not None and cancel.is_set():
+                    raise SizeCancelled("Stopped.")
+                folder = folders.popleft()
+                try:
+                    items = (self.list_with(sftp, folder, show_hidden)[1] if sftp is not None
+                             else self.list_dir(folder, show_hidden))
+                except OSError:
+                    if folder == root or not self.is_connected:
+                        raise
+                    partial = True  # no permission, or deleted meanwhile
+                    continue
+                folders.extend(e["path"] for e in items if e["is_dir"] and not e["is_link"]
+                               and not (root == "/" and e["path"] in SEARCH_SKIP))
+                found = [e for e in items if query in e["name"].lower()]
+                if found and not on_found(found):
+                    break
+        except SizeCancelled:
+            raise
+        except Exception:
+            broken = True
+            raise
+        finally:
+            self.release_sftp(sftp, broken=broken)
+        return partial
+
     PID_MARK = "NODEHOP_PID"
 
-    def _exec_cancellable(self, cmd: str, timeout: int,
-                          cancel: Optional[threading.Event]) -> Tuple[int, str, str, Optional[int]]:
+    def _exec_cancellable(self, cmd: str, timeout: int, cancel: Optional[threading.Event],
+                          on_out: Optional[Callable[[bytes], bool]] = None) -> Tuple[int, str, str, Optional[int]]:
         """Like exec_command, but ``cancel`` (or the timeout) stops the command on the server:
         the shell prints its PID (and the server's clock) and then becomes the command, which
-        is killed by that PID. Returns (exit code, stdout, stderr, server time at the start)."""
+        is killed by that PID. Returns (exit code, stdout, stderr, server time at the start).
+        ``on_out`` gets the output piece by piece as it arrives (stdout is then returned empty);
+        when it returns False the command is stopped too, without an error."""
         if not self.is_connected:
             raise RuntimeError("Not connected to server.")
         trans = self.get_transport()
@@ -1711,10 +1824,12 @@ class SftpConnection:
                                 pid = parts[1]
                                 if len(parts) == 3 and parts[2].isdigit():
                                     server_time = int(parts[2])
-                        if pid is not None and head:
-                            out_chunks.append(head)
-                    else:
+                        chunk = head if pid is not None else b""
+                    if chunk and on_out is None:
                         out_chunks.append(chunk)
+                    elif chunk and not on_out(chunk):
+                        self._kill_remote_pid(pid)
+                        return 0, "", b"".join(err_chunks).decode("utf-8", errors="replace"), server_time
                 if channel.recv_stderr_ready():
                     err_chunks.append(channel.recv_stderr(65536))
                     got = True

@@ -253,24 +253,24 @@ def _build_steps() -> List[TourStep]:
         ),
         TourStep(
             id="quick_filter",
-            title="Instant File Filter (Ctrl+F)",
+            title="Search in All Subfolders (Ctrl+F)",
             desc=(
                 "Navigating a cluster directory packed with hundreds of simulation outputs? "
-                "Filter rows live as you type while keeping the '..' parent directory pinned at the top."
+                "Type part of a name: the open folder is narrowed at once, then everything in its subfolders is found too."
             ),
             action=(
-                "Click the Search icon (or press Ctrl+F inside a pane) to open the instant filter bar — "
+                "Click the Search icon (or press Ctrl+F inside a pane) to open the search bar — "
                 "or press the quick button below."
             ),
             after_desc=(
-                "Nice! Type any part of a filename to narrow the list instantly, and press Esc "
-                "to clear and close the filter bar."
+                "Nice! Select a folder first to search only in that one (and its subfolders). Press Esc "
+                "to clear and close the search bar."
             ),
             target_fn=lambda mw: _widget_rect_in_window(mw, _active_left_pane(mw).btn_filter_toggle),
             interact_widgets_fn=lambda mw: [_active_left_pane(mw).btn_filter_toggle],
             interact_check_fn=lambda mw: _active_left_pane(mw).filter_container.isVisible(),
             placement="below",
-            quick_label="⚡ Open Filter Bar",
+            quick_label="⚡ Open Search Bar",
             quick_run=_toggle_filter,
         ),
         TourStep(
@@ -414,7 +414,7 @@ def _build_steps() -> List[TourStep]:
             title="Light / Dark Theme & Essential Shortcuts (F1)",
             desc=(
                 "Switch between crisp Light and Dark modes anytime with one click (or from the View menu).\n"
-                "Shortcuts: Ctrl+S (Sites) · Ctrl+B (Bookmarks) · Ctrl+F (Filter) · F4 (Edit) · "
+                "Shortcuts: Ctrl+S (Sites) · Ctrl+B (Bookmarks) · Ctrl+F (Search) · F4 (Edit) · "
                 "Space (Quick Look) · Ctrl+G / Ctrl+L (Sync) · Ctrl+T (HPC) · F5 (Refresh) · F1 (Tour)."
             ),
             action=(

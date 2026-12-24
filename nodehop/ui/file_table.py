@@ -600,8 +600,8 @@ class FileTable(QTableView):
         elif col == last:
             key = shown_mtime
         elif col == 0:
-            def key(e):
-                return e["name"].lower()
+            def key(e):  # (search results of the same name: by folder)
+                return e["name"].lower(), e.get("_where", "").lower()
         else:
             ck = "_col%d" % col
 
@@ -614,9 +614,10 @@ class FileTable(QTableView):
 
     def _repopulate(self, preserve_selection: bool = True):
         if preserve_selection:
-            selected_names = {e["name"] for e in self.selected_entries()}
+            # By path: search results may hold many files of the same name
+            selected_names = {entry_id(e) for e in self.selected_entries()}
             cur = self.entry_at_row(self.currentRow())
-            current_name = cur.get("name") if cur else None
+            current_name = entry_id(cur) if cur else None
         else:
             selected_names = set()
             current_name = None
@@ -635,7 +636,7 @@ class FileTable(QTableView):
                 current_row = -1
                 run_start = -1
                 for r, entry in enumerate(rows):
-                    name = entry["name"]
+                    name = entry_id(entry)
                     if name in selected_names:
                         if run_start < 0:
                             run_start = r
@@ -964,6 +965,66 @@ class FileTable(QTableView):
 
 
 AUTO_REFRESH_MS = 4000
+MAX_SEARCH_RESULTS = 5000  # a search stops there: nobody reads more, and the list stays quick
+
+
+def entry_id(entry: Dict[str, Any]) -> str:
+    return entry.get("path") or entry["name"]
+
+
+def without_nested(paths: List[str], sep: str = "/") -> List[str]:
+    """``paths`` without those inside another one of them. Search results can hold a folder and
+    also a file in it; deleting or moving the folder takes the file along."""
+    chosen = {p.rstrip(sep) for p in paths}
+
+    def inside(path: str) -> bool:
+        parent = path.rstrip(sep)
+        while sep in parent:
+            parent = parent.rpartition(sep)[0]
+            if parent in chosen:
+                return True
+        return False
+
+    return [p for p in paths if not inside(p)]
+
+
+def repeated_names(names: List[str]) -> List[str]:
+    """Names that occur more than once (files of different folders, chosen in search results)."""
+    seen, repeated = set(), []
+    for n in names:
+        if n in seen and n not in repeated:
+            repeated.append(n)
+        seen.add(n)
+    return repeated
+
+
+SAME_NAMES_TEXT = ("Several of the selected items have the same name:\n\n{names}\n\nIn one folder they would "
+                   "replace each other, so nothing was done. Send them one at a time to different folders, or "
+                   "send the folders they are in.")
+
+
+class _Search:
+    """One running search in subfolders. The worker thread adds what it finds; the pane picks
+    it up on the GUI thread (BrowserPane._on_search_tick)."""
+
+    def __init__(self, root: str, query: str, again: bool):
+        self.root = root
+        self.query = query
+        self.again = again  # repeats a finished search: its results stay until this one is done
+        self.cancel = threading.Event()
+        self.found: List[Dict[str, Any]] = []  # only appended to, by the worker
+        self.shown = 0
+        self.full = False
+        self.done = False
+        self.partial = False  # some folders could not be read
+        self.error = ""
+
+    def add(self, entries: List[Dict[str, Any]]) -> bool:
+        """False: enough, stop searching."""
+        room = MAX_SEARCH_RESULTS - len(self.found)
+        self.found.extend(entries[:room])
+        self.full = self.full or len(entries) > room
+        return not self.full and not self.cancel.is_set()
 
 
 def shown_mtime(entry: Dict[str, Any]) -> float:
@@ -986,6 +1047,7 @@ class BrowserPane(QFrame):
 
     COLUMNS = ["Name", "Size", "Type", "Modified"]
     POSIX_PATHS = False  # remote panes always use '/' paths
+    SEARCH_DELAY_MS = 300  # typing goes on: do not start a search for every letter
 
     def __init__(self, title: str, icon_name: str, accept_formats: List[str], own_format: str, parent=None):
         super().__init__(parent)
@@ -1017,6 +1079,24 @@ class BrowserPane(QFrame):
         self._auto_timer.setInterval(AUTO_REFRESH_MS)
         self._auto_timer.timeout.connect(self._on_auto_refresh_timer)
         self.show_hidden = False
+        # Search in subfolders (Ctrl+F): the list of the open folder is narrowed at once, then
+        # replaced by what is found at any depth
+        self._search: Optional[_Search] = None  # the running or last one
+        running = self._running_search = []
+        self.destroyed.connect(lambda *_: [job.cancel.set() for job in running])  # the tab was closed
+        self._search_folder: Optional[str] = None  # selected folder to search in; None: the open one
+        self._search_whole = False  # search the open folder although a folder is selected
+        self._results: Optional[List[Dict[str, Any]]] = None  # shown instead of the listing
+        self._listing: List[Dict[str, Any]] = []  # the listing meanwhile
+        self._listing_scroll = 0
+        self._listing_stale = False
+        self._search_delay = QTimer(self)
+        self._search_delay.setSingleShot(True)
+        self._search_delay.setInterval(self.SEARCH_DELAY_MS)
+        self._search_delay.timeout.connect(self._start_search)
+        self._search_tick = QTimer(self)
+        self._search_tick.setInterval(200)
+        self._search_tick.timeout.connect(self._on_search_tick)
         self.bookmark_kind = "local"
         self._open_editors: List[QWidget] = []
         # The tab's TransferWorker: long file operations are listed next to transfers
@@ -1047,7 +1127,7 @@ class BrowserPane(QFrame):
         top.addStretch()
         self.actions_layout = QHBoxLayout()
         self.actions_layout.setSpacing(2)
-        self.btn_filter_toggle = make_icon_button("search", "Filter files (Ctrl+F)", self._toggle_filter_bar)
+        self.btn_filter_toggle = make_icon_button("search", "Search here and in all subfolders (Ctrl+F)", self._toggle_filter_bar)
         self.actions_layout.addWidget(self.btn_filter_toggle)
         top.addLayout(self.actions_layout)
         hl.addLayout(top)
@@ -1075,21 +1155,27 @@ class BrowserPane(QFrame):
         self.path_row = pathrow
         hl.addLayout(pathrow)
 
-        # Quick Filter row (Ctrl+F)
+        # Search row (Ctrl+F)
         self.filter_container = QWidget()
         fl = QHBoxLayout(self.filter_container)
         fl.setContentsMargins(0, 2, 0, 0)
         fl.setSpacing(4)
         self.filter_edit = QLineEdit()
         self.filter_edit.setObjectName("filterEdit")
-        self.filter_edit.setPlaceholderText("Filter files (press Esc to clear)...")
+        self.filter_edit.setPlaceholderText("Search by name, subfolders too (Esc to close)…")
         self._filter_timer = QTimer(self)
         self._filter_timer.setSingleShot(True)
         self._filter_timer.setInterval(100)
         self._filter_timer.timeout.connect(lambda: self._apply_filter(self.filter_edit.text()))
         self.filter_edit.textChanged.connect(self._on_filter_text_changed)
-        self.btn_close_filter = make_icon_button("x", "Close filter (Esc)", self._hide_filter_bar)
+        self.btn_close_filter = make_icon_button("x", "Close search (Esc)", self._hide_filter_bar)
+        self.btn_search_scope = QToolButton()  # which folder is searched
+        self.btn_search_scope.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.btn_search_scope.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_search_scope.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_search_scope.clicked.connect(self._toggle_search_scope)
         fl.addWidget(self.filter_edit, 1)
+        fl.addWidget(self.btn_search_scope)
         fl.addWidget(self.btn_close_filter)
         self.filter_container.setVisible(False)
         hl.addWidget(self.filter_container)
@@ -1102,6 +1188,7 @@ class BrowserPane(QFrame):
         self.table.activated_entry.connect(self._on_entry_activated)
         self.table.customContextMenuRequested.connect(self._show_context_menu)
         self.table.itemSelectionChanged.connect(self._update_footer)
+        self.table.itemSelectionChanged.connect(self._pick_search_folder)
         self.table.files_dropped.connect(self._on_files_dropped)
         self.table.drag_payload_fn = self._make_drag_payload
         self.table.set_cell_fn(self.cell_data)
@@ -1168,6 +1255,7 @@ class BrowserPane(QFrame):
         vis = not self.filter_container.isVisible()
         self.filter_container.setVisible(vis)
         if vis:
+            self._pick_search_folder()
             self.filter_edit.setFocus()
             self.filter_edit.selectAll()
         else:
@@ -1180,6 +1268,15 @@ class BrowserPane(QFrame):
         self.table.setFocus()
 
     def _on_filter_text_changed(self, text: str):
+        query = text.strip().lower()
+        if self._search is None or self._search.query != query or not query:
+            self._stop_search()
+            if query:
+                if self._results is None and self.search_root() != self.current_path:
+                    self._show_results([])  # the open folder's own files are not searched
+                self._search_delay.start()
+            else:
+                self._leave_results()
         if self.table.rowCount() <= 500:
             self._filter_timer.stop()
             self._apply_filter(text)
@@ -1217,6 +1314,188 @@ class BrowserPane(QFrame):
         finally:
             table.setUpdatesEnabled(True)
         self._update_footer()
+
+    # ----------------------------------------------------------- search in subfolders
+    def search_tree(self, root: str, query: str, on_found, cancel: threading.Event) -> bool:
+        """Finds everything at any depth inside ``root`` whose name contains ``query`` (lower
+        case), on a worker thread. ``on_found`` gets the entries in groups and returns False to
+        stop. True: some folders could not be read. SizeCancelled or any return once ``cancel``
+        is set (implemented per pane)."""
+        raise NotImplementedError
+
+    def can_search(self) -> bool:
+        return bool(self.current_path)
+
+    def _search_query(self) -> str:
+        return self.filter_edit.text().strip().lower()
+
+    def search_root(self) -> str:
+        """The folder searched with everything in it: the selected one, else the open one."""
+        return self.current_path if self._search_whole or not self._search_folder else self._search_folder
+
+    def _folder_label(self, path: str) -> str:
+        return (posixpath if self.POSIX_PATHS else os.path).basename(path.rstrip("/" + os.sep)) or path
+
+    def _pick_search_folder(self):
+        """Search in the folder selected now; not while a search is shown (there, selecting a
+        result must not change what is searched)."""
+        if self._search_query() or not self.filter_container.isVisibleTo(self):
+            return
+        sel = self.table.selected_entries()
+        self._search_folder = sel[0]["path"] if len(sel) == 1 and sel[0]["is_dir"] else None
+        self._search_whole = False
+        self._update_search_scope()
+
+    def _update_search_scope(self):
+        name = self._folder_label(self.search_root())
+        shown = name if len(name) <= 24 else name[:23] + "…"
+        self.btn_search_scope.setText("in " + shown.replace("&", "&&"))
+        tip = f"Searches in this folder and all its subfolders:\n{self.search_root()}"
+        if self._search_folder:
+            other = self._search_folder if self._search_whole else self.current_path
+            tip += f"\n\nClick to search in '{self._folder_label(other)}' instead."
+        else:
+            tip += "\n\nSelect a folder in the list to search only in that one."
+        self.btn_search_scope.setToolTip(tip)
+
+    def _toggle_search_scope(self):
+        if not self._search_folder:
+            self.status_message_requested.emit("Select a folder in the list first to search only in that one.")
+            return
+        self._search_whole = not self._search_whole
+        self._update_search_scope()
+        self._stop_search()
+        self._leave_results()
+        self._on_filter_text_changed(self.filter_edit.text())
+
+    def _start_search(self, again: bool = False):
+        query = self._search_query()
+        if not query or not self.can_search():
+            return
+        self._stop_search()
+        job = self._search = _Search(self.search_root(), query, again)
+        self._running_search[:] = [job]
+
+        def finish(partial, error: str = ""):
+            job.done, job.partial, job.error = True, bool(partial), error
+            if job is self._search:
+                self._on_search_tick()
+
+        run_async(self.search_tree, job.root, query, job.add, job.cancel, on_result=finish,
+                  on_error=lambda msg: finish(False, msg), owner=self, dedicated=True)
+        self._search_tick.start()
+        self._update_footer()
+
+    def _stop_search(self):
+        self._search_delay.stop()
+        self._search_tick.stop()
+        if self._search is not None:
+            self._search.cancel.set()
+            self._search = None
+            self._running_search.clear()
+
+    def _on_search_tick(self):
+        job = self._search
+        if job is None:
+            self._search_tick.stop()
+            return
+        if QApplication.mouseButtons() != Qt.MouseButton.NoButton or QApplication.activePopupWidget() is not None:
+            self._search_tick.start()  # do not move rows under a drag or an open menu
+            return
+        count = len(job.found)
+        if job.done:
+            self._search_tick.stop()
+            self._show_results(job.found[:count])
+            if job.error:
+                self.status_message_requested.emit(f"Search in {job.root}: {job.error}")
+        elif count > job.shown and not job.again:
+            self._show_results(job.found[:count])
+        job.shown = count
+
+    def _show_results(self, entries: List[Dict[str, Any]]):
+        bar = self.table.verticalScrollBar()
+        scroll = bar.value()
+        if self._results is None:
+            self._listing, self._listing_scroll = self.table.entries, scroll
+        self._results = entries
+        for e in entries:
+            if "_where" not in e:
+                e["_where"] = self._where_text(e["path"])
+        self._replace_rows(entries, scroll)
+
+    def _where_text(self, path: str) -> str:
+        """Folder of a result as seen from the searched one ("" when directly in it)."""
+        root = self.search_root()
+        if self.POSIX_PATHS:
+            rel = posixpath.relpath(posixpath.dirname(path), root)
+        else:
+            rel = os.path.relpath(os.path.dirname(path), root)
+        return "" if rel == "." else rel
+
+    def _replace_rows(self, entries: List[Dict[str, Any]], scroll: int):
+        self._attach_dir_sizes(entries)
+        self.table.set_entries(entries, self.table.parent_entry)
+        self.table.updateGeometries()
+        self.table.verticalScrollBar().setValue(scroll)
+        self._apply_filter(self.filter_edit.text())
+
+    def _leave_results(self):
+        """Back to the listing of the open folder."""
+        if self._results is None:
+            return
+        self._results = None
+        listing, self._listing = self._listing, []
+        self._replace_rows(listing, self._listing_scroll)
+        if self._listing_stale:
+            self._listing_stale = False
+            self.refresh()
+
+    def _forget_search(self):
+        """Another folder is shown (or none): close the search without showing the old listing."""
+        self._stop_search()
+        self._results, self._listing, self._listing_stale = None, [], False
+        self._search_folder, self._search_whole = None, False
+        had_focus = self.filter_edit.hasFocus()
+        if self.filter_edit.text():
+            self.filter_edit.blockSignals(True)
+            self.filter_edit.clear()
+            self.filter_edit.blockSignals(False)
+            self.filter_container.setVisible(False)
+            if had_focus:
+                self.table.setFocus()
+        self._update_search_scope()
+
+    def _search_note(self) -> str:
+        """What the footer adds during a search."""
+        job = self._search
+        if self._results is None:
+            shown = f"{self.table.visible_row_count()}/{len(self.table.entries)} visible"
+            return f"  (filter: {shown}{', searching subfolders…' if self._search_running() else ''})"
+        text = f"  (found in '{self._folder_label(self.search_root())}' and its subfolders"
+        if self._search_running():
+            text += ", searching…"
+        elif job is not None:
+            if job.error:
+                text += ", search failed"
+            if job.full:
+                text += f", only the first {MAX_SEARCH_RESULTS} are shown"
+            if job.partial:
+                text += ", some folders could not be read"
+        return text + ")"
+
+    def _search_running(self) -> bool:
+        return self._search_delay.isActive() or (self._search is not None and not self._search.done)
+
+    def folder_entries(self) -> List[Dict[str, Any]]:
+        """What is in the open folder, also while search results are shown instead."""
+        return self.table.entries if self._results is None else self._listing
+
+    def show_in_folder(self, entry: Dict[str, Any]):
+        """Open the folder a search result is in and select it there."""
+        folder = (posixpath if self.POSIX_PATHS else os.path).dirname(entry["path"])
+        self._hide_filter_bar()
+        self._reveal_name = entry["name"]
+        self.navigate_to(folder)
 
     def bookmark_site(self) -> str:
         """Whose bookmarks this pane shows: "" = this computer's (see RemotePane)."""
@@ -1365,10 +1644,8 @@ class BrowserPane(QFrame):
             if total:
                 text += f" · {format_size(total)}"
 
-        filter_q = self.filter_edit.text().strip()
-        if filter_q:
-            vis_count = self.table.visible_row_count()
-            text += f"  (filter: {vis_count}/{len(entries)} visible)"
+        if self._search_query():
+            text += self._search_note()
 
         self.footer_label.setText(text)
 
@@ -1444,7 +1721,8 @@ class BrowserPane(QFrame):
         R = Qt.ItemDataRole
         if role == R.DisplayRole:
             if col == 0:
-                return entry["name"]
+                where = entry.get("_where")  # a search result from a subfolder
+                return f"{entry['name']}  —  {where}" if where else entry["name"]
             if col == 1:
                 if entry["is_dir"]:
                     return self._dir_size_text(entry)
@@ -1677,6 +1955,16 @@ class BrowserPane(QFrame):
             parent_entry = {"name": "..", "path": parent_path, "is_dir": True, "size": 0, "mtime": 0}
         same_folder = self._populated_path == self.current_path
         old_scroll = self.table.verticalScrollBar().value()
+        if same_folder and self._results is not None:
+            # Search results are shown: keep them, and look again for what changed
+            self._listing, self._listing_stale, self._reveal_name = entries, False, None
+            self._forget_dir_counts()
+            self._start_search(again=self._search is not None and self._search.done)
+            return
+        if not same_folder:
+            if self._results is not None:
+                old_scroll = self._listing_scroll
+            self._forget_search()
         came_from = None
         remembered = None
         if not same_folder:
@@ -1736,6 +2024,9 @@ class BrowserPane(QFrame):
     def _on_auto_refresh_timer(self):
         if not self.auto_refresh or not self.isVisible() or not self.current_path:
             return
+        if self._results is not None:
+            self._listing_stale = True
+            return
         if self._user_is_interacting():
             return
         self.auto_refresh_tick()
@@ -1744,6 +2035,9 @@ class BrowserPane(QFrame):
         """Re-read the folder and redraw it if something changed (implemented per pane)."""
 
     def apply_listing_if_changed(self, entries: List[Dict[str, Any]], parent_path: Optional[str]) -> bool:
+        if self._results is not None:
+            self._listing_stale = True  # not every few seconds: a search reads a whole folder tree
+            return False
         if self._user_is_interacting():
             return False
         if listing_signature(entries) == self.table.entries_signature():
@@ -1785,7 +2079,11 @@ class BrowserPane(QFrame):
 
     def _show_context_menu(self, pos):
         menu = QMenu(self)
-        self.build_context_menu(menu, self.table.selected_entries())
+        selected = self.table.selected_entries()
+        if self._results is not None and len(selected) == 1:
+            self.add_menu_action(menu, "Show in its folder", "folder", lambda: self.show_in_folder(selected[0]))
+            menu.addSeparator()
+        self.build_context_menu(menu, selected)
         if not menu.isEmpty():
             menu.exec(self.table.viewport().mapToGlobal(pos))
 
@@ -1885,6 +2183,11 @@ class BrowserPane(QFrame):
 
     def _on_files_dropped(self, md: QMimeData, target: str):
         pass
+
+    def warn_same_names(self, title: str, names: List[str]):
+        """Search results chosen from several folders: one would replace the other."""
+        shown = ", ".join(names[:5]) + ("…" if len(names) > 5 else "")
+        QMessageBox.warning(self, title, SAME_NAMES_TEXT.format(names=shown))
 
     def confirm_move_conflicts(self, conflict_names: List[str], total_count: int, dest_dir: str) -> str:
         """Ask what to do when moving items whose names already exist in ``dest_dir``.
