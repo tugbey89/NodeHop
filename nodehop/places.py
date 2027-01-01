@@ -40,11 +40,12 @@ def parse_server(text: str) -> Optional[Machine]:
     return machine({"username": user, "host": host, "port": port or 22}) if host else None
 
 
-def split_place(place: str) -> Optional[Tuple[str, str]]:
-    """(name of the server, "" = this computer; path), None when it is neither."""
+def split_place(place: str, on_server: bool = False) -> Optional[Tuple[str, str]]:
+    """(name of the server, "" = this computer; path), None when it is neither.
+    ``on_server``: the machine is known to be one, so "B:/run" is not a Windows drive."""
     if not place or any(ord(c) < 32 for c in place):
         return None
-    if os.path.isabs(place):
+    if os.path.isabs(place) and not (on_server and ":/" in place):
         return "", os.path.normpath(place)
     name, sep, rest = place.partition(":/")
     return (name, posixpath.normpath("/" + rest.lstrip("/"))) if sep and name else None

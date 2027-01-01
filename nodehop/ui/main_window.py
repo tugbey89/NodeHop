@@ -1513,7 +1513,7 @@ class MainWindow(QMainWindow):
         (``nodehop --show``), so nothing is connected without a question."""
         from nodehop import places
         self._come_forward()
-        found = places.split_place(place)
+        found = places.split_place(place, on_server=bool(server))
         if found is None:
             return
         name, path = found

@@ -1,4 +1,5 @@
 """nodehop --send FILE: taking files from other programs and asking where to put them."""
+import ntpath
 import os
 import posixpath
 import tempfile
@@ -175,7 +176,7 @@ class PlacesTest(unittest.TestCase):
                 conn=SimpleNamespace(is_connected=up), site={"name": name, "host": host, "username": "me", "port": 22}, closed=False,
                 uses_host=False, workspace=name, remote_pane=SimpleNamespace(show_file=lambda p: shown.append((name, p))),
                 local_pane=SimpleNamespace(show_file=lambda p: shown.append(("here", p))))
-        a, b = one("A", "a.edu", connected), one("B", "b.edu", connected)
+        a, b = one("Lab A", "a.edu", connected), one("Lab B", "b.edu", connected)
         w = SimpleNamespace(session=a, sessions=[a, b], session_tabs=mock.Mock(), cfg=SimpleNamespace(sites=[a.site, b.site]),
                             _come_forward=lambda: None, connect_to_site=connects.append)
         return (lambda *args: MainWindow.show_place(w, *args)), shown, connects
@@ -183,10 +184,15 @@ class PlacesTest(unittest.TestCase):
     def test_the_right_tab_shows_the_file(self):
         show, shown, _ = self.window()
         show("other name:/r/POSCAR", "me@b.edu:22")
-        show("B:/r/POSCAR", "")
-        show("B:/r/POSCAR", "me@10.9.9.9:22")  # an address NodeHop knows by another name
+        show("Lab B:/r/POSCAR", "")
+        show("Lab B:/r/POSCAR", "me@10.9.9.9:22")  # an address NodeHop knows by another name
         show(os.path.abspath(__file__), "")
-        self.assertEqual(shown, [("B", "/r/POSCAR")] * 3 + [("here", os.path.abspath(__file__))])
+        self.assertEqual(shown, [("Lab B", "/r/POSCAR")] * 3 + [("here", os.path.abspath(__file__))])
+
+    def test_a_site_with_one_letter_is_no_windows_drive(self):
+        with mock.patch.object(places.os, "path", ntpath):
+            self.assertEqual(places.split_place("B:/r/POSCAR", on_server=True), ("B", "/r/POSCAR"))
+            self.assertEqual(places.split_place("B:/r/POSCAR"), ("", "B:\\r\\POSCAR"))
 
     def test_nothing_is_connected_without_a_yes(self):
         show, shown, connects = self.window(connected=False)
@@ -196,16 +202,16 @@ class PlacesTest(unittest.TestCase):
         self.assertEqual(connects, [])
         with mock.patch.object(Box, "question", return_value=Box.StandardButton.Yes):
             show("B:/r/POSCAR", "me@b.edu:22")
-        self.assertEqual([(c["name"], c["remote_dir"]) for c in connects], [("B", "/r")])
+        self.assertEqual([(c["name"], c["remote_dir"]) for c in connects], [("Lab B", "/r")])
         with mock.patch.object(Box, "information") as info:
             show("X:/r/POSCAR", "me@x.edu:22")
         self.assertEqual((info.call_count, shown), (1, []))
 
     def test_an_unknown_server_is_asked_for(self):
         show, shown, _ = self.window()
-        with mock.patch.object(main_window.QInputDialog, "getItem", return_value=("2. B", True)) as ask:
+        with mock.patch.object(main_window.QInputDialog, "getItem", return_value=("2. Lab B", True)) as ask:
             show("X:/r/POSCAR", "me@x.edu:22")
-        self.assertEqual((ask.call_args.args[3], shown), (["1. A", "2. B"], [("B", "/r/POSCAR")]))
+        self.assertEqual((ask.call_args.args[3], shown), (["1. Lab A", "2. Lab B"], [("Lab B", "/r/POSCAR")]))
 
 
 if __name__ == "__main__":

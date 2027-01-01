@@ -391,7 +391,7 @@ class TestMenus(Base):
                 with open(os.path.join(top, "two", "CONTCAR"), "w") as f:
                     f.write("x")
                 pane.open_in_structure_viewer("/x/latix-lite", sel, compare=True)
-        self.assertEqual([os.path.relpath(f, top) for f in start.call_args.args[1]], ["one/POSCAR", "two/CONTCAR"])
+        self.assertEqual([os.path.relpath(f, top).replace(os.sep, "/") for f in start.call_args.args[1]], ["one/POSCAR", "two/CONTCAR"])
         self.assertTrue(start.call_args.kwargs["compare"])
 
 
