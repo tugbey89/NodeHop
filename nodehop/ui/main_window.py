@@ -11,9 +11,9 @@ from typing import Any, Dict, List, Optional, Tuple
 from PyQt6.QtCore import QByteArray, QEvent, QObject, QRectF, Qt, QTimer
 from PyQt6.QtGui import QAction, QActionGroup, QColor, QIcon, QKeySequence, QPainter, QPixmap
 from PyQt6.QtWidgets import (
-    QApplication, QDialog, QFrame, QHBoxLayout, QSizePolicy, QLabel, QMainWindow, QMenu, QMessageBox,
-    QPushButton, QStatusBar, QTabWidget, QToolButton,
-    QVBoxLayout, QWidget
+    QApplication, QDialog, QFrame, QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMenu,
+    QMessageBox, QPushButton, QSizePolicy, QStatusBar, QTabWidget, QToolButton, QVBoxLayout,
+    QWidget
 )
 
 from nodehop.config import ConfigManager
@@ -1491,6 +1491,82 @@ class MainWindow(QMainWindow):
         self.connect_host(s.host_site, s, auto=True)
 
     # ================================================================== transfers
+    def receive_files(self, files: List[str], show: Optional[List[str]] = None):
+        """From now on takes what other programs hand over (``nodehop --send``, ``--show``); ``files`` and ``show``:
+        those of this start."""
+        from nodehop import handoff
+        later = lambda place, server: QTimer.singleShot(0, lambda: self.show_place(place, server))  # noqa: E731
+        self._receiver = handoff.Receiver(self.offer_upload, self, later)
+        if show:
+            later(*show)
+        if files:
+            QTimer.singleShot(0, lambda: self.offer_upload(files))
+
+    def _come_forward(self):
+        if self.isMinimized():
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def show_place(self, place: str, server: str = ""):
+        """Shows a file in its folder: here, or on a server that is connected. Another program asked for it
+        (``nodehop --show``), so nothing is connected without a question."""
+        from nodehop import places
+        self._come_forward()
+        found = places.split_place(place)
+        if found is None:
+            return
+        name, path = found
+        if not name:
+            s = next((s for s in [self.session, *self.sessions] if not s.uses_host), None) or self._new_session()
+            self.session_tabs.setCurrentWidget(s.workspace)
+            s.local_pane.show_file(path)
+            return
+        machine = places.parse_server(server) if server else None
+        sides = []  # the tab being looked at first; a server can be on either side
+        for s in sorted(self.sessions, key=lambda s: s is not self.session):
+            sides.append((s, s.conn, s.remote_pane, s.site))
+            if s.uses_host:
+                sides.append((s, s.host_conn, s.host_pane, s.host_site))
+        sides = [x for x in sides if x[1].is_connected and not x[0].closed]
+        hit = None
+        # by the machine; if no one is known by it (an address here, a name there), by the site's name
+        for how in ([machine, None] if machine else [None]):
+            hit = next((x for x in sides if places.is_site(x[3], name, how)), None)
+            site = None if hit else next((x for x in self.cfg.sites if places.is_site(x, name, how)), None)
+            if hit or site:
+                break
+        if hit is None and site is not None:
+            if QMessageBox.question(
+                    self, "Show folder", f"{site.get('name') or name} is not connected. Connect and open this folder?\n\n"
+                                         f"{posixpath.dirname(path)}") == QMessageBox.StandardButton.Yes:
+                self.connect_to_site({**site, "remote_dir": posixpath.dirname(path)})
+            return
+        if hit is None and sides:
+            labels = [f"{i + 1}. {places.name_of(x[3] or {})}" for i, x in enumerate(sides)]
+            chosen, ok = QInputDialog.getItem(
+                self, "Show folder", f"No connection is known as {name}{f' ({server})' if server else ''}.\n"
+                                     f"Open {posixpath.dirname(path)} on:", labels, 0, False)
+            if ok:
+                hit = sides[labels.index(chosen)]
+        elif hit is None:
+            QMessageBox.information(self, "Show folder",
+                                    f"Connect to {server or name} first, then open the folder again:\n\n{posixpath.dirname(path)}")
+        if hit is not None:
+            self.session_tabs.setCurrentWidget(hit[0].workspace)
+            hit[2].show_file(path)
+
+    def offer_upload(self, files: List[str]):
+        """Asks where to put the files; nothing is uploaded before the user presses Send."""
+        if not files:
+            return
+        from nodehop.ui.send_dialog import SendDialog
+        self._come_forward()
+        dlg = SendDialog(self, files)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
     def _handle_upload(self, local_paths: List[str], target_remote_dir: str, s: Optional[Session] = None):
         s = s or self.session
         if not s.conn.is_connected:
@@ -1920,6 +1996,8 @@ class MainWindow(QMainWindow):
                 return
         self._watchdog.stop()
         self._settings_save_timer.stop()
+        if getattr(self, "_receiver", None) is not None:
+            self._receiver.close()
         if hasattr(self, "onboarding_tour"):
             self.onboarding_tour.stop(mark_seen=False)
         self._save_window_state()  # also writes any pending settings

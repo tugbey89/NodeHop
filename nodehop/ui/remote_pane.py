@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from PyQt6.QtCore import QMimeData, Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox, QProgressDialog
 
-from nodehop import structure_viewer
+from nodehop import latix, places, structure_viewer
 from nodehop.ui import icons, theme
 from nodehop.ui.async_utils import run_async
 from nodehop.ui.file_editor_dialog import FileEditorDialog
@@ -600,20 +600,43 @@ class RemotePane(BrowserPane):
         if self.conn.is_connected:
             open_analysis(path, is_dir, sftp_conn=self.conn, parent=self.window())
 
-    def open_in_structure_viewer(self, viewer: str, entries: List[Dict[str, Any]]):
+    def open_in_structure_viewer(self, viewer: str, entries: List[Dict[str, Any]], live: bool = False,
+                                 compare: bool = False):
         """Copies the files to this computer first (a copy for looking; the server's files stay as they are)."""
-        size = sum(int(e.get("size") or 0) for e in entries)
+        def done(copies):
+            if live:
+                for e, (copy, _place) in zip(entries, copies):
+                    structure_viewer.follow(self.conn, e["path"], copy)
+            self.start_structure_viewer(viewer, [c for c, _ in copies], [s for _, s in copies], live=live, compare=compare,
+                                        server=places.server_text(self.conn.current_site_info))
+
+        self._copy_for(structure_viewer.NAME, entries, done,
+                       structure_viewer.fetch_compared if compare else structure_viewer.fetch,
+                       entries if compare else [e["path"] for e in entries],
+                       trouble="Nothing to compare" if compare else "Could not open the file")
+
+    def analyse_in_latix(self, command: List[str], entry: Dict[str, Any]):
+        """Copies the file with its INCAR, KPOINTS … first."""
+        def done(got):
+            self.start_latix(command, *got, server=places.server_text(self.conn.current_site_info))
+
+        self._copy_for(latix.NAME, [entry], done, latix.fetch, entry["path"])
+
+    def _copy_for(self, program: str, entries: List[Dict[str, Any]], then, fetch, wanted, trouble: str = "Could not open the file"):
+        """Runs ``fetch(conn, wanted, progress, cancelled)`` with a box that shows its progress, and ``then`` with what
+        it gives. A big copy is asked about first."""
+        size = sum(int(e.get("size") or 0) for e in entries if not e["is_dir"])
         if size > structure_viewer.ASK_ABOVE:
             what = entries[0]["name"] if len(entries) == 1 else f"{len(entries)} files"
             if QMessageBox.question(
-                    self, f"Open in {structure_viewer.NAME}",
+                    self, f"Open in {program}",
                     f"{what}: {format_size(size)} will be copied to this computer before it opens. Continue?",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                     QMessageBox.StandardButton.Yes) != QMessageBox.StandardButton.Yes:
                 return
         state = {"done": 0, "total": size, "stop": False}
-        box = QProgressDialog(f"Copying for {structure_viewer.NAME}…", "Cancel", 0, 1000, self)
-        box.setWindowTitle(structure_viewer.NAME)
+        box = QProgressDialog(f"Copying for {program}…", "Cancel", 0, 1000, self)
+        box.setWindowTitle(program)
         box.setMinimumDuration(1200)  # small files are there before it would appear
         box.setAutoClose(False)
         box.setAutoReset(False)
@@ -621,7 +644,7 @@ class RemotePane(BrowserPane):
 
         def tick():
             box.setValue(min(999, int(1000 * state["done"] / max(1, state["total"]))))
-            box.setLabelText(f"Copying for {structure_viewer.NAME}…\n"
+            box.setLabelText(f"Copying for {program}…\n"
                              f"{format_size(state['done'])} of {format_size(state['total'])}")
 
         def finish():
@@ -634,21 +657,21 @@ class RemotePane(BrowserPane):
         def progress(done, total):
             state.update(done=done, total=total)
 
-        def done(copies):
+        def done(got):
             finish()
             if not state["stop"]:
-                self.start_structure_viewer(viewer, [c for c, _ in copies], [s for _, s in copies])
+                then(got)
 
         def failed(msg):
             finish()
             if not state["stop"]:
-                QMessageBox.warning(self, structure_viewer.NAME, f"Could not copy the file:\n{msg}")
+                QMessageBox.warning(self, program, f"{trouble}:\n{msg}")
 
         box.canceled.connect(lambda: state.update(stop=True))
         timer.timeout.connect(tick)
         timer.start(200)
-        self.set_busy(f"Copying for {structure_viewer.NAME}…")
-        run_async(structure_viewer.fetch, self.conn, [e["path"] for e in entries], progress, lambda: state["stop"],
+        self.set_busy(f"Copying for {program}…")
+        run_async(fetch, self.conn, wanted, progress, lambda: state["stop"],
                   on_result=done, on_error=failed, owner=self, dedicated=True)
 
     def open_live_log(self, remote_path: str):

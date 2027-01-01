@@ -129,8 +129,17 @@ def main():
             sys.stdout.flush()
         os._exit(code)
 
+    from nodehop import handoff
+    to_send = handoff.take_files(sys.argv)  # nodehop --send FILE...: from another program
+    if to_send and handoff.give_to_running(to_send):
+        return
+    to_show = handoff.take_show(sys.argv)  # nodehop --show PLACE: a file's folder
+    if to_show and handoff.give_to_running(show=to_show):
+        return
+
     from nodehop.ui.main_window import MainWindow
     window = MainWindow()
+    window.receive_files(to_send or [], to_show)
     if sys.platform == "win32" and app.platformName() == "windows":
         # Attach relaunch command, display name, icon (.ico) and explicit AppUserModelID
         # to the native HWND before showing, so pinning NodeHop to the Windows taskbar

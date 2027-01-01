@@ -13,6 +13,8 @@ from typing import Any, Dict, List, Optional
 from PyQt6.QtCore import QFile, QFileSystemWatcher, QMimeData, QTimer, Qt, QUrl, pyqtSignal
 from PyQt6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox
 
+from nodehop import structure_viewer
+from nodehop.file_kind import kind_of
 from nodehop.sftp_engine import SEARCH_SKIP
 from nodehop.ui import theme
 from nodehop.ui.async_utils import call_later, run_async
@@ -881,8 +883,22 @@ class LocalPane(BrowserPane):
     def open_analysis(self, path: str, is_dir: bool):
         open_analysis(path, is_dir, parent=self.window())
 
-    def open_in_structure_viewer(self, viewer: str, entries: List[Dict[str, Any]]):
-        self.start_structure_viewer(viewer, [e["path"] for e in entries])
+    def holds_structure(self, path: str) -> bool:
+        return bool(kind_of(path))
+
+    def analyse_in_latix(self, command: List[str], entry: Dict[str, Any]):
+        self.start_latix(command, entry["path"])
+
+    def open_in_structure_viewer(self, viewer: str, entries: List[Dict[str, Any]], live: bool = False,
+                                 compare: bool = False):
+        files = [e["path"] for e in entries]
+        if compare:
+            try:
+                files = structure_viewer.structures_of(entries, structure_viewer.local_size)
+            except (structure_viewer.NoStructure, OSError) as e:
+                QMessageBox.information(self, structure_viewer.NAME, str(e))
+                return
+        self.start_structure_viewer(viewer, files, live=live, compare=compare)
 
     def _on_editor_saved(self, _path: str, _is_remote: bool):
         self.refresh()

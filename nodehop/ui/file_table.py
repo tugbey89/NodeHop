@@ -22,7 +22,7 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import QMimeDatabase
 
-from nodehop import structure_viewer
+from nodehop import latix, structure_viewer
 from nodehop.output_values import kind_by_name
 from nodehop.ui import icons, theme
 from nodehop.ui.async_utils import call_later, run_async
@@ -1935,27 +1935,75 @@ class BrowserPane(QFrame):
     # ----------------------------------------------------------- structures in the 3D viewer
     def add_structure_viewer_action(self, menu: QMenu, selected: List[Dict[str, Any]]):
         """Only for structure files, and only when the viewer is installed on this computer."""
+        self.add_latix_action(menu, selected)
+        self.add_compare_structures_action(menu, selected)
         if not selected or len(selected) > structure_viewer.MAX_FILES:
             return
-        if any(e["is_dir"] or not structure_viewer.is_structure_name(e["name"]) for e in selected):
+        if any(e["is_dir"] or not self.is_structure(e) for e in selected):
             return
         viewer = structure_viewer.find_viewer()
         if viewer:
             what = "Open" if len(selected) == 1 else f"Open {len(selected)} files"
             self.add_menu_action(menu, f"{what} in {structure_viewer.NAME}", "external",
                                  lambda: self.open_in_structure_viewer(viewer, selected))
+            if len(selected) == 1:
+                self.add_menu_action(menu, f"Follow live in {structure_viewer.NAME}", "refresh",
+                                     lambda: self.open_in_structure_viewer(viewer, selected, live=True))
 
-    def open_in_structure_viewer(self, viewer: str, entries: List[Dict[str, Any]]):
+    def is_structure(self, entry: Dict[str, Any]) -> bool:
+        """By its name; a file without a telling name may be one all the same."""
+        return structure_viewer.is_structure_name(entry["name"]) or (
+            structure_viewer.may_be_structure(entry["name"]) and self.holds_structure(entry["path"]))
+
+    def holds_structure(self, path: str) -> bool:
+        """On a server the file is looked at only when it is opened: a menu must not wait for the network."""
+        return True
+
+    def add_latix_action(self, menu: QMenu, selected: List[Dict[str, Any]]):
+        """An OUTCAR or a vasprun.xml: Latix chooses the analysis window that fits the run."""
+        if len(selected) != 1 or selected[0]["is_dir"] or not latix.is_run_output(selected[0]["name"]):
+            return
+        command = latix.find()
+        if command:
+            self.add_menu_action(menu, f"Analyse in {latix.NAME}", "chart",
+                                 lambda: self.analyse_in_latix(command, selected[0]))
+
+    def analyse_in_latix(self, command: List[str], entry: Dict[str, Any]):
         """Implemented per pane."""
 
-    def start_structure_viewer(self, viewer: str, files: List[str], sources: Sequence[str] = ()):
+    def start_latix(self, command: List[str], file: str, source: str = "", server: str = ""):
         try:
-            structure_viewer.start(viewer, files, sources)
+            latix.start(command, file, source, server)
+        except OSError as e:
+            QMessageBox.warning(self, latix.NAME, f"Could not start {latix.NAME}:\n{e}")
+            return
+        self.status_message_requested.emit(f"Opening {os.path.basename(file)} in {latix.NAME}…")
+
+    def add_compare_structures_action(self, menu: QMenu, selected: List[Dict[str, Any]]):
+        """Several structure files, or several folders with a calculation each: side by side in the viewer."""
+        if not 2 <= len(selected) <= structure_viewer.MAX_COMPARED:
+            return
+        if any(not e["is_dir"] and not self.is_structure(e) for e in selected):
+            return
+        viewer = structure_viewer.find_viewer()
+        if viewer:
+            self.add_menu_action(menu, f"Compare {len(selected)} structures in {structure_viewer.NAME}", "columns",
+                                 lambda: self.open_in_structure_viewer(viewer, selected, compare=True))
+
+    def open_in_structure_viewer(self, viewer: str, entries: List[Dict[str, Any]], live: bool = False,
+                                 compare: bool = False):
+        """Implemented per pane. ``live``: the viewer shows every new state of the file (a running calculation).
+        ``compare``: side by side; a folder stands for the CONTCAR or POSCAR in it."""
+
+    def start_structure_viewer(self, viewer: str, files: List[str], sources: Sequence[str] = (),
+                               live: bool = False, server: str = "", compare: bool = False):
+        try:
+            structure_viewer.start(viewer, files, sources, live=live, server=server, compare=compare)
         except OSError as e:
             QMessageBox.warning(self, structure_viewer.NAME, f"Could not start {structure_viewer.NAME}:\n{e}")
             return
         name = os.path.basename(files[0]) if len(files) == 1 else f"{len(files)} files"
-        self.status_message_requested.emit(f"Opening {name} in {structure_viewer.NAME}…")
+        self.status_message_requested.emit(f"{'Comparing' if compare else 'Following' if live else 'Opening'} {name} in {structure_viewer.NAME}…")
 
     def add_folder_size_actions(self, menu: QMenu):
         folders = [e for e in self.table.entries if e.get("is_dir")]
@@ -2070,6 +2118,12 @@ class BrowserPane(QFrame):
             return False
         self.populate(entries, parent_path)
         return True
+
+    def show_file(self, path: str):
+        """Opens the file's folder and selects it there."""
+        mod = posixpath if self.POSIX_PATHS else os.path
+        self._reveal_name = mod.basename(path)
+        self.navigate_to(mod.dirname(path) or path)
 
     def reveal_entry(self, name: str) -> bool:
         """Select the entry called ``name`` and scroll it into view."""

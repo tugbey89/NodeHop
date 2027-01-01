@@ -12,6 +12,7 @@ from typing import Any, Dict, Optional, Tuple
 from PyQt6.QtCore import QByteArray, Qt, QTimer
 from PyQt6.QtWidgets import QSplitter, QStackedWidget, QVBoxLayout, QWidget
 
+from nodehop import structure_viewer
 from nodehop.sftp_engine import SftpConnection
 from nodehop.transfer_manager import MAX_CONCURRENT_DEFAULT, TransferWorker
 from nodehop.ui.local_pane import LocalPane
@@ -168,6 +169,8 @@ class Session:
             for mon in self.transfer_widget.process_box.monitors():
                 mon.set_connected_state(False)  # this computer's list too
         self.worker.stop()
+        structure_viewer.stop_following(self.conn)
+        structure_viewer.stop_following(self.host_conn)
         self.conn.close_async()  # never block the window on a slow or dead link
         self.host_gen += 1
         self.host_conn.close_async()
