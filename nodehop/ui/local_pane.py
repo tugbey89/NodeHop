@@ -817,6 +817,7 @@ class LocalPane(BrowserPane):
                     self.add_menu_action(menu, "Edit", "edit", lambda: self.open_file_editor(e["path"]), "F4")
                 self.add_menu_action(menu, "Open with default app", "external", lambda: self._open_file(e["path"]))
                 self.add_menu_action(menu, "Rename", "rename", lambda: self.rename_entry(e), "F2")
+            self.add_structure_viewer_action(menu, selected)
             self.add_analysis_action(menu, selected)
             self.add_selected_size_action(menu, selected)
             if len(selected) == 1 and selected[0]["is_dir"]:
@@ -879,6 +880,9 @@ class LocalPane(BrowserPane):
 
     def open_analysis(self, path: str, is_dir: bool):
         open_analysis(path, is_dir, parent=self.window())
+
+    def open_in_structure_viewer(self, viewer: str, entries: List[Dict[str, Any]]):
+        self.start_structure_viewer(viewer, [e["path"] for e in entries])
 
     def _on_editor_saved(self, _path: str, _is_remote: bool):
         self.refresh()

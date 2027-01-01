@@ -7,9 +7,10 @@ import shlex
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from PyQt6.QtCore import QMimeData, Qt, pyqtSignal
-from PyQt6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox
+from PyQt6.QtCore import QMimeData, Qt, QTimer, pyqtSignal
+from PyQt6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox, QProgressDialog
 
+from nodehop import structure_viewer
 from nodehop.ui import icons, theme
 from nodehop.ui.async_utils import run_async
 from nodehop.ui.file_editor_dialog import FileEditorDialog
@@ -24,6 +25,7 @@ from nodehop.ui.file_table import (
 )
 from nodehop.ui.local_pane import unique_copy_name
 from nodehop.sftp_engine import SizeCancelled
+from nodehop.utils.formatters import format_size
 from nodehop.utils.password_pipes import PasswordPipes
 
 
@@ -538,6 +540,7 @@ class RemotePane(BrowserPane):
                     if _is_archive(e["name"]):
                         self.add_menu_action(menu, "Extract Archive Here (Remote)", "folder", lambda: self._extract_remote_archive(e))
                 self.add_menu_action(menu, "Rename", "rename", lambda: self.rename_entry(e), "F2")
+            self.add_structure_viewer_action(menu, selected)
             self.add_analysis_action(menu, selected)
             self.add_selected_size_action(menu, selected)
 
@@ -596,6 +599,57 @@ class RemotePane(BrowserPane):
     def open_analysis(self, path: str, is_dir: bool):
         if self.conn.is_connected:
             open_analysis(path, is_dir, sftp_conn=self.conn, parent=self.window())
+
+    def open_in_structure_viewer(self, viewer: str, entries: List[Dict[str, Any]]):
+        """Copies the files to this computer first (a copy for looking; the server's files stay as they are)."""
+        size = sum(int(e.get("size") or 0) for e in entries)
+        if size > structure_viewer.ASK_ABOVE:
+            what = entries[0]["name"] if len(entries) == 1 else f"{len(entries)} files"
+            if QMessageBox.question(
+                    self, f"Open in {structure_viewer.NAME}",
+                    f"{what}: {format_size(size)} will be copied to this computer before it opens. Continue?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes) != QMessageBox.StandardButton.Yes:
+                return
+        state = {"done": 0, "total": size, "stop": False}
+        box = QProgressDialog(f"Copying for {structure_viewer.NAME}…", "Cancel", 0, 1000, self)
+        box.setWindowTitle(structure_viewer.NAME)
+        box.setMinimumDuration(1200)  # small files are there before it would appear
+        box.setAutoClose(False)
+        box.setAutoReset(False)
+        timer = QTimer(box)
+
+        def tick():
+            box.setValue(min(999, int(1000 * state["done"] / max(1, state["total"]))))
+            box.setLabelText(f"Copying for {structure_viewer.NAME}…\n"
+                             f"{format_size(state['done'])} of {format_size(state['total'])}")
+
+        def finish():
+            timer.stop()
+            box.canceled.disconnect()
+            box.close()
+            box.deleteLater()
+            self.set_busy("")
+
+        def progress(done, total):
+            state.update(done=done, total=total)
+
+        def done(copies):
+            finish()
+            if not state["stop"]:
+                self.start_structure_viewer(viewer, [c for c, _ in copies], [s for _, s in copies])
+
+        def failed(msg):
+            finish()
+            if not state["stop"]:
+                QMessageBox.warning(self, structure_viewer.NAME, f"Could not copy the file:\n{msg}")
+
+        box.canceled.connect(lambda: state.update(stop=True))
+        timer.timeout.connect(tick)
+        timer.start(200)
+        self.set_busy(f"Copying for {structure_viewer.NAME}…")
+        run_async(structure_viewer.fetch, self.conn, [e["path"] for e in entries], progress, lambda: state["stop"],
+                  on_result=done, on_error=failed, owner=self, dedicated=True)
 
     def open_live_log(self, remote_path: str):
         dlg = LiveLogDialog(remote_path, self.conn, parent=self.window())

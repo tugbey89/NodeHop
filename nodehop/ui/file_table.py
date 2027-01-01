@@ -8,7 +8,7 @@ import os
 import posixpath
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from PyQt6.QtCore import (
     QAbstractTableModel, QItemSelection, QItemSelectionModel, QMimeData, QModelIndex, QSize, Qt, QTimer,
@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import QMimeDatabase
 
+from nodehop import structure_viewer
 from nodehop.output_values import kind_by_name
 from nodehop.ui import icons, theme
 from nodehop.ui.async_utils import call_later, run_async
@@ -1930,6 +1931,31 @@ class BrowserPane(QFrame):
 
     def open_analysis(self, path: str, is_dir: bool):
         """Implemented per pane."""
+
+    # ----------------------------------------------------------- structures in the 3D viewer
+    def add_structure_viewer_action(self, menu: QMenu, selected: List[Dict[str, Any]]):
+        """Only for structure files, and only when the viewer is installed on this computer."""
+        if not selected or len(selected) > structure_viewer.MAX_FILES:
+            return
+        if any(e["is_dir"] or not structure_viewer.is_structure_name(e["name"]) for e in selected):
+            return
+        viewer = structure_viewer.find_viewer()
+        if viewer:
+            what = "Open" if len(selected) == 1 else f"Open {len(selected)} files"
+            self.add_menu_action(menu, f"{what} in {structure_viewer.NAME}", "external",
+                                 lambda: self.open_in_structure_viewer(viewer, selected))
+
+    def open_in_structure_viewer(self, viewer: str, entries: List[Dict[str, Any]]):
+        """Implemented per pane."""
+
+    def start_structure_viewer(self, viewer: str, files: List[str], sources: Sequence[str] = ()):
+        try:
+            structure_viewer.start(viewer, files, sources)
+        except OSError as e:
+            QMessageBox.warning(self, structure_viewer.NAME, f"Could not start {structure_viewer.NAME}:\n{e}")
+            return
+        name = os.path.basename(files[0]) if len(files) == 1 else f"{len(files)} files"
+        self.status_message_requested.emit(f"Opening {name} in {structure_viewer.NAME}…")
 
     def add_folder_size_actions(self, menu: QMenu):
         folders = [e for e in self.table.entries if e.get("is_dir")]
